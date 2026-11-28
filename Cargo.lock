@@ -290,13 +290,19 @@ dependencies = [
  "codesage-protocol",
  "hex",
  "hf-hub",
+ "mio",
  "ort",
+ "rustls",
+ "rustls-pki-types",
  "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "tokenizers",
  "tracing",
+ "ureq",
  "wait-timeout",
+ "webpki-roots",
 ]
 
 [[package]]

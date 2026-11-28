@@ -741,68 +741,100 @@ mod tests {
 
     #[test]
     fn compute_for_provider_digests_portable_graph_for_gpu_config_on_cpu_fallback() {
-        let _lock = crate::model::tests::env_lock().unwrap_or_else(|e| e.into_inner());
-        let hf_home = tempfile::tempdir().unwrap();
-        let _hf = crate::model::tests::SavedEnv::set("HF_HOME", hf_home.path().to_str().unwrap());
+        const CHILD: &str = "CODESAGE_FP_FALLBACK_OFFLINE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let hf_home = std::path::PathBuf::from(std::env::var_os("HF_HOME").unwrap());
+            crate::model::ModelAuthorization::pinned().scope(|| {
+                let fixtures = [
+                    (
+                        "sentence-transformers/all-MiniLM-L6-v2",
+                        "models--IA0x00--all-MiniLM-L6-v2-codesage",
+                        crate::model::MINILM_DERIVED_REVISION,
+                        384usize,
+                    ),
+                    (
+                        "jinaai/jina-embeddings-v2-base-code",
+                        "models--IA0x00--jina-embeddings-v2-base-code-codesage",
+                        crate::model::JINA_CODE_DERIVED_REVISION,
+                        768usize,
+                    ),
+                ];
 
-        let fixtures = [
-            (
-                "sentence-transformers/all-MiniLM-L6-v2",
-                "models--IA0x00--all-MiniLM-L6-v2-codesage",
-                crate::model::MINILM_DERIVED_REVISION,
-                384usize,
-            ),
-            (
-                "jinaai/jina-embeddings-v2-base-code",
-                "models--IA0x00--jina-embeddings-v2-base-code-codesage",
-                crate::model::JINA_CODE_DERIVED_REVISION,
-                768usize,
-            ),
-        ];
+                for (model, repo_dir, rev, dim) in fixtures {
+                    let repo_root = hf_home.join("hub").join(repo_dir);
+                    let snap = repo_root.join("snapshots").join(rev);
+                    std::fs::create_dir_all(snap.join("onnx")).unwrap();
+                    let refs = repo_root.join("refs");
+                    std::fs::create_dir_all(&refs).unwrap();
+                    std::fs::write(refs.join(rev), rev).unwrap();
+                    std::fs::write(snap.join("tokenizer.json"), b"{\"vocab\":{}}").unwrap();
+                    std::fs::write(snap.join("onnx/model.onnx"), b"portable-fp32-graph-bytes")
+                        .unwrap();
+                    std::fs::write(
+                        snap.join("onnx/model_cuda_fp16.onnx"),
+                        b"cuda-fp16-fused-graph-bytes",
+                    )
+                    .unwrap();
 
-        for (model, repo_dir, rev, dim) in fixtures {
-            let snap = hf_home
-                .path()
-                .join("hub")
-                .join(repo_dir)
-                .join("snapshots")
-                .join(rev);
-            std::fs::create_dir_all(snap.join("onnx")).unwrap();
-            std::fs::write(snap.join("tokenizer.json"), b"{\"vocab\":{}}").unwrap();
-            std::fs::write(snap.join("onnx/model.onnx"), b"portable-fp32-graph-bytes").unwrap();
-            std::fs::write(
-                snap.join("onnx/model_cuda_fp16.onnx"),
-                b"cuda-fp16-fused-graph-bytes",
-            )
-            .unwrap();
+                    let gpu_config = EmbeddingConfig {
+                        model: model.to_string(),
+                        device: "gpu".to_string(),
+                        ..EmbeddingConfig::default()
+                    };
+                    let cpu_config = EmbeddingConfig {
+                        device: "cpu".to_string(),
+                        ..gpu_config.clone()
+                    };
 
-            let gpu_config = EmbeddingConfig {
-                model: model.to_string(),
-                device: "gpu".to_string(),
-                ..EmbeddingConfig::default()
-            };
-            let cpu_config = EmbeddingConfig {
-                device: "cpu".to_string(),
-                ..gpu_config.clone()
-            };
+                    let gpu_fp = SemanticFingerprint::compute(&gpu_config, dim).unwrap();
+                    let cpu_fp = SemanticFingerprint::compute(&cpu_config, dim).unwrap();
+                    let fallback_fp =
+                        SemanticFingerprint::compute_for_provider(&gpu_config, dim, "cpu").unwrap();
 
-            let gpu_fp = SemanticFingerprint::compute(&gpu_config, dim).unwrap();
-            let cpu_fp = SemanticFingerprint::compute(&cpu_config, dim).unwrap();
-            let fallback_fp =
-                SemanticFingerprint::compute_for_provider(&gpu_config, dim, "cpu").unwrap();
-
-            assert_eq!(
-                fallback_fp, cpu_fp,
-                "{model}: compute_for_provider(gpu_config, \"cpu\") must digest onnx/model.onnx"
-            );
-            assert_eq!(fallback_fp.artifact_digest(), cpu_fp.artifact_digest());
-            assert_eq!(fallback_fp.execution_provider(), "cpu");
-            assert_ne!(
-                fallback_fp,
-                gpu_fp.with_execution_provider("cpu"),
-                "{model}: with_execution_provider alone retains the CUDA fp16 graph digest"
-            );
-            assert_ne!(fallback_fp.artifact_digest(), gpu_fp.artifact_digest());
+                    assert_eq!(
+                        fallback_fp, cpu_fp,
+                        "{model}: compute_for_provider(gpu_config, \"cpu\") must digest onnx/model.onnx"
+                    );
+                    assert_eq!(fallback_fp.artifact_digest(), cpu_fp.artifact_digest());
+                    assert_eq!(fallback_fp.execution_provider(), "cpu");
+                    assert_ne!(
+                        fallback_fp,
+                        gpu_fp.with_execution_provider("cpu"),
+                        "{model}: with_execution_provider alone retains the CUDA fp16 graph digest"
+                    );
+                    assert_ne!(fallback_fp.artifact_digest(), gpu_fp.artifact_digest());
+                }
+            });
+            return;
         }
+
+        // Run in an isolated subprocess so ambient CODESAGE_ALLOW_ANY_MODEL or
+        // proxy variables cannot interfere and this test mutates no process-wide env.
+        let hf_home = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "fingerprint::tests::compute_for_provider_digests_portable_graph_for_gpu_config_on_cpu_fallback",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HF_HOME", hf_home.path())
+            .env("HF_ENDPOINT", "http://127.0.0.1:1")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env_remove("CODESAGE_ALLOW_ANY_MODEL")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

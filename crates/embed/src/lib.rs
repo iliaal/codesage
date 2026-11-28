@@ -4,6 +4,7 @@ pub mod cuda_gemm;
 #[cfg(any(feature = "cuda", test))]
 mod cuda_preload;
 pub mod fingerprint;
+mod hf_client;
 pub mod model;
 pub mod reranker;
 mod run_control;

@@ -2,6 +2,10 @@
 
 ### Fixed
 
+- Hugging Face downloads enforce hard transport deadlines and `WorkControl` cancellation (including cancellable non-blocking TCP connects via `mio`, validated HTTP CONNECT proxy tunneling with IPv6 TLS support, strict RFC 3986 redirect/origin/IP policies, strong-ETag provenance Range resume, and shared `hf-hub` lock inodes) without leaking `WorkClass::Native` leases.
+- `Reranker` and `Embedder` validate ONNX output tensor dtype, rank, dimensions, and checked byte lengths before extraction and reject zero-output sessions without panicking.
+- `l2_normalized` and `pool_hidden` reject non-finite (`NaN`/`Inf`) embeddings and norm overflow while preserving finite zero-norm vectors.
+- Offline fingerprint and model-allowlist tests in `codesage-embed` run cleanly under isolated environments without process-wide env mutation or silent skips.
 - Hybrid bare-identifier search surfaces FTS5 sidecar and vocabulary corruption via `lexical_fallback_reason` (retaining dense results) while validating all five FTS5 shadow tables (`_data`, `_idx`, `_content`, `_docsize`, `_config`).
 - `search` applies empty `paths`/`languages` allowlists and compiled `globset` path patterns identically across dense KNN, BM25 (using an O(k) snapshot-consistent streaming top-k scan without SQLite `GLOB` mismatch or temp sorting), and stem fallback.
 - `session_end` / `risk_candidates` backfills up to 400 deterministic structural candidates ordered by trust-boundary count when Git history returns fewer than 400 files on repositories with more than 400 files.

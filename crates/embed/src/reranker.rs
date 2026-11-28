@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ort::session::Session;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokenizers::Tokenizer;
@@ -52,7 +52,11 @@ impl Reranker {
             .map_err(|e| anyhow::anyhow!("tokenization failed: {e}"))?;
 
         let batch_size = encodings.len();
-        let seq_len = encodings[0].get_ids().len();
+        let seq_len = encodings
+            .first()
+            .context("reranker tokenizer produced no encodings")?
+            .get_ids()
+            .len();
 
         let mut input_ids = Vec::with_capacity(batch_size * seq_len);
         let mut attention_mask = Vec::with_capacity(batch_size * seq_len);
@@ -84,13 +88,84 @@ impl Reranker {
 
         let shape_logged = &self.shape_logged;
         crate::run_control::run_session(&mut self.session, inputs, |outputs| {
-            let (shape, logits) = outputs[0].try_extract_tensor::<f32>()?;
+            let first = first_session_output(outputs)?;
+            validate_reranker_output_metadata(first.dtype(), batch_size)?;
+            let (shape, logits) = first.try_extract_tensor::<f32>()?;
             if !shape_logged.swap(true, Ordering::Relaxed) {
                 tracing::info!(output_shape = ?&shape[..], "reranker output shape detected");
             }
-            Ok(extract_relevance_scores(&shape[..], logits, batch_size))
+            extract_relevance_scores(&shape[..], logits, batch_size)
         })
     }
+}
+
+fn first_session_output<'a, 'r>(
+    outputs: &'a ort::session::SessionOutputs<'r>,
+) -> Result<ort::value::ValueRef<'a>> {
+    outputs
+        .values()
+        .next()
+        .context("reranker model produced no outputs")
+}
+
+/// Validate the runtime tensor dtype, rank, dimensions, and byte length BEFORE
+/// calling `ort`'s `try_extract_tensor`, which computes `shape.num_elements()`
+/// with unchecked multiplication before constructing a slice.
+fn validate_reranker_output_metadata(
+    dtype: &ort::value::ValueType,
+    batch_size: usize,
+) -> Result<(usize, usize)> {
+    match dtype {
+        ort::value::ValueType::Tensor { ty, shape, .. } => {
+            anyhow::ensure!(
+                *ty == ort::value::TensorElementType::Float32,
+                "reranker output tensor has dtype {ty:?}, expected Float32"
+            );
+            validate_reranker_shape(&shape[..], batch_size)
+        }
+        other => anyhow::bail!("reranker output is {other:?}, expected a Float32 tensor"),
+    }
+}
+
+fn validate_reranker_shape(shape: &[i64], batch_size: usize) -> Result<(usize, usize)> {
+    let expected_batch =
+        i64::try_from(batch_size).context("reranker batch size exceeds i64 range")?;
+    // A squeezed `[batch]` regression head has one label; rank-0 and rank>=3 tensors are rejected.
+    let num_labels = match shape {
+        [rows] => {
+            anyhow::ensure!(
+                *rows == expected_batch,
+                "reranker output shape {shape:?} does not match batch size {batch_size}"
+            );
+            1usize
+        }
+        [rows, cols] => {
+            anyhow::ensure!(
+                *rows == expected_batch,
+                "reranker output shape {shape:?} does not match batch size {batch_size}"
+            );
+            anyhow::ensure!(
+                *cols > 0,
+                "reranker output shape {shape:?} has non-positive label count"
+            );
+            usize::try_from(*cols).context("reranker label count exceeds usize range")?
+        }
+        _ => anyhow::bail!(
+            "unexpected reranker output shape {shape:?} (rank {}); expected [batch] or [batch, labels]",
+            shape.len()
+        ),
+    };
+    let expected = batch_size
+        .checked_mul(num_labels)
+        .context("reranker output tensor element count overflow")?;
+    let byte_len = expected
+        .checked_mul(std::mem::size_of::<f32>())
+        .context("reranker output tensor byte length overflow")?;
+    anyhow::ensure!(
+        byte_len <= isize::MAX as usize,
+        "reranker output tensor byte length ({byte_len}) exceeds Rust slice limit"
+    );
+    Ok((num_labels, expected))
 }
 
 /// Preserve input order; reject length mismatches that would misassign scores.
@@ -125,66 +200,217 @@ where
 
 /// Regression heads return raw scores; multi-label heads use the last
 /// column's softmax probability as the positive-relevant class.
-fn extract_relevance_scores(shape: &[i64], logits: &[f32], batch_size: usize) -> Vec<f32> {
+fn extract_relevance_scores(shape: &[i64], logits: &[f32], batch_size: usize) -> Result<Vec<f32>> {
     if batch_size == 0 {
-        return Vec::new();
+        anyhow::ensure!(
+            logits.is_empty(),
+            "reranker emitted {} logits for an empty batch",
+            logits.len()
+        );
+        return Ok(Vec::new());
     }
-    // A squeezed `[batch]` regression head has one label, not `batch` labels.
-    let num_labels = if shape.len() <= 1 {
-        1
-    } else {
-        shape.last().copied().filter(|n| *n > 0).unwrap_or(1) as usize
-    };
-    // Short tensors fall back to raw scores without panicking the MCP handler.
-    if num_labels <= 1 || logits.len() < batch_size * num_labels {
-        return (0..batch_size)
-            .map(|i| logits.get(i).copied().unwrap_or(0.0))
-            .collect();
+    let (num_labels, expected) = validate_reranker_shape(shape, batch_size)?;
+    anyhow::ensure!(
+        logits.len() == expected,
+        "reranker output tensor has {} elements, expected {expected} for shape {shape:?} and batch size {batch_size}",
+        logits.len()
+    );
+    if num_labels == 1 {
+        for (i, &score) in logits.iter().enumerate() {
+            anyhow::ensure!(
+                score.is_finite(),
+                "reranker emitted non-finite score {score} at index {i}"
+            );
+        }
+        return Ok(logits.to_vec());
     }
     let mut out = Vec::with_capacity(batch_size);
-    for i in 0..batch_size {
-        let row = &logits[i * num_labels..(i + 1) * num_labels];
+    for (i, row) in logits.chunks_exact(num_labels).enumerate() {
+        anyhow::ensure!(
+            row.iter().all(|x| x.is_finite()),
+            "reranker emitted non-finite logits in row {i}: {row:?}"
+        );
         let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let mut sum = 0.0f32;
         for &x in row {
             sum += (x - max).exp();
         }
         let pos = row[num_labels - 1] - max;
-        out.push(pos.exp() / sum);
+        let score = pos.exp() / sum;
+        anyhow::ensure!(
+            score.is_finite(),
+            "reranker emitted non-finite softmax score {score} at index {i}"
+        );
+        out.push(score);
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_relevance_scores, score_in_batches};
+    use super::{extract_relevance_scores, score_in_batches, validate_reranker_output_metadata};
+    use ort::value::{Shape, SymbolicDimensions, TensorElementType, ValueType};
+
+    fn tensor_type(ty: TensorElementType, dims: &[i64]) -> ValueType {
+        ValueType::Tensor {
+            ty,
+            shape: Shape::new(dims.iter().copied()),
+            dimension_symbols: SymbolicDimensions::empty(dims.len()),
+        }
+    }
+
+    #[test]
+    fn pre_extraction_metadata_guard_rejects_bad_dtype_rank_dims_and_byte_overflow() {
+        assert_eq!(
+            validate_reranker_output_metadata(&tensor_type(TensorElementType::Float32, &[3]), 3)
+                .unwrap(),
+            (1, 3)
+        );
+        assert_eq!(
+            validate_reranker_output_metadata(&tensor_type(TensorElementType::Float32, &[3, 2]), 3)
+                .unwrap(),
+            (2, 6)
+        );
+
+        // Non-tensor and wrong element dtype must fail before try_extract_tensor.
+        let seq = ValueType::Sequence(Box::new(tensor_type(TensorElementType::Float32, &[1])));
+        assert!(validate_reranker_output_metadata(&seq, 1).is_err());
+        assert!(
+            validate_reranker_output_metadata(&tensor_type(TensorElementType::Float16, &[1, 2]), 1)
+                .is_err()
+        );
+        assert!(
+            validate_reranker_output_metadata(&tensor_type(TensorElementType::Int64, &[1]), 1)
+                .is_err()
+        );
+
+        // Rank 0, rank 3, negative dimensions, element overflow, and byte-length overflow.
+        assert!(
+            validate_reranker_output_metadata(&tensor_type(TensorElementType::Float32, &[]), 1)
+                .is_err()
+        );
+        assert!(
+            validate_reranker_output_metadata(
+                &tensor_type(TensorElementType::Float32, &[1, 2, 2]),
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            validate_reranker_output_metadata(
+                &tensor_type(TensorElementType::Float32, &[1, -1]),
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            validate_reranker_output_metadata(
+                &tensor_type(TensorElementType::Float32, &[3, i64::MAX]),
+                3
+            )
+            .is_err()
+        );
+        let too_many_f32s = (isize::MAX as usize / std::mem::size_of::<f32>()) as i64 + 1;
+        let err = validate_reranker_output_metadata(
+            &tensor_type(TensorElementType::Float32, &[1, too_many_f32s]),
+            1,
+        )
+        .expect_err("byte length exceeding isize::MAX must fail before slice construction");
+        assert!(
+            err.to_string().contains("byte length") || err.to_string().contains("overflow"),
+            "{err:#}"
+        );
+    }
 
     #[test]
     fn single_label_head_returns_raw_logits() {
         let logits = vec![0.9, -0.2, 1.3];
-        let scores = extract_relevance_scores(&[3, 1], &logits, 3);
+        let scores = extract_relevance_scores(&[3, 1], &logits, 3).unwrap();
         assert_eq!(scores, vec![0.9, -0.2, 1.3]);
     }
 
     #[test]
     fn rank1_batch_output_returns_raw_logits_without_panicking() {
         let logits = vec![0.9, -0.2, 1.3];
-        let scores = extract_relevance_scores(&[3], &logits, 3);
+        let scores = extract_relevance_scores(&[3], &logits, 3).unwrap();
         assert_eq!(scores, vec![0.9, -0.2, 1.3]);
     }
 
     #[test]
     fn malformed_short_tensor_does_not_panic() {
         let logits = vec![0.5]; // shape claims [2,2] = 4 elements, only 1 present
-        let scores = extract_relevance_scores(&[2, 2], &logits, 2);
-        assert_eq!(scores.len(), 2);
+        let err = extract_relevance_scores(&[2, 2], &logits, 2)
+            .expect_err("short tensor must return an error instead of zero-padding");
+        assert!(err.to_string().contains("expected 4"), "{err:#}");
+    }
+
+    #[test]
+    fn oversized_rank3_and_rank0_tensors_are_rejected() {
+        let err = extract_relevance_scores(&[2, 3, 2], &[0.0; 12], 2)
+            .expect_err("rank-3 tensor must be rejected");
+        assert!(err.to_string().contains("rank 3"), "{err:#}");
+
+        let err = extract_relevance_scores(&[], &[0.5], 1)
+            .expect_err("rank-0 scalar tensor must be rejected");
+        assert!(err.to_string().contains("rank 0"), "{err:#}");
+
+        let err = extract_relevance_scores(&[2, 2], &[0.0; 6], 2)
+            .expect_err("oversized flat tensor must be rejected");
+        assert!(err.to_string().contains("expected 4"), "{err:#}");
+    }
+
+    #[test]
+    fn shape_overflow_and_mismatched_dimensions_are_rejected() {
+        let err = extract_relevance_scores(&[3, i64::MAX], &[0.0], 3)
+            .expect_err("overflowing shape must not wrap or panic");
+        assert!(err.to_string().contains("overflow"), "{err:#}");
+
+        let err = extract_relevance_scores(&[2, i64::MAX], &[0.0], 2)
+            .expect_err("huge label dimension must be rejected");
+        assert!(
+            err.to_string().contains("overflow") || err.to_string().contains("byte length"),
+            "{err:#}"
+        );
+
+        let err = extract_relevance_scores(&[2, 0], &[], 2)
+            .expect_err("zero-label dimension must be rejected");
+        assert!(err.to_string().contains("non-positive"), "{err:#}");
+
+        let err = extract_relevance_scores(&[1, 2], &[0.0, 1.0], 2)
+            .expect_err("batch mismatch must be rejected");
+        assert!(err.to_string().contains("batch size"), "{err:#}");
+    }
+
+    #[test]
+    fn non_finite_logits_are_rejected_for_single_and_multi_label_heads() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = extract_relevance_scores(&[2, 1], &[0.5, bad], 2)
+                .expect_err("non-finite single-label score must fail");
+            assert!(err.to_string().contains("non-finite"), "{err:#}");
+
+            let err = extract_relevance_scores(&[1], &[bad], 1)
+                .expect_err("non-finite rank-1 score must fail");
+            assert!(err.to_string().contains("non-finite"), "{err:#}");
+        }
+
+        let err = extract_relevance_scores(&[1, 2], &[f32::INFINITY, f32::INFINITY], 1)
+            .expect_err("INF - INF softmax must fail instead of emitting NaN");
+        assert!(err.to_string().contains("non-finite"), "{err:#}");
+
+        let err = extract_relevance_scores(&[1, 2], &[0.0, f32::NAN], 1)
+            .expect_err("NaN binary logit must fail");
+        assert!(err.to_string().contains("non-finite"), "{err:#}");
+
+        let err = extract_relevance_scores(&[1, 2], &[0.0, f32::NEG_INFINITY], 1)
+            .expect_err("-Inf binary logit must fail");
+        assert!(err.to_string().contains("non-finite"), "{err:#}");
     }
 
     #[test]
     fn binary_classifier_head_returns_positive_class_softmax() {
         // Rows are [negative, positive].
         let logits = vec![2.0, 0.0, 0.0, 2.0];
-        let scores = extract_relevance_scores(&[2, 2], &logits, 2);
+        let scores = extract_relevance_scores(&[2, 2], &logits, 2).unwrap();
         assert!(scores[0] < 0.15, "expected low pos prob, got {}", scores[0]);
         assert!(
             scores[1] > 0.85,
@@ -198,7 +424,7 @@ mod tests {
         // [contradict=0, neutral=0, entail=3]: the entail column is last by
         // NLI convention; softmax over the row should dominate.
         let logits = vec![0.0, 0.0, 3.0];
-        let scores = extract_relevance_scores(&[1, 3], &logits, 1);
+        let scores = extract_relevance_scores(&[1, 3], &logits, 1).unwrap();
         assert!(scores[0] > 0.85);
     }
 
@@ -240,5 +466,52 @@ mod tests {
             err.to_string().contains("scores"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn zero_output_session_outputs_are_rejected_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = crate::model::ort_environment().unwrap();
+
+        let zero_path = dir.path().join("zero_outputs.onnx");
+        std::fs::write(
+            &zero_path,
+            crate::model::test_support::zero_output_onnx_bytes(),
+        )
+        .unwrap();
+        if let Ok(mut session) = ort::session::Session::builder(&env)
+            .unwrap()
+            .commit_from_file(&zero_path)
+        {
+            let ids = ort::value::Tensor::from_array(([1usize, 1], vec![1i64])).unwrap();
+            let mask = ort::value::Tensor::from_array(([1usize, 1], vec![1i64])).unwrap();
+            let outputs = session
+                .run(ort::inputs!["input_ids" => ids, "attention_mask" => mask])
+                .unwrap();
+            let err = super::first_session_output(&outputs)
+                .expect_err("0-output reranker run must fail cleanly");
+            assert!(err.to_string().contains("no outputs"), "{err:#}");
+        }
+
+        let tiny_path = dir.path().join("tiny.onnx");
+        std::fs::write(
+            &tiny_path,
+            crate::model::test_support::tiny_onnx_bytes(2, false, None),
+        )
+        .unwrap();
+        let mut session = ort::session::Session::builder(&env)
+            .unwrap()
+            .commit_from_file(&tiny_path)
+            .unwrap();
+        let ids = ort::value::Tensor::from_array(([1usize, 1], vec![1i64])).unwrap();
+        let mask = ort::value::Tensor::from_array(([1usize, 1], vec![1i64])).unwrap();
+        let mut outputs = session
+            .run(ort::inputs!["input_ids" => ids, "attention_mask" => mask])
+            .unwrap();
+        assert!(outputs.remove("embeddings").is_some());
+        assert_eq!(outputs.len(), 0);
+        let err = super::first_session_output(&outputs)
+            .expect_err("empty SessionOutputs must fail without panicking");
+        assert!(err.to_string().contains("no outputs"), "{err:#}");
     }
 }

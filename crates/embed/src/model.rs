@@ -136,6 +136,9 @@ fn is_cuda_shared_library_name(name: &str) -> bool {
 /// `Reranker::new` indefinitely.
 const PROBE_PYTHON_TIMEOUT: Duration = Duration::from_secs(10);
 const HF_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Upper bound for `CODESAGE_HF_DOWNLOAD_TIMEOUT_SECS` (24 hours): prevents
+/// overflowing `Instant::now() + timeout` on arbitrary `u64` inputs.
+const MAX_HF_DOWNLOAD_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 const HF_DOWNLOAD_TIMEOUT_ENV: &str = "CODESAGE_HF_DOWNLOAD_TIMEOUT_SECS";
 
 fn hf_download_timeout_from_env_value(value: Option<&str>) -> Result<Duration> {
@@ -152,7 +155,33 @@ fn hf_download_timeout_from_env_value(value: Option<&str>) -> Result<Duration> {
     if secs == 0 {
         anyhow::bail!("{HF_DOWNLOAD_TIMEOUT_ENV} must be greater than zero seconds");
     }
-    Ok(Duration::from_secs(secs))
+    if secs > MAX_HF_DOWNLOAD_TIMEOUT_SECS {
+        anyhow::bail!(
+            "{HF_DOWNLOAD_TIMEOUT_ENV} must be at most {MAX_HF_DOWNLOAD_TIMEOUT_SECS} seconds"
+        );
+    }
+    let duration = Duration::from_secs(secs);
+    ensure!(
+        Instant::now().checked_add(duration).is_some(),
+        "{HF_DOWNLOAD_TIMEOUT_ENV} ({secs}s) is not representable as an Instant deadline"
+    );
+    Ok(duration)
+}
+
+fn compute_hf_deadline(
+    started: Instant,
+    timeout: Duration,
+    work_deadline: Option<Instant>,
+) -> Result<(Instant, bool)> {
+    match (started.checked_add(timeout), work_deadline) {
+        (Some(hf_deadline), Some(wd)) if wd < hf_deadline => Ok((wd, true)),
+        (Some(hf_deadline), _) => Ok((hf_deadline, false)),
+        (None, Some(wd)) => Ok((wd, true)),
+        (None, None) => anyhow::bail!(
+            "HuggingFace download timeout ({}s) overflows Instant deadline",
+            timeout.as_secs()
+        ),
+    }
 }
 
 fn hf_download_timeout() -> Duration {
@@ -171,29 +200,38 @@ fn hf_download_timeout() -> Duration {
 }
 
 /// Runs `work` on a worker thread and waits at most [`hf_download_timeout`]
-/// for its result. hf-hub's client has no overall deadline, so a hub that
-/// accepts the connection and then stalls would otherwise pin the calling
-/// thread (a daemon request thread) indefinitely; the worker is abandoned on
-/// timeout and exits on its own when the request does. `action` names the
-/// operation in the timeout message ("downloading onnx/model.onnx").
+/// for its result. `action` names the operation in the timeout message
+/// ("downloading onnx/model.onnx").
+#[cfg(test)]
 fn hf_with_deadline<T: Send + 'static>(
     action: &str,
     work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    hf_with_deadline_timeout(action, hf_download_timeout(), move |_| work())
+}
+
+fn hf_with_deadline_timeout<T: Send + 'static>(
+    action: &str,
+    timeout: Duration,
+    work: impl FnOnce(Instant) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     codesage_protocol::work::checkpoint()?;
     let control = codesage_protocol::work::current();
     let controlled = control.is_some();
     let lease = control.as_ref().and_then(|control| control.worker_lease());
-    let timeout = hf_download_timeout();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
+    let work_deadline = control
+        .as_ref()
+        .and_then(codesage_protocol::work::WorkControl::deadline);
+    let (deadline, clamped_by_work) = compute_hf_deadline(started, timeout, work_deadline)?;
     let (tx, rx) = mpsc::sync_channel(1);
 
     thread::spawn(move || {
         let _lease = lease;
         let _scope = control.as_ref().map(|control| control.enter());
-        let result = (|| {
+        let result: Result<T> = (|| {
             codesage_protocol::work::checkpoint()?;
-            let result = work()?;
+            let result = work(deadline)?;
             codesage_protocol::work::checkpoint()?;
             Ok(result)
         })();
@@ -209,9 +247,29 @@ fn hf_with_deadline<T: Send + 'static>(
             remaining
         };
         match rx.recv_timeout(wait) {
-            Ok(result) => {
+            Ok(Ok(value)) => {
                 codesage_protocol::work::checkpoint()?;
-                return result;
+                return Ok(value);
+            }
+            Ok(Err(error)) => {
+                codesage_protocol::work::checkpoint()?;
+                if error
+                    .chain()
+                    .any(|cause| cause.is::<crate::hf_client::HfTimeoutError>())
+                {
+                    if clamped_by_work {
+                        if let Some(jitter) = deadline.checked_duration_since(Instant::now()) {
+                            thread::sleep(jitter);
+                        }
+                        codesage_protocol::work::checkpoint()?;
+                    }
+                    anyhow::bail!(
+                        "timed out after {}s {action} from HuggingFace; \
+                         set {HF_DOWNLOAD_TIMEOUT_ENV} to adjust the limit",
+                        timeout.as_secs()
+                    );
+                }
+                return Err(error);
             }
             Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() < timeout => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -230,39 +288,33 @@ fn hf_with_deadline<T: Send + 'static>(
 
 /// The HuggingFace client every download and file-list probe shares, built
 /// from the same [`hf_cache_from_env`] root the cached-only probe
-/// ([`cached_model_artifacts`]) consults. Never `Api::new`, whose
-/// `Cache::default` panics HOME-less (`dirs::home_dir().expect(..)`) and
-/// ignores `HF_HOME`, so a custom cache root would download into one
-/// directory while the probe reads another. Unresolvable environments
-/// (neither `HF_HOME` nor `HOME` set) are an error naming both variables,
-/// raised here rather than as a worker-thread panic surfacing as a
-/// misleading `RecvTimeoutError::Disconnected`.
-fn hf_api() -> Result<hf_hub::api::sync::Api> {
-    let Some(cache) = hf_cache_from_env() else {
+/// ([`cached_model_artifacts`]) consults. Never `hf_hub::api::sync::Api::new`,
+/// whose `Cache::default` panics HOME-less (`dirs::home_dir().expect(..)`) and
+/// ignores `HF_HOME`, and whose default `ureq::Agent` sets every timeout to
+/// `None`. Unresolvable environments (neither `HF_HOME` nor `HOME` set) are an
+/// error naming both variables, raised here rather than as a worker-thread
+/// panic surfacing as a misleading `RecvTimeoutError::Disconnected`.
+fn hf_api_from_cache_opt(cache: Option<hf_hub::Cache>) -> Result<crate::hf_client::HfClient> {
+    let Some(cache) = cache else {
         anyhow::bail!(
             "cannot resolve the HuggingFace cache directory: HF_HOME is unset and HOME is \
              unset or empty, so neither an explicit cache root nor the ~/.cache/huggingface \
              fallback resolves; set HF_HOME (or HOME) to a writable directory"
         );
     };
-    // Mirror `ApiBuilder::from_env`'s endpoint override without its
-    // `Cache::from_env` fallback, which panics HOME-less via `Cache::default`.
-    let mut builder = hf_hub::api::sync::ApiBuilder::from_cache(cache);
-    if let Ok(endpoint) = std::env::var("HF_ENDPOINT") {
-        builder = builder.with_endpoint(endpoint);
-    }
-    builder
-        .build()
-        .context("failed to create HuggingFace API client")
+    crate::hf_client::HfClient::from_cache(cache)
 }
 
-fn hf_api_repo(model: String, revision: Option<String>) -> Result<hf_hub::api::sync::ApiRepo> {
-    let api = hf_api()?;
-    Ok(if let Some(revision) = revision {
-        api.repo(Repo::with_revision(model, RepoType::Model, revision))
+fn hf_api() -> Result<crate::hf_client::HfClient> {
+    hf_api_from_cache_opt(hf_cache_from_env())
+}
+
+fn hf_repo(model: String, revision: Option<String>) -> Repo {
+    if let Some(revision) = revision {
+        Repo::with_revision(model, RepoType::Model, revision)
     } else {
-        api.model(model)
-    })
+        Repo::model(model)
+    }
 }
 
 fn hf_get_model_file(
@@ -272,11 +324,39 @@ fn hf_get_model_file(
 ) -> Result<PathBuf> {
     let model = model.to_string();
     let revision = revision.map(str::to_string);
-    hf_with_deadline(&format!("downloading {artifact}"), move || {
-        hf_api_repo(model, revision)?
-            .get(artifact)
-            .with_context(|| format!("failed to download {artifact}"))
-    })
+    hf_with_deadline_timeout(
+        &format!("downloading {artifact}"),
+        hf_download_timeout(),
+        move |deadline| {
+            let client = hf_api()?;
+            let repo = hf_repo(model, revision);
+            client
+                .get(&repo, artifact, deadline)
+                .with_context(|| format!("failed to download {artifact}"))
+        },
+    )
+}
+
+#[cfg(test)]
+fn hf_get_model_file_with(
+    client: crate::hf_client::HfClient,
+    timeout: Duration,
+    model: &str,
+    revision: Option<&str>,
+    artifact: &'static str,
+) -> Result<PathBuf> {
+    let model = model.to_string();
+    let revision = revision.map(str::to_string);
+    hf_with_deadline_timeout(
+        &format!("downloading {artifact}"),
+        timeout,
+        move |deadline| {
+            let repo = hf_repo(model, revision);
+            client
+                .get(&repo, artifact, deadline)
+                .with_context(|| format!("failed to download {artifact}"))
+        },
+    )
 }
 
 /// Whether the repository ships `onnx/model.onnx_data` at `revision`,
@@ -286,15 +366,46 @@ fn hf_get_model_file(
 fn hf_sidecar_listed(model: &str, revision: Option<&str>) -> Result<bool> {
     let model = model.to_string();
     let revision = revision.map(str::to_string);
-    hf_with_deadline(&format!("listing the files of {model}"), move || {
-        let info = hf_api_repo(model.clone(), revision)?
-            .info()
-            .with_context(|| format!("failed to list the files of {model}"))?;
-        Ok(info
-            .siblings
-            .iter()
-            .any(|sibling| sibling.rfilename == ONNX_DATA_ARTIFACT))
-    })
+    hf_with_deadline_timeout(
+        &format!("listing the files of {model}"),
+        hf_download_timeout(),
+        move |deadline| {
+            let client = hf_api()?;
+            let repo = hf_repo(model.clone(), revision);
+            let info = client
+                .repo_info(&repo, deadline)
+                .with_context(|| format!("failed to list the files of {model}"))?;
+            Ok(info
+                .siblings
+                .iter()
+                .any(|sibling| sibling.rfilename == ONNX_DATA_ARTIFACT))
+        },
+    )
+}
+
+#[cfg(test)]
+fn hf_sidecar_listed_with(
+    client: crate::hf_client::HfClient,
+    timeout: Duration,
+    model: &str,
+    revision: Option<&str>,
+) -> Result<bool> {
+    let model = model.to_string();
+    let revision = revision.map(str::to_string);
+    hf_with_deadline_timeout(
+        &format!("listing the files of {model}"),
+        timeout,
+        move |deadline| {
+            let repo = hf_repo(model.clone(), revision);
+            let info = client
+                .repo_info(&repo, deadline)
+                .with_context(|| format!("failed to list the files of {model}"))?;
+            Ok(info
+                .siblings
+                .iter()
+                .any(|sibling| sibling.rfilename == ONNX_DATA_ARTIFACT))
+        },
+    )
 }
 
 /// Best-effort probe of Python `site-packages` directories. Does not fail on
@@ -884,11 +995,14 @@ pub fn cached_model_artifacts(model: &str, device: &str) -> Option<ModelArtifact
 
 /// Match hf-hub's HF_HOME precedence without Cache::default's HOME-less panic.
 /// Non-UTF-8 HF_HOME falls back to HOME; no passwd lookup is attempted.
-fn hf_cache_from_env() -> Option<hf_hub::Cache> {
-    let root = match std::env::var("HF_HOME") {
-        Ok(hf_home) => PathBuf::from(hf_home).join("hub"),
-        Err(_) => {
-            let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+fn hf_cache_from_env_values(
+    hf_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<hf_hub::Cache> {
+    let root = match hf_home.and_then(|v| v.to_str()) {
+        Some(hf_home) => PathBuf::from(hf_home).join("hub"),
+        None => {
+            let home = home.filter(|home| !home.is_empty())?;
             PathBuf::from(home)
                 .join(".cache")
                 .join("huggingface")
@@ -896,6 +1010,13 @@ fn hf_cache_from_env() -> Option<hf_hub::Cache> {
         }
     };
     Some(hf_hub::Cache::new(root))
+}
+
+fn hf_cache_from_env() -> Option<hf_hub::Cache> {
+    hf_cache_from_env_values(
+        std::env::var_os("HF_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
 }
 
 const ONNX_ARTIFACT: &str = "onnx/model.onnx";
@@ -1163,6 +1284,14 @@ thread_local! {
 }
 
 impl ModelAuthorization {
+    #[cfg(test)]
+    pub(crate) fn pinned() -> Self {
+        Self {
+            root: None,
+            allow_any: false,
+        }
+    }
+
     pub fn for_project(root: &Path) -> Self {
         let root = std::fs::canonicalize(root).ok();
         let allow_any = allow_any_eligible_from_env()
@@ -1398,13 +1527,12 @@ fn verify_with_refetch<P>(
     Ok(fresh)
 }
 
-/// Remove a cached hf-hub artifact so the next fetch re-downloads it. The
-/// snapshot path hf-hub hands out is a symlink into the cache's `blobs/`
-/// directory; the blob holds the actual corrupted bytes and must go too.
-/// The blob target is only deleted after proving it resolves inside the
-/// cache boundary: a crafted or corrupted link (`../../../../some-file`)
-/// must not get an arbitrary external file deleted on the eviction path.
-/// On containment failure only the symlink itself is removed.
+/// Remove a failing cached snapshot pointer so the next fetch re-downloads and
+/// re-links it. Never unlinks the target blob under `blobs/`: content-addressed
+/// blobs may be shared with another already-verified snapshot (e.g., if a wrong
+/// graph download returned the tokenizer's bytes) or locked by a concurrent
+/// download. The locked downloader (`HfClient::download`) verifies or repairs
+/// the blob itself under `BlobLock` and atomically replaces the snapshot link.
 fn evict_cached_artifact(path: &Path) -> Result<()> {
     // Purge before refetch: identical size/mtime must not reuse the old digest.
     crate::fingerprint::forget_cached_digest(path);
@@ -1415,53 +1543,12 @@ fn evict_cached_artifact(path: &Path) -> Result<()> {
             path.parent().unwrap_or(Path::new("")).join(target)
         };
         crate::fingerprint::forget_cached_digest(&blob);
-        match blob_within_cache_boundary(path, &blob) {
-            Some(true) => {
-                if let Err(e) = std::fs::remove_file(&blob)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(e)
-                        .with_context(|| format!("removing cached blob {}", blob.display()));
-                }
-            }
-            Some(false) => {
-                tracing::warn!(
-                    link = %path.display(),
-                    target = %blob.display(),
-                    "cached artifact symlink resolves outside the model cache; removing only the link"
-                );
-            }
-            // Dangling target: nothing to remove beyond the link itself.
-            None => {}
-        }
     }
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| format!("removing cached artifact {}", path.display())),
     }
-}
-
-/// Containment check for blob eviction. The boundary is derived from the
-/// snapshot link itself: the nearest ancestor holding a `blobs/` directory
-/// is the hf-hub `models--*` cache entry that owns both the snapshot tree
-/// and the blob store. Both sides are canonicalized so `..` components and
-/// symlink hops can't smuggle the resolved target outside the boundary.
-/// `None` means the blob doesn't exist (dangling link); `Some(false)` means
-/// it exists but resolves outside the cache (or no boundary was found).
-fn blob_within_cache_boundary(link: &Path, blob: &Path) -> Option<bool> {
-    let blob_canon = blob.canonicalize().ok()?;
-    let boundary = link
-        .ancestors()
-        .skip(1)
-        .find(|ancestor| ancestor.join("blobs").is_dir());
-    let Some(boundary) = boundary else {
-        return Some(false);
-    };
-    let Ok(boundary_canon) = boundary.canonicalize() else {
-        return Some(false);
-    };
-    Some(blob_canon.starts_with(&boundary_canon))
 }
 
 fn verify_or_refetch_artifact(
@@ -2171,7 +2258,9 @@ impl Embedder {
         }
         let (dim, pooling, pre_pooled) = (self.dim, self.pooling, self.pre_pooled);
         let result = crate::run_control::run_session(&mut self.session, inputs, |outputs| {
-            let (_shape, hidden) = outputs[0].try_extract_tensor::<f32>()?;
+            let first = first_session_output(outputs)?;
+            validate_embedder_output_metadata(first.dtype(), batch_size, seq_len, dim, pre_pooled)?;
+            let (_shape, hidden) = first.try_extract_tensor::<f32>()?;
             pool_hidden(hidden, encodings, seq_len, dim, pooling, pre_pooled)
         });
         self.last_inference_completed = Some(Instant::now());
@@ -2303,7 +2392,7 @@ fn pool_hidden(
             hidden.len(),
             dim
         );
-        return Ok(hidden.chunks_exact(dim).map(l2_normalized).collect());
+        return hidden.chunks_exact(dim).map(l2_normalized).collect();
     }
 
     // detect_dim accepts pre-pooled [batch, dim] outputs, but these loops
@@ -2360,7 +2449,7 @@ fn pool_hidden(
             }
         };
 
-        embeddings.push(l2_normalized(&pooled));
+        embeddings.push(l2_normalized(&pooled)?);
     }
 
     Ok(embeddings)
@@ -2566,25 +2655,118 @@ fn embed_in_length_order(
     BatchPlan::new(texts, batch_size, max_text_bytes, max_batch_bytes).run(texts, stats, embed)
 }
 
-fn l2_normalized(vector: &[f32]) -> Vec<f32> {
-    let norm: f32 = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        vector.iter().map(|v| v / norm).collect()
+fn first_session_output<'a, 'r>(
+    outputs: &'a ort::session::SessionOutputs<'r>,
+) -> Result<ort::value::ValueRef<'a>> {
+    outputs
+        .values()
+        .next()
+        .context("embedding model produced no outputs")
+}
+
+/// Validate the runtime tensor dtype, rank, dimensions, and byte length BEFORE
+/// calling `ort`'s `try_extract_tensor`, which computes `shape.num_elements()`
+/// with unchecked multiplication before constructing a slice.
+fn validate_embedder_output_metadata(
+    dtype: &ort::value::ValueType,
+    batch_size: usize,
+    seq_len: usize,
+    dim: usize,
+    pre_pooled: bool,
+) -> Result<usize> {
+    let (ty, shape) = match dtype {
+        ort::value::ValueType::Tensor { ty, shape, .. } => (ty, &shape[..]),
+        other => anyhow::bail!("embedding output is {other:?}, expected a Float32 tensor"),
+    };
+    ensure!(
+        *ty == ort::value::TensorElementType::Float32,
+        "embedding output tensor has dtype {ty:?}, expected Float32"
+    );
+    let expected_batch =
+        i64::try_from(batch_size).context("embedding batch size exceeds i64 range")?;
+    let expected_dim = i64::try_from(dim).context("embedding dim exceeds i64 range")?;
+    let expected = if pre_pooled {
+        match shape {
+            [rows, cols] => {
+                ensure!(
+                    *rows == expected_batch && *cols == expected_dim,
+                    "embedding output shape {shape:?} does not match expected pooled [batch={batch_size}, dim={dim}]"
+                );
+                batch_size
+                    .checked_mul(dim)
+                    .context("pooled output size overflow")?
+            }
+            _ => anyhow::bail!(
+                "unexpected pre-pooled embedding output shape {shape:?} (rank {}); expected [batch={batch_size}, dim={dim}]",
+                shape.len()
+            ),
+        }
     } else {
-        vector.to_vec()
+        let expected_seq =
+            i64::try_from(seq_len).context("embedding sequence length exceeds i64 range")?;
+        match shape {
+            [rows, seq, cols] => {
+                ensure!(
+                    *rows == expected_batch && *seq == expected_seq && *cols == expected_dim,
+                    "embedding output shape {shape:?} does not match expected token-level [batch={batch_size}, seq={seq_len}, dim={dim}]"
+                );
+                batch_size
+                    .checked_mul(seq_len)
+                    .and_then(|n| n.checked_mul(dim))
+                    .context("token-level output size overflow")?
+            }
+            _ => anyhow::bail!(
+                "unexpected token-level embedding output shape {shape:?} (rank {}); expected [batch={batch_size}, seq={seq_len}, dim={dim}]",
+                shape.len()
+            ),
+        }
+    };
+    let byte_len = expected
+        .checked_mul(std::mem::size_of::<f32>())
+        .context("embedding output tensor byte length overflow")?;
+    ensure!(
+        byte_len <= isize::MAX as usize,
+        "embedding output tensor byte length ({byte_len}) exceeds Rust slice limit"
+    );
+    Ok(expected)
+}
+
+fn l2_normalized(vector: &[f32]) -> Result<Vec<f32>> {
+    ensure!(
+        vector.iter().all(|v| v.is_finite()),
+        "embedding vector contains non-finite (NaN/Inf) values"
+    );
+    let norm_sq: f32 = vector.iter().map(|v| v * v).sum();
+    ensure!(
+        norm_sq.is_finite(),
+        "embedding vector L2 norm overflowed to non-finite value"
+    );
+    let norm = norm_sq.sqrt();
+    if norm > 0.0 {
+        let normalized: Vec<f32> = vector.iter().map(|v| v / norm).collect();
+        ensure!(
+            normalized.iter().all(|v| v.is_finite()),
+            "normalized embedding vector contains non-finite values"
+        );
+        Ok(normalized)
+    } else {
+        Ok(vector.to_vec())
     }
 }
 
 /// Rank of the first output tensor when the graph declares it.
 fn output_rank(session: &Session) -> Option<usize> {
-    match session.outputs()[0].dtype() {
+    match session.outputs().first()?.dtype() {
         ort::value::ValueType::Tensor { shape, .. } => Some(shape.len()),
         _ => None,
     }
 }
 
 fn detect_dim(session: &Session) -> Result<usize> {
-    let output = &session.outputs()[0];
+    let output = session
+        .outputs()
+        .first()
+        .context("embedding model declares no output tensors")?;
     if let ort::value::ValueType::Tensor { shape, .. } = output.dtype()
         && let Some(&d) = shape.last()
         && d > 0
@@ -2803,6 +2985,30 @@ pub mod test_support {
             ms_opset.extend(pb_field_varint(2, 1));
             model.extend(pb_field_bytes(8, &ms_opset));
         }
+        model
+    }
+
+    /// Build a minimal valid ONNX protobuf declaring zero graph outputs.
+    #[cfg(test)]
+    pub(crate) fn zero_output_onnx_bytes() -> Vec<u8> {
+        const INT64: u64 = 7;
+        let dim_batch = pb_field_bytes(2, b"batch");
+        let dim_seq = pb_field_bytes(2, b"seq");
+        let mut graph = Vec::new();
+        graph.extend(pb_field_bytes(2, b"zero_outputs"));
+        graph.extend(pb_field_bytes(
+            11,
+            &onnx_value_info("input_ids", INT64, &[dim_batch.clone(), dim_seq.clone()]),
+        ));
+        graph.extend(pb_field_bytes(
+            11,
+            &onnx_value_info("attention_mask", INT64, &[dim_batch, dim_seq]),
+        ));
+        let mut opset = pb_field_bytes(1, b"");
+        opset.extend(pb_field_varint(2, 14));
+        let mut model = pb_field_varint(1, 7);
+        model.extend(pb_field_bytes(7, &graph));
+        model.extend(pb_field_bytes(8, &opset));
         model
     }
 
@@ -3244,6 +3450,109 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn l2_normalized_and_pool_hidden_reject_non_finite_and_overflow_while_preserving_zeros() {
+        for bad in [
+            &[f32::INFINITY, 0.0][..],
+            &[f32::NEG_INFINITY, 1.0][..],
+            &[f32::NAN, 1.0][..],
+            &[f32::MAX, f32::MAX][..],
+        ] {
+            assert!(
+                l2_normalized(bad).is_err(),
+                "l2_normalized({bad:?}) must return Err"
+            );
+        }
+        assert_eq!(l2_normalized(&[0.0, 0.0]).unwrap(), vec![0.0, 0.0]);
+
+        let tok = test_word_tokenizer();
+        let enc = tok.encode("a", false).unwrap();
+        let empty_enc = tok.encode("", false).unwrap();
+        let seq_len = 8;
+        let dim = 2;
+
+        // Pre-pooled path rejects NaN, Inf, and norm overflow, while preserving finite zero rows.
+        for bad in [[f32::INFINITY, 0.0], [f32::NAN, 1.0], [f32::MAX, f32::MAX]] {
+            assert!(
+                pool_hidden(&bad, &[&enc], seq_len, dim, PoolingStrategy::Mean, true).is_err(),
+                "pre-pooled pool_hidden({bad:?}) must return Err"
+            );
+        }
+        assert_eq!(
+            pool_hidden(
+                &[0.0, 0.0],
+                &[&enc],
+                seq_len,
+                dim,
+                PoolingStrategy::Mean,
+                true
+            )
+            .unwrap(),
+            vec![vec![0.0, 0.0]]
+        );
+
+        // Mean and CLS pooling paths reject non-finite and overflowed token states.
+        for bad in [[f32::INFINITY, 0.0], [f32::NAN, 1.0], [f32::MAX, f32::MAX]] {
+            let mut hidden = vec![1.0f32; seq_len * dim];
+            hidden[0] = bad[0];
+            hidden[1] = bad[1];
+            assert!(
+                pool_hidden(&hidden, &[&enc], seq_len, dim, PoolingStrategy::Mean, false).is_err(),
+                "mean pool_hidden({bad:?}) must return Err"
+            );
+            assert!(
+                pool_hidden(&hidden, &[&enc], seq_len, dim, PoolingStrategy::Cls, false).is_err(),
+                "cls pool_hidden({bad:?}) must return Err"
+            );
+        }
+
+        // Finite zero-norm rows (both all-zero hidden states and unattended rows
+        // in a mixed batch) remain valid instead of failing the batch.
+        let mut zero_hidden = vec![1.0f32; seq_len * dim];
+        zero_hidden[0] = 0.0;
+        zero_hidden[1] = 0.0;
+        assert_eq!(
+            pool_hidden(
+                &zero_hidden,
+                &[&enc],
+                seq_len,
+                dim,
+                PoolingStrategy::Mean,
+                false
+            )
+            .unwrap(),
+            vec![vec![0.0, 0.0]]
+        );
+        assert_eq!(
+            pool_hidden(
+                &zero_hidden,
+                &[&enc],
+                seq_len,
+                dim,
+                PoolingStrategy::Cls,
+                false
+            )
+            .unwrap(),
+            vec![vec![0.0, 0.0]]
+        );
+
+        let mut mixed_hidden = vec![0.0f32; 2 * seq_len * dim];
+        mixed_hidden[0] = 3.0;
+        mixed_hidden[1] = 4.0;
+        let mixed = pool_hidden(
+            &mixed_hidden,
+            &[&enc, &empty_enc],
+            seq_len,
+            dim,
+            PoolingStrategy::Mean,
+            false,
+        )
+        .unwrap();
+        assert!((mixed[0][0] - 0.6).abs() < 1e-5);
+        assert!((mixed[0][1] - 0.8).abs() < 1e-5);
+        assert_eq!(mixed[1], vec![0.0, 0.0]);
+    }
+
+    #[test]
     fn pinned_pool_key_shares_across_projects_while_unpinned_stays_per_project() {
         let pinned_a = ModelAuthorization {
             root: Some(PathBuf::from("/proj-a")),
@@ -3496,33 +3805,47 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn evicting_a_cached_symlink_removes_blob_and_pointer() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "codesage-evict-symlink-test-{}-{unique}",
-            std::process::id()
-        ));
-        let blobs = root.join("blobs");
-        let snapshots = root.join("snapshots");
+    fn evicting_a_cached_symlink_removes_only_failing_snapshot_and_preserves_shared_blob() {
+        let root = tempfile::tempdir().unwrap();
+        let blobs = root.path().join("blobs");
+        let snapshot_dir = root.path().join("snapshots/rev1");
+        let onnx_dir = snapshot_dir.join("onnx");
         fs::create_dir_all(&blobs).unwrap();
-        fs::create_dir_all(&snapshots).unwrap();
-        let blob = blobs.join("deadbeef");
-        fs::write(&blob, b"corrupted").unwrap();
-        let pointer = snapshots.join("tokenizer.json");
-        std::os::unix::fs::symlink("../blobs/deadbeef", &pointer).unwrap();
+        fs::create_dir_all(&onnx_dir).unwrap();
 
-        evict_cached_artifact(&pointer).unwrap();
+        // Simulate a content-addressed blob shared by a verified tokenizer and
+        // a wrong graph download that returned the tokenizer's bytes.
+        let shared_bytes = b"verified-tokenizer-payload";
+        let shared_blob = blobs.join("shared-content-addressed-sha256");
+        fs::write(&shared_blob, shared_bytes).unwrap();
 
-        let pointer_gone = pointer.symlink_metadata().is_err();
-        let blob_gone = !blob.exists();
-        let _ = fs::remove_dir_all(&root);
-        assert!(pointer_gone, "snapshot symlink should be gone");
+        let tokenizer_pointer = snapshot_dir.join("tokenizer.json");
+        let graph_pointer = onnx_dir.join("model.onnx");
+        std::os::unix::fs::symlink(
+            "../../blobs/shared-content-addressed-sha256",
+            &tokenizer_pointer,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../../blobs/shared-content-addressed-sha256",
+            &graph_pointer,
+        )
+        .unwrap();
+
+        evict_cached_artifact(&graph_pointer).unwrap();
+
         assert!(
-            blob_gone,
-            "blob holding the corrupted bytes should be gone too"
+            graph_pointer.symlink_metadata().is_err(),
+            "failing graph snapshot symlink must be removed"
+        );
+        assert!(
+            shared_blob.is_file(),
+            "shared content-addressed blob must not be unlinked on snapshot eviction"
+        );
+        assert_eq!(
+            fs::read(&tokenizer_pointer).unwrap(),
+            shared_bytes,
+            "already-verified tokenizer snapshot must stay intact after evicting graph snapshot"
         );
     }
 
@@ -3725,20 +4048,24 @@ pub(crate) mod tests {
     #[test]
     fn artifact_resolution_is_gated_on_the_allowlist_before_any_lookup() {
         // The fingerprint path resolves model files by the repo-supplied
-        // name; an unvalidated name must fail here, offline, before hf-hub
-        // is asked for anything (the environment leaves the override unset
-        // for this test binary).
-        if allow_any_model_from_env() {
-            return;
-        }
-        let err = resolve_model_artifacts("evil/backdoored-model", "cpu")
-            .expect_err("unallowlisted model must not be resolved");
-        assert!(
-            err.to_string()
-                .contains("not on CodeSage's validated-model allowlist"),
-            "{err:#}"
-        );
-        assert_eq!(cached_model_artifacts("evil/backdoored-model", "cpu"), None);
+        // name; an unvalidated name must fail here, offline, before any
+        // hub lookup. Using a thread-local pinned authorization scope avoids
+        // mutating process-wide env vars across parallel tests even when the
+        // outer shell sets CODESAGE_ALLOW_ANY_MODEL=1.
+        ModelAuthorization::pinned().scope(|| {
+            assert!(
+                !allow_any_model_from_env(),
+                "pinned authorization scope must disable allow-any bypass"
+            );
+            let err = resolve_model_artifacts("evil/backdoored-model", "cpu")
+                .expect_err("unallowlisted model must not be resolved");
+            assert!(
+                err.to_string()
+                    .contains("not on CodeSage's validated-model allowlist"),
+                "{err:#}"
+            );
+            assert_eq!(cached_model_artifacts("evil/backdoored-model", "cpu"), None);
+        });
     }
 
     /// Creates `root/<artifact>` so a memo hit's existence check passes,
@@ -4456,6 +4783,30 @@ pub(crate) mod tests {
         );
         assert!(hf_download_timeout_from_env_value(Some("0")).is_err());
         assert!(hf_download_timeout_from_env_value(Some("abc")).is_err());
+        assert!(
+            hf_download_timeout_from_env_value(Some(&u64::MAX.to_string())).is_err(),
+            "unrepresentable u64::MAX seconds must be rejected"
+        );
+        assert!(
+            hf_download_timeout_from_env_value(Some(
+                &(MAX_HF_DOWNLOAD_TIMEOUT_SECS + 1).to_string()
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            hf_download_timeout_from_env_value(Some(&MAX_HF_DOWNLOAD_TIMEOUT_SECS.to_string()))
+                .unwrap(),
+            Duration::from_secs(MAX_HF_DOWNLOAD_TIMEOUT_SECS)
+        );
+
+        // Even if a huge Duration reaches compute_hf_deadline, it never panics.
+        let now = Instant::now();
+        assert!(compute_hf_deadline(now, Duration::from_secs(u64::MAX), None).is_err());
+        let work_dl = now + Duration::from_secs(5);
+        assert_eq!(
+            compute_hf_deadline(now, Duration::from_secs(u64::MAX), Some(work_dl)).unwrap(),
+            (work_dl, true)
+        );
     }
 
     #[test]
@@ -4535,54 +4886,16 @@ pub(crate) mod tests {
         );
     }
 
-    /// Serializes the env-seam tests below for `HF_HOME` and `HOME`.
-    /// Every test below restores what it touches via [`SavedEnv`].
-    pub(crate) fn env_lock() -> std::sync::LockResult<std::sync::MutexGuard<'static, ()>> {
-        static LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
-        LOCK.lock()
-    }
-
-    /// Saves one env var and restores it on drop, so a serial env-seam test
-    /// cannot leak into another test if it panics mid-mutation.
-    pub(crate) struct SavedEnv {
-        key: &'static str,
-        old: Option<std::ffi::OsString>,
-    }
-
-    impl SavedEnv {
-        pub(crate) fn set(key: &'static str, value: &str) -> Self {
-            let old = std::env::var_os(key);
-            unsafe { std::env::set_var(key, value) };
-            Self { key, old }
-        }
-
-        pub(crate) fn remove(key: &'static str) -> Self {
-            let old = std::env::var_os(key);
-            unsafe { std::env::remove_var(key) };
-            Self { key, old }
-        }
-    }
-
-    impl Drop for SavedEnv {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.old {
-                    Some(value) => std::env::set_var(self.key, value),
-                    None => std::env::remove_var(self.key),
-                }
-            }
-        }
-    }
-
     #[test]
     fn hf_cache_prefers_hf_home_over_home() {
-        let _lock = env_lock().unwrap_or_else(PoisonError::into_inner);
         let hf_home = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let _hf = SavedEnv::set("HF_HOME", hf_home.path().to_str().unwrap());
-        let _home = SavedEnv::set("HOME", home.path().to_str().unwrap());
 
-        let cache = hf_cache_from_env().expect("a set HF_HOME must resolve");
+        let cache = hf_cache_from_env_values(
+            Some(hf_home.path().as_os_str()),
+            Some(home.path().as_os_str()),
+        )
+        .expect("a set HF_HOME must resolve");
         assert_eq!(
             cache.path(),
             &hf_home.path().join("hub"),
@@ -4590,17 +4903,16 @@ pub(crate) mod tests {
         );
         // The download client builds from that same root without touching
         // the network: construction is the seam under test, not the hub.
-        hf_api().expect("client construction from the resolved cache must succeed");
+        hf_api_from_cache_opt(Some(cache))
+            .expect("client construction from the resolved cache must succeed");
     }
 
     #[test]
     fn hf_cache_falls_back_to_home_when_hf_home_unset() {
-        let _lock = env_lock().unwrap_or_else(PoisonError::into_inner);
         let home = tempfile::tempdir().unwrap();
-        let _hf = SavedEnv::remove("HF_HOME");
-        let _home = SavedEnv::set("HOME", home.path().to_str().unwrap());
 
-        let cache = hf_cache_from_env().expect("a set HOME must resolve");
+        let cache = hf_cache_from_env_values(None, Some(home.path().as_os_str()))
+            .expect("a set HOME must resolve");
         assert_eq!(
             cache.path(),
             &home.path().join(".cache").join("huggingface").join("hub")
@@ -4609,24 +4921,20 @@ pub(crate) mod tests {
 
     #[test]
     fn hf_cache_is_unresolvable_without_hf_home_or_home() {
-        let _lock = env_lock().unwrap_or_else(PoisonError::into_inner);
-        let _hf = SavedEnv::remove("HF_HOME");
-        let _home = SavedEnv::remove("HOME");
-
         assert!(
-            hf_cache_from_env().is_none(),
+            hf_cache_from_env_values(None, None).is_none(),
             "with neither variable set there is no cache root (and no HOME-less panic)"
         );
-        let err = hf_api().expect_err("an unresolvable cache root must be an error, not a panic");
+        let err = hf_api_from_cache_opt(None)
+            .expect_err("an unresolvable cache root must be an error, not a panic");
         let msg = err.to_string();
         assert!(
             msg.contains("HF_HOME") && msg.contains("HOME"),
             "the error must name both variables so the fix is actionable: {msg}"
         );
 
-        let _empty_home = SavedEnv::set("HOME", "");
         assert!(
-            hf_cache_from_env().is_none(),
+            hf_cache_from_env_values(None, Some(std::ffi::OsStr::new(""))).is_none(),
             "an empty HOME resolves nothing either"
         );
     }
@@ -5203,5 +5511,1074 @@ pub(crate) mod tests {
             fallback_fp.artifact_digest(),
             stale_cuda_graph_rebound.artifact_digest()
         );
+    }
+
+    #[test]
+    fn hf_stalled_download_times_out_and_drops_worker_lease() {
+        use codesage_protocol::work::WorkControl;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct LeaseDropFlag(Arc<AtomicBool>);
+        impl Drop for LeaseDropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let hf_home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (release_server_tx, release_server_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            // Accept connections and keep them open without sending a single byte
+            // until the test explicitly signals after confirming lease drop.
+            let mut held_streams = Vec::new();
+            listener.set_nonblocking(true).unwrap();
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => held_streams.push(stream),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if release_server_rx.try_recv().is_ok() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = crate::hf_client::HfClient::with_parts(
+            hf_hub::Cache::new(hf_home.path().join("hub")),
+            format!("http://{addr}"),
+            None,
+        )
+        .unwrap();
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let control = WorkControl::new(None);
+        let lease: Arc<dyn Send + Sync> = Arc::new(LeaseDropFlag(Arc::clone(&dropped)));
+        let weak_lease = Arc::downgrade(&lease);
+        control.set_work_lease(weak_lease.clone());
+
+        let started = Instant::now();
+        let result = {
+            let _scope = control.enter();
+            hf_get_model_file_with(
+                client,
+                Duration::from_secs(1),
+                "test/stalled-model",
+                Some("rev-stall"),
+                "tokenizer.json",
+            )
+        };
+        let elapsed = started.elapsed();
+
+        let err = result.expect_err("stalled HF server must time out");
+        assert!(
+            err.to_string().contains("timed out after 1s"),
+            "expected 1s timeout message, got: {err:#}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout took unexpectedly long: {elapsed:?}"
+        );
+
+        // Drop the caller's lease while the server socket is STILL stalled open:
+        // the worker thread must exit on its own via the transport deadline and
+        // release the sole WorkClass::Native lease.
+        drop(lease);
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while (!dropped.load(Ordering::Acquire) || weak_lease.upgrade().is_some())
+            && Instant::now() < wait_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let lease_dropped = dropped.load(Ordering::Acquire) && weak_lease.upgrade().is_none();
+        let _ = release_server_tx.send(());
+        let _ = server.join();
+
+        assert!(
+            lease_dropped,
+            "stalled HF worker failed to exit and release its worker_lease() after timeout"
+        );
+    }
+
+    #[test]
+    fn hf_cancelled_pending_connect_exits_worker_and_drops_lease() {
+        use codesage_protocol::work::{StopReason, WorkControl, WorkStopped};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct LeaseDropFlag(Arc<AtomicBool>);
+        impl Drop for LeaseDropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let hf_home = tempfile::tempdir().unwrap();
+        // Saturate a loopback listener's accept queue so subsequent TCP connects
+        // remain genuinely pending in the kernel handshake until cancelled.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut backlog_fill = Vec::new();
+        let mut saturated = false;
+        for _ in 0..512 {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
+                Ok(stream) => backlog_fill.push(stream),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    saturated = true;
+                    break;
+                }
+                Err(err) => panic!("unexpected error saturating loopback backlog: {err}"),
+            }
+        }
+        assert!(
+            saturated,
+            "failed to saturate loopback listen backlog after {} connections",
+            backlog_fill.len()
+        );
+
+        let (connect_pending_tx, connect_pending_rx) = mpsc::sync_channel::<()>(1);
+        let client = crate::hf_client::HfClient::with_parts(
+            hf_hub::Cache::new(hf_home.path().join("hub")),
+            format!("http://{addr}"),
+            None,
+        )
+        .unwrap()
+        .with_on_connect_poll_registered(move || {
+            let _ = connect_pending_tx.try_send(());
+        });
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let control = WorkControl::new(None);
+        let lease: Arc<dyn Send + Sync> = Arc::new(LeaseDropFlag(Arc::clone(&dropped)));
+        let weak_lease = Arc::downgrade(&lease);
+        control.set_work_lease(weak_lease.clone());
+
+        let canceller = control.clone();
+        let cancel_thread = thread::spawn(move || {
+            connect_pending_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker must enter connect_tcp_cancellable poll");
+            canceller.cancel(StopReason::ClientCancelled);
+        });
+
+        let started = Instant::now();
+        let result = {
+            let _scope = control.enter();
+            hf_get_model_file_with(
+                client,
+                Duration::from_secs(30),
+                "test/connect-cancel",
+                Some("rev-connect"),
+                "tokenizer.json",
+            )
+        };
+        let elapsed = started.elapsed();
+        cancel_thread.join().unwrap();
+
+        let err = result.expect_err("cancelled pending connect must return WorkStopped");
+        assert_eq!(
+            err.downcast_ref::<WorkStopped>().map(|s| s.reason),
+            Some(StopReason::ClientCancelled),
+            "expected ClientCancelled, got: {err:#}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "pending-connect cancellation took too long: {elapsed:?}"
+        );
+
+        // Confirm the worker exits and releases the Native lease BEFORE dropping
+        // the listener or backlog-filling sockets.
+        drop(lease);
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while (!dropped.load(Ordering::Acquire) || weak_lease.upgrade().is_some())
+            && Instant::now() < wait_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let lease_dropped = dropped.load(Ordering::Acquire) && weak_lease.upgrade().is_none();
+        drop(backlog_fill);
+        drop(listener);
+
+        assert!(
+            lease_dropped,
+            "worker cancelled during pending TCP connect must exit promptly and drop worker_lease()"
+        );
+    }
+
+    #[test]
+    fn hf_cancelled_body_stream_exits_worker_drops_lease_and_cleans_lock() {
+        use codesage_protocol::work::{StopReason, WorkControl, WorkStopped};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct LeaseDropFlag(Arc<AtomicBool>);
+        impl Drop for LeaseDropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        const CANCEL_ETAG: &str =
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let hf_home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (body_stalled_tx, body_stalled_rx) = mpsc::sync_channel::<()>(1);
+        let (release_server_tx, release_server_rx) = mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            let mut held = Vec::new();
+            for req_idx in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let mut has_range = false;
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("range:") {
+                        has_range = true;
+                    }
+                }
+                if req_idx == 0 && has_range {
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         x-repo-commit: 0123456789abcdef0123456789abcdef01234567\r\n\
+                         x-linked-etag: \"{CANCEL_ETAG}\"\r\n\
+                         Content-Range: bytes 0-0/1024\r\n\
+                         Content-Length: 1\r\n\
+                         Connection: close\r\n\r\n\
+                         x"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         x-repo-commit: 0123456789abcdef0123456789abcdef01234567\r\n\
+                         etag: \"{CANCEL_ETAG}\"\r\n\
+                         Content-Length: 1024\r\n\
+                         Connection: close\r\n\r\n\
+                         partial-16-bytes"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    let _ = body_stalled_tx.send(());
+                    held.push(stream);
+                    let _ = release_server_rx.recv_timeout(Duration::from_secs(10));
+                    break;
+                }
+            }
+        });
+
+        let client = crate::hf_client::HfClient::with_parts(
+            hf_hub::Cache::new(hf_home.path().join("hub")),
+            format!("http://{addr}"),
+            None,
+        )
+        .unwrap();
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let control = WorkControl::new(None);
+        let lease: Arc<dyn Send + Sync> = Arc::new(LeaseDropFlag(Arc::clone(&dropped)));
+        let weak_lease = Arc::downgrade(&lease);
+        control.set_work_lease(weak_lease.clone());
+
+        let canceller = control.clone();
+        let cancel_thread = thread::spawn(move || {
+            body_stalled_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            canceller.cancel(StopReason::ClientCancelled);
+        });
+
+        let result = {
+            let _scope = control.enter();
+            hf_get_model_file_with(
+                client,
+                Duration::from_secs(30),
+                "test/cancel-model",
+                Some("rev-cancel"),
+                "tokenizer.json",
+            )
+        };
+        cancel_thread.join().unwrap();
+
+        let err = result.expect_err("cancelled download must return WorkStopped");
+        assert_eq!(
+            err.downcast_ref::<WorkStopped>().map(|s| s.reason),
+            Some(StopReason::ClientCancelled),
+            "expected ClientCancelled, got: {err:#}"
+        );
+
+        drop(lease);
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while (!dropped.load(Ordering::Acquire) || weak_lease.upgrade().is_some())
+            && Instant::now() < wait_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let lease_dropped = dropped.load(Ordering::Acquire) && weak_lease.upgrade().is_none();
+        let _ = release_server_tx.send(());
+        let _ = server.join();
+
+        assert!(
+            lease_dropped,
+            "cancelled streaming HF worker must exit promptly (<3s, not 30s) and drop its lease"
+        );
+
+        // Lock file stays on disk unlocked (preserving shared inode with hf-hub),
+        // and partial bytes remain in `.part` for a subsequent Range resume.
+        let blobs_dir = hf_home.path().join("hub/models--test--cancel-model/blobs");
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(blobs_dir.join(format!("{CANCEL_ETAG}.lock")))
+            .unwrap();
+        lock_file
+            .try_lock()
+            .expect("cancelled worker must release the advisory blob lock");
+        let _ = lock_file.unlock();
+        assert!(
+            blobs_dir.join(format!("{CANCEL_ETAG}.part")).exists(),
+            "partial download should be preserved for resume"
+        );
+    }
+
+    #[test]
+    fn hf_download_and_sidecar_listing_preserve_cache_layout_redirects_and_auth() {
+        use sha2::{Digest, Sha256};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+        let hf_home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let payload = b"hello-from-local-hf-hub-payload";
+        let etag = hex::encode(Sha256::digest(payload));
+        let etag_srv = etag.clone();
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let req_counter = Arc::clone(&request_count);
+        let auth_log = Arc::clone(&seen_auth);
+        let stop_flag = Arc::clone(&stop_server);
+        let pinned_body_path = format!("/test/ok-model/resolve/{COMMIT}/onnx/model.onnx");
+
+        let server = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(conn) => conn,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                stream.set_nonblocking(false).unwrap();
+                req_counter.fetch_add(1, Ordering::SeqCst);
+
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                let mut has_range = false;
+                let mut auth_header = None;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if lower.starts_with("range:") {
+                        has_range = true;
+                    } else if lower.starts_with("authorization:") {
+                        auth_header = Some(line["authorization:".len()..].trim().to_string());
+                    }
+                }
+                auth_log.lock().unwrap().push(auth_header);
+
+                if path == "/test/ok-model/resolve/rev42/onnx/model.onnx" && has_range {
+                    // Relative redirect during metadata probe.
+                    let resp = "HTTP/1.1 302 Found\r\n\
+                                Location: /redirected/model.onnx\r\n\
+                                Content-Length: 0\r\n\
+                                Connection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if path == "/redirected/model.onnx" && has_range {
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         x-repo-commit: {COMMIT}\r\n\
+                         x-linked-etag: \"{etag_srv}\"\r\n\
+                         Content-Range: bytes 0-0/{}\r\n\
+                         Content-Length: 1\r\n\
+                         Connection: close\r\n\r\n\
+                         h",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if path == pinned_body_path {
+                    // Body transfer must pin to the probed immutable commit hash.
+                    // Pause longer than IO_SLICE_TIMEOUT mid-body to verify uninterrupted streaming.
+                    let half = payload.len() / 2;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         x-repo-commit: {COMMIT}\r\n\
+                         etag: \"{etag_srv}\"\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&payload[..half]);
+                    let _ = stream.flush();
+                    thread::sleep(Duration::from_millis(250));
+                    let _ = stream.write_all(&payload[half..]);
+                } else if path == "/api/models/test/ok-model/revision/rev42" {
+                    let body = r#"{"siblings":[{"rfilename":"onnx/model.onnx"},{"rfilename":"onnx/model.onnx_data"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Content-Type: application/json\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n\
+                         {body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let client = crate::hf_client::HfClient::with_parts(
+            hf_hub::Cache::new(hf_home.path().join("hub")),
+            format!("http://{addr}"),
+            Some("test-secret-token".to_string()),
+        )
+        .unwrap();
+
+        let downloaded = hf_get_model_file_with(
+            client.clone(),
+            Duration::from_secs(5),
+            "test/ok-model",
+            Some("rev42"),
+            ONNX_ARTIFACT,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&downloaded).unwrap(), payload);
+        assert_eq!(
+            downloaded,
+            hf_home.path().join(format!(
+                "hub/models--test--ok-model/snapshots/{COMMIT}/onnx/model.onnx"
+            ))
+        );
+        assert_eq!(
+            fs::read_to_string(hf_home.path().join("hub/models--test--ok-model/refs/rev42"))
+                .unwrap(),
+            COMMIT
+        );
+        let blobs_dir = hf_home.path().join("hub/models--test--ok-model/blobs");
+        assert!(blobs_dir.join(&etag).is_file());
+        assert!(
+            !blobs_dir.join(format!("{etag}.part")).exists(),
+            "completed download must rename .part into the final blob"
+        );
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(blobs_dir.join(format!("{etag}.lock")))
+            .unwrap();
+        lock_file
+            .try_lock()
+            .expect("completed download must release the shared blob lock");
+        let _ = lock_file.unlock();
+
+        let after_first = request_count.load(Ordering::SeqCst);
+        let cached = hf_get_model_file_with(
+            client.clone(),
+            Duration::from_secs(5),
+            "test/ok-model",
+            Some("rev42"),
+            ONNX_ARTIFACT,
+        )
+        .unwrap();
+        assert_eq!(cached, downloaded);
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            after_first,
+            "second lookup must hit local cache with zero network requests"
+        );
+
+        assert!(
+            hf_sidecar_listed_with(
+                client,
+                Duration::from_secs(5),
+                "test/ok-model",
+                Some("rev42"),
+            )
+            .unwrap()
+        );
+
+        let auth_values = seen_auth.lock().unwrap().clone();
+        assert!(!auth_values.is_empty());
+        assert!(
+            auth_values
+                .iter()
+                .all(|h| h.as_deref() == Some("Bearer test-secret-token")),
+            "every endpoint request must carry bearer auth: {auth_values:?}"
+        );
+
+        stop_server.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn hf_env_wiring_reads_endpoint_tokens_and_timeout_in_isolated_process() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::process::Command;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        if let Ok(mode) = std::env::var("CODESAGE_TEST_HF_ENV_CHILD") {
+            match mode.as_str() {
+                "http" => {
+                    let expected_timeout: u64 = std::env::var("CODESAGE_TEST_EXPECTED_TIMEOUT")
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    assert_eq!(hf_download_timeout(), Duration::from_secs(expected_timeout));
+                    assert!(hf_sidecar_listed("test/env-model", Some("rev1")).unwrap());
+                }
+                "cache_home_fallback" => {
+                    let expected_hub = PathBuf::from(std::env::var("HOME").unwrap())
+                        .join(".cache/huggingface/hub");
+                    let cache = hf_cache_from_env().expect("HOME fallback must resolve");
+                    assert_eq!(cache.path(), &expected_hub);
+                    hf_api().expect("hf_api() must succeed with HOME fallback");
+                }
+                "cache_unresolvable" => {
+                    assert!(hf_cache_from_env().is_none());
+                    let err = hf_api().expect_err("missing HF_HOME and HOME must fail");
+                    let msg = err.to_string();
+                    assert!(msg.contains("HF_HOME") && msg.contains("HOME"), "{msg}");
+                }
+                other => panic!("unexpected child mode: {other}"),
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let test_name =
+            "model::tests::hf_env_wiring_reads_endpoint_tokens_and_timeout_in_isolated_process";
+
+        let run_http_child_case = |env_token: Option<&str>,
+                                   cached_token: Option<&str>|
+         -> Option<String> {
+            let hf_home = tempfile::tempdir().unwrap();
+            if let Some(tok) = cached_token {
+                fs::write(hf_home.path().join("token"), format!("{tok}\n")).unwrap();
+            }
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen_auth = Arc::new(Mutex::new(None::<String>));
+            let seen_auth_srv = Arc::clone(&seen_auth);
+            let stop_server = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop_server);
+
+            let server = thread::spawn(move || {
+                const MAX_REQ_BYTES: usize = 16 * 1024;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(conn) => conn,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut req_buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !stop_flag.load(Ordering::Acquire)
+                        && Instant::now() < deadline
+                        && req_buf.len() < MAX_REQ_BYTES
+                        && !req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                    {
+                        let cap = (MAX_REQ_BYTES - req_buf.len()).min(chunk.len());
+                        match stream.read(&mut chunk[..cap]) {
+                            Ok(0) => break,
+                            Ok(n) => req_buf.extend_from_slice(&chunk[..n]),
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::TimedOut
+                                        | std::io::ErrorKind::Interrupted
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if stop_flag.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        break;
+                    }
+                    let req_text = String::from_utf8_lossy(&req_buf);
+                    for line in req_text.lines() {
+                        if line.to_ascii_lowercase().starts_with("authorization:") {
+                            *seen_auth_srv.lock().unwrap() =
+                                Some(line["authorization:".len()..].trim().to_string());
+                        }
+                    }
+                    let body = r#"{"siblings":[{"rfilename":"onnx/model.onnx_data"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                    break;
+                }
+            });
+
+            let mut cmd = Command::new(&exe);
+            cmd.args(["--exact", test_name, "--nocapture"])
+                .env("CODESAGE_TEST_HF_ENV_CHILD", "http")
+                .env("CODESAGE_TEST_EXPECTED_TIMEOUT", "7")
+                .env("HF_HOME", hf_home.path())
+                .env("HF_ENDPOINT", format!("http://{addr}"))
+                .env(HF_DOWNLOAD_TIMEOUT_ENV, "7")
+                .env("NO_PROXY", "127.0.0.1,localhost")
+                .env_remove("HTTP_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("ALL_PROXY")
+                .env_remove("all_proxy");
+            match env_token {
+                Some(tok) => {
+                    cmd.env("HF_TOKEN", tok);
+                }
+                None => {
+                    cmd.env_remove("HF_TOKEN");
+                }
+            }
+
+            let output = cmd.output();
+            stop_server.store(true, Ordering::Release);
+            let _ = server.join();
+            let output = output.unwrap();
+            assert!(
+                output.status.success(),
+                "isolated HF env child failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            seen_auth.lock().unwrap().clone()
+        };
+
+        assert_eq!(
+            run_http_child_case(Some("env-secret-token"), Some("cached-ignored-token")).as_deref(),
+            Some("Bearer env-secret-token"),
+            "HF_TOKEN must take precedence over cached <HF_HOME>/token"
+        );
+        assert_eq!(
+            run_http_child_case(None, Some("cached-file-token")).as_deref(),
+            Some("Bearer cached-file-token"),
+            "unset HF_TOKEN must fall back to cached <HF_HOME>/token"
+        );
+
+        let home_dir = tempfile::tempdir().unwrap();
+        let home_fallback_out = Command::new(&exe)
+            .args(["--exact", test_name, "--nocapture"])
+            .env("CODESAGE_TEST_HF_ENV_CHILD", "cache_home_fallback")
+            .env_remove("HF_HOME")
+            .env("HOME", home_dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            home_fallback_out.status.success(),
+            "isolated HOME fallback child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&home_fallback_out.stdout),
+            String::from_utf8_lossy(&home_fallback_out.stderr)
+        );
+
+        let unresolvable_out = Command::new(&exe)
+            .args(["--exact", test_name, "--nocapture"])
+            .env("CODESAGE_TEST_HF_ENV_CHILD", "cache_unresolvable")
+            .env_remove("HF_HOME")
+            .env_remove("HOME")
+            .output()
+            .unwrap();
+        assert!(
+            unresolvable_out.status.success(),
+            "isolated unresolvable cache child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&unresolvable_out.stdout),
+            String::from_utf8_lossy(&unresolvable_out.stderr)
+        );
+    }
+
+    #[test]
+    fn hf_malformed_repo_info_leaves_sidecar_retryable_until_valid_listing() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hf_home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let info_calls = Arc::new(AtomicUsize::new(0));
+        let info_calls_srv = Arc::clone(&info_calls);
+        let server = thread::spawn(move || {
+            let responses = [
+                // Missing required `siblings` array.
+                r#"{"id":"test/malformed-list"}"#,
+                // Positional tuple-array shape that derived serde would accept as empty siblings.
+                r#"[[]]"#,
+                // Positional sibling array instead of object with string `rfilename`.
+                r#"{"siblings":[["onnx/model.onnx"]]}"#,
+                // Duplicate `siblings` key (last-wins under serde_json::Value would hide sidecar).
+                r#"{"siblings":[{"rfilename":"onnx/model.onnx_data"}],"siblings":[]}"#,
+                // Duplicate `rfilename` key inside sibling object.
+                r#"{"siblings":[{"rfilename":"onnx/model.onnx_data","rfilename":"onnx/model.onnx"}]}"#,
+                // Valid object listing settling sidecar absence.
+                r#"{"siblings":[{"rfilename":"onnx/model.onnx"}]}"#,
+            ];
+            for body in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                info_calls_srv.fetch_add(1, Ordering::SeqCst);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let client = crate::hf_client::HfClient::with_parts(
+            hf_hub::Cache::new(hf_home.path().join("hub")),
+            format!("http://{addr}"),
+            None,
+        )
+        .unwrap();
+
+        let sidecar_fetches = Cell::new(0u32);
+        let resolve = || {
+            let client = client.clone();
+            resolve_hf_artifact_paths(
+                Some(root.path()),
+                "test/malformed-list",
+                Some("rev-malformed"),
+                ONNX_ARTIFACT,
+                SidecarExpectation::Unknown,
+                |artifact| {
+                    if artifact == ONNX_DATA_ARTIFACT {
+                        sidecar_fetches.set(sidecar_fetches.get() + 1);
+                        return Err(anyhow::anyhow!("transient sidecar failure"));
+                    }
+                    Ok(fake_fetch(root.path(), artifact))
+                },
+                || {
+                    hf_sidecar_listed_with(
+                        client,
+                        Duration::from_secs(5),
+                        "test/malformed-list",
+                        Some("rev-malformed"),
+                    )
+                },
+            )
+            .unwrap()
+        };
+
+        // Calls 1-5: each malformed/duplicate-key shape fails -> sidecar stays retryable.
+        for expected in 1..=5u32 {
+            let out = resolve();
+            assert_eq!(out.2, None);
+            assert_eq!(sidecar_fetches.get(), expected);
+            assert_eq!(info_calls.load(Ordering::SeqCst), expected as usize);
+        }
+
+        // Call 6: valid listing settles sidecar absence.
+        let sixth = resolve();
+        assert_eq!(sixth.2, None);
+        assert_eq!(sidecar_fetches.get(), 6);
+        assert_eq!(info_calls.load(Ordering::SeqCst), 6);
+
+        // Call 7: now settled as absent, no further sidecar fetch or info call.
+        let _seventh = resolve();
+        assert_eq!(sidecar_fetches.get(), 6);
+        assert_eq!(info_calls.load(Ordering::SeqCst), 6);
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn hf_continuous_1xx_stream_times_out_and_drops_worker_lease() {
+        use codesage_protocol::work::WorkControl;
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct LeaseDropFlag(Arc<AtomicBool>);
+        impl Drop for LeaseDropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let hf_home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop_server);
+
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                while !stop_flag.load(Ordering::Acquire) {
+                    if stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+
+        let client = crate::hf_client::HfClient::with_parts(
+            hf_hub::Cache::new(hf_home.path().join("hub")),
+            format!("http://{addr}"),
+            None,
+        )
+        .unwrap();
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let control = WorkControl::new(None);
+        let lease: Arc<dyn Send + Sync> = Arc::new(LeaseDropFlag(Arc::clone(&dropped)));
+        let weak_lease = Arc::downgrade(&lease);
+        control.set_work_lease(weak_lease.clone());
+
+        let result = {
+            let _scope = control.enter();
+            hf_sidecar_listed_with(
+                client,
+                Duration::from_secs(1),
+                "test/1xx-lease",
+                Some("rev1"),
+            )
+        };
+        assert!(result.is_err(), "1xx stream must fail instead of hanging");
+
+        drop(lease);
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while (!dropped.load(Ordering::Acquire) || weak_lease.upgrade().is_some())
+            && Instant::now() < wait_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let lease_dropped = dropped.load(Ordering::Acquire) && weak_lease.upgrade().is_none();
+        stop_server.store(true, Ordering::Release);
+        let _ = server.join();
+
+        assert!(
+            lease_dropped,
+            "worker facing continuous 1xx stream must exit and release worker_lease() while peer remains connected"
+        );
+    }
+
+    #[test]
+    fn pre_extraction_embedder_metadata_guard_rejects_bad_dtype_rank_dims_and_byte_overflow() {
+        use ort::value::{Shape, SymbolicDimensions, TensorElementType, ValueType};
+
+        let tensor = |ty: TensorElementType, dims: &[i64]| ValueType::Tensor {
+            ty,
+            shape: Shape::new(dims.iter().copied()),
+            dimension_symbols: SymbolicDimensions::empty(dims.len()),
+        };
+
+        assert_eq!(
+            validate_embedder_output_metadata(
+                &tensor(TensorElementType::Float32, &[2, 4]),
+                2,
+                8,
+                4,
+                true
+            )
+            .unwrap(),
+            8
+        );
+        assert_eq!(
+            validate_embedder_output_metadata(
+                &tensor(TensorElementType::Float32, &[2, 8, 4]),
+                2,
+                8,
+                4,
+                false
+            )
+            .unwrap(),
+            64
+        );
+
+        // Wrong dtype and non-tensor values fail before extraction.
+        assert!(
+            validate_embedder_output_metadata(
+                &tensor(TensorElementType::Float16, &[2, 4]),
+                2,
+                8,
+                4,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_embedder_output_metadata(
+                &ValueType::Sequence(Box::new(tensor(TensorElementType::Float32, &[2, 4]))),
+                2,
+                8,
+                4,
+                true
+            )
+            .is_err()
+        );
+
+        // Wrong rank / mismatched dimensions / negative dims fail before extraction.
+        assert!(
+            validate_embedder_output_metadata(
+                &tensor(TensorElementType::Float32, &[2, 8, 4]),
+                2,
+                8,
+                4,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_embedder_output_metadata(
+                &tensor(TensorElementType::Float32, &[2, 4]),
+                2,
+                8,
+                4,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_embedder_output_metadata(
+                &tensor(TensorElementType::Float32, &[2, -1]),
+                2,
+                8,
+                4,
+                true
+            )
+            .is_err()
+        );
+
+        // Byte-length exceeding isize::MAX fails before try_extract_tensor.
+        let huge_dim = (isize::MAX as usize / std::mem::size_of::<f32>()) + 1;
+        assert!(
+            validate_embedder_output_metadata(
+                &tensor(TensorElementType::Float32, &[1, huge_dim as i64]),
+                1,
+                8,
+                huge_dim,
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn zero_output_model_and_empty_session_outputs_fail_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = ort_environment().unwrap();
+
+        // 1. A 0-output ONNX graph must either fail cleanly at commit or fail cleanly in
+        //    output_rank / detect_dim / first_session_output without indexing panics.
+        let zero_path = dir.path().join("zero_outputs.onnx");
+        fs::write(&zero_path, test_support::zero_output_onnx_bytes()).unwrap();
+        if let Ok(mut session) = Session::builder(&env).unwrap().commit_from_file(&zero_path) {
+            assert_eq!(output_rank(&session), None);
+            let err = detect_dim(&session).expect_err("0-output session must fail detect_dim");
+            assert!(err.to_string().contains("no output tensors"), "{err:#}");
+            let ids = ort::value::Tensor::from_array(([1usize, 1], vec![1i64])).unwrap();
+            let mask = ort::value::Tensor::from_array(([1usize, 1], vec![1i64])).unwrap();
+            let outputs = session
+                .run(ort::inputs!["input_ids" => ids, "attention_mask" => mask])
+                .unwrap();
+            let err = first_session_output(&outputs)
+                .expect_err("0-output run must return Err instead of panicking");
+            assert!(err.to_string().contains("no outputs"), "{err:#}");
+        }
+
+        // 2. Always verify first_session_output against a genuine empty SessionOutputs.
+        let tiny_path = dir.path().join("tiny.onnx");
+        fs::write(&tiny_path, tiny_onnx_bytes(2, false, None)).unwrap();
+        let mut session = Session::builder(&env)
+            .unwrap()
+            .commit_from_file(&tiny_path)
+            .unwrap();
+        let ids = ort::value::Tensor::from_array(([1usize, 1], vec![1i64])).unwrap();
+        let mask = ort::value::Tensor::from_array(([1usize, 1], vec![1i64])).unwrap();
+        let mut outputs = session
+            .run(ort::inputs!["input_ids" => ids, "attention_mask" => mask])
+            .unwrap();
+        assert!(outputs.remove("embeddings").is_some());
+        assert_eq!(outputs.len(), 0);
+        let err = first_session_output(&outputs)
+            .expect_err("empty SessionOutputs must fail without panicking");
+        assert!(err.to_string().contains("no outputs"), "{err:#}");
     }
 }
