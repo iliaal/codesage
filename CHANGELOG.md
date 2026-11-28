@@ -3,6 +3,7 @@
 ### Changed
 
 - Model downloads through an HTTP proxy percent-decode the user name and password from `HTTPS_PROXY`/`HTTP_PROXY`; write a literal `%` in proxy credentials as `%25`.
+- `codesage index` of Python projects writes each import site in `python_bindings` rows as a `[file, to_name, line, col]` array instead of an object, so a full structural index of Django (2,980 files, `--no-semantic`) went from 24.8 s to 19.2 s median (-22.6% time, 9 interleaved runs) and the index from 1.53 GB to 1.15 GB. Query output is unchanged, and older versions and existing indexes read both forms.
 
 ## [0.57.1] - 2026-11-30
 
