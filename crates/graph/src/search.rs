@@ -520,6 +520,7 @@ fn apply_offset_and_limit<T>(rows: &mut Vec<T>, offset: usize, limit: usize) {
     rows.truncate(limit);
 }
 
+#[cfg(test)]
 fn bm25_search_candidates(
     db: &Database,
     match_expr: &str,
@@ -527,9 +528,44 @@ fn bm25_search_candidates(
     languages: Option<&[&str]>,
     paths: Option<&[&str]>,
 ) -> Result<Vec<RawSearchRow>> {
-    db.search_bm25(match_expr, fetch_limit, languages, paths)
+    let owned: Option<Vec<String>> = paths.map(|ps| ps.iter().map(|p| (*p).to_string()).collect());
+    let globset = owned.as_deref().map(path_globset).transpose()?;
+    bm25_search_candidates_filtered(
+        db,
+        match_expr,
+        fetch_limit,
+        languages,
+        paths,
+        globset.as_ref(),
+    )
 }
 
+fn bm25_search_candidates_filtered(
+    db: &Database,
+    match_expr: &str,
+    fetch_limit: usize,
+    languages: Option<&[&str]>,
+    paths: Option<&[&str]>,
+    path_filter: Option<&GlobSet>,
+) -> Result<Vec<RawSearchRow>> {
+    let empty_filter =
+        languages.is_some_and(|ls| ls.is_empty()) || paths.is_some_and(|ps| ps.is_empty());
+    if empty_filter || fetch_limit == 0 {
+        // Probe the FTS table at LIMIT 1 + shadow checks so corrupt/missing
+        // sidecars still surface, while returning zero rows.
+        db.probe_bm25(match_expr)?;
+        return Ok(Vec::new());
+    }
+    if let Some(globset) = path_filter {
+        db.search_bm25_matching(match_expr, fetch_limit, languages, |path| {
+            globset.is_match(path)
+        })
+    } else {
+        db.search_bm25(match_expr, fetch_limit, languages, None)
+    }
+}
+
+#[cfg(test)]
 fn bm25_candidates_with_fallback(
     db: &Database,
     match_expr: &str,
@@ -538,7 +574,36 @@ fn bm25_candidates_with_fallback(
     languages: Option<&[&str]>,
     paths: Option<&[&str]>,
 ) -> Result<Vec<RawSearchRow>> {
-    let rows = bm25_search_candidates(db, match_expr, fetch_limit, languages, paths)?;
+    let owned: Option<Vec<String>> = paths.map(|ps| ps.iter().map(|p| (*p).to_string()).collect());
+    let globset = owned.as_deref().map(path_globset).transpose()?;
+    bm25_candidates_with_fallback_filtered(
+        db,
+        match_expr,
+        query,
+        fetch_limit,
+        languages,
+        paths,
+        globset.as_ref(),
+    )
+}
+
+fn bm25_candidates_with_fallback_filtered(
+    db: &Database,
+    match_expr: &str,
+    query: &str,
+    fetch_limit: usize,
+    languages: Option<&[&str]>,
+    paths: Option<&[&str]>,
+    path_filter: Option<&GlobSet>,
+) -> Result<Vec<RawSearchRow>> {
+    let rows = bm25_search_candidates_filtered(
+        db,
+        match_expr,
+        fetch_limit,
+        languages,
+        paths,
+        path_filter,
+    )?;
     if !rows.is_empty() {
         return Ok(rows);
     }
@@ -548,7 +613,7 @@ fn bm25_candidates_with_fallback(
     if fallback.is_empty() || fallback == match_expr {
         return Ok(rows);
     }
-    bm25_search_candidates(db, &fallback, fetch_limit, languages, paths)
+    bm25_search_candidates_filtered(db, &fallback, fetch_limit, languages, paths, path_filter)
 }
 
 /// Return one cross-encoder score per candidate. The callback owns locking so
@@ -601,6 +666,7 @@ fn path_globset(patterns: &[String]) -> Result<GlobSet> {
         .context("failed to build search path globset")
 }
 
+#[cfg(test)]
 fn path_filtered_knn_candidates(
     db: &Database,
     embedding_bytes: &[u8],
@@ -612,6 +678,25 @@ fn path_filtered_knn_candidates(
         return Ok(Vec::new());
     }
     let globset = path_globset(path_patterns)?;
+    path_filtered_knn_candidates_with_globset(
+        db,
+        embedding_bytes,
+        semantic_fetch,
+        languages,
+        &globset,
+    )
+}
+
+fn path_filtered_knn_candidates_with_globset(
+    db: &Database,
+    embedding_bytes: &[u8],
+    semantic_fetch: usize,
+    languages: Option<&[Language]>,
+    globset: &GlobSet,
+) -> Result<Vec<RawSearchRow>> {
+    if semantic_fetch == 0 {
+        return Ok(Vec::new());
+    }
     let fetch = semantic_fetch
         .saturating_mul(PATH_FILTER_KNN_OVERFETCH)
         .min(MAX_PATH_FILTER_KNN_FETCH);
@@ -645,6 +730,9 @@ pub fn search_page(
 ) -> Result<SearchResults> {
     let limit = req.limit.unwrap_or(10);
     let offset = req.offset.unwrap_or(0);
+    let languages = req.languages.as_deref();
+    let path_patterns = req.paths.as_deref();
+    let path_filter = path_patterns.map(path_globset).transpose()?;
 
     let known_symbols = extract_known_symbols(db, &req.query)?;
     let has_symbols = !known_symbols.is_empty();
@@ -666,64 +754,64 @@ pub fn search_page(
         .saturating_mul(overfetch)
         .min(limit.max(MAX_SEMANTIC_FETCH));
 
-    let hybrid_gate = match hybrid_mode() {
-        HybridMode::Always => true,
-        HybridMode::Never => false,
-        HybridMode::Gated => query_has_rare_literal(db, &req.query).unwrap_or(false),
+    let (hybrid_gate, gate_error) = match hybrid_mode() {
+        HybridMode::Always => (true, None),
+        HybridMode::Never => (false, None),
+        HybridMode::Gated => match query_has_rare_literal(db, &req.query) {
+            Ok(has_rare) => (has_rare, None),
+            Err(error) => (false, Some(error)),
+        },
     };
 
-    let rows = if let Some(path_patterns) = &req.paths {
-        path_filtered_knn_candidates(
+    let rows = if let Some(globset) = &path_filter {
+        path_filtered_knn_candidates_with_globset(
             db,
             &embedding_bytes,
             semantic_fetch,
-            req.languages.as_deref(),
-            path_patterns,
+            languages,
+            globset,
         )?
     } else {
-        semantic_knn_candidates(
-            db,
-            &embedding_bytes,
-            semantic_fetch,
-            req.languages.as_deref(),
-        )?
+        semantic_knn_candidates(db, &embedding_bytes, semantic_fetch, languages)?
     };
 
     // A triggered gate can still yield no BM25 hits; reranking depends on actual fusion.
     let mut fused = false;
     let mut lexical_fallback_reason = None;
     let mut fusion_reason = "Hybrid retrieval gate did not enable lexical lookup".to_string();
-    let rows = if hybrid_gate {
+    let rows = if let Some(error) = gate_error {
+        fusion_reason = format!("Lexical lookup failed; retained dense candidates: {error}");
+        lexical_fallback_reason = Some(fusion_reason.clone());
+        rows
+    } else if hybrid_gate {
         let match_expr = build_fts_match_query(&req.query);
         if match_expr.is_empty() {
             fusion_reason = "No usable code terms in the lexical MATCH expression".into();
             rows
         } else {
             // Filter before fusion or excluded languages can displace valid candidates.
-            let bm25_languages: Option<Vec<&str>> = req
-                .languages
-                .as_ref()
-                .map(|ls| ls.iter().map(|l| l.as_str()).collect());
-            let bm25_paths: Option<Vec<&str>> = req
-                .paths
-                .as_ref()
-                .map(|p| p.iter().map(|s| s.as_str()).collect());
+            let bm25_languages: Option<Vec<&str>> =
+                languages.map(|ls| ls.iter().map(|l| l.as_str()).collect());
+            let bm25_paths: Option<Vec<&str>> =
+                path_patterns.map(|p| p.iter().map(|s| s.as_str()).collect());
             let bm25_rows = if qualified_groups_enabled() {
-                bm25_candidates_with_fallback(
+                bm25_candidates_with_fallback_filtered(
                     db,
                     &match_expr,
                     &req.query,
                     semantic_fetch,
                     bm25_languages.as_deref(),
                     bm25_paths.as_deref(),
+                    path_filter.as_ref(),
                 )
             } else {
-                bm25_search_candidates(
+                bm25_search_candidates_filtered(
                     db,
                     &match_expr,
                     semantic_fetch,
                     bm25_languages.as_deref(),
                     bm25_paths.as_deref(),
+                    path_filter.as_ref(),
                 )
             };
             match bm25_rows {
@@ -748,9 +836,12 @@ pub fn search_page(
     };
 
     let mut rows = rows;
-    if let Some(languages) = &req.languages {
+    if let Some(languages) = languages {
         let allowed: HashSet<&str> = languages.iter().map(|lang| lang.as_str()).collect();
         rows.retain(|row| allowed.contains(row.language.as_str()));
+    }
+    if let Some(globset) = &path_filter {
+        rows.retain(|row| globset.is_match(row.file_path.as_str()));
     }
 
     let semantic_results: Vec<SearchResult> = rows
@@ -823,8 +914,8 @@ pub fn search_page(
             &mut results,
             &req.query,
             req.explain,
-            req.languages.as_deref(),
-            req.paths.as_deref(),
+            languages,
+            path_patterns,
         )?;
     }
 
@@ -6318,6 +6409,355 @@ mod explanation_tests {
         assert!(
             empty.is_empty(),
             "existing empty-pool behavior is preserved"
+        );
+    }
+
+    #[test]
+    fn bare_identifier_lexical_failure_discloses_corrupt_and_dropped_fts_vocab() {
+        for populated in [true, false] {
+            for mode in [
+                "drop_both",
+                "drop_fts_only",
+                "corrupt_vocab",
+                "drop_fts_data",
+                "drop_vocab_and_data",
+                "drop_fts_content",
+            ] {
+                for limit in [10usize, 0usize] {
+                    let db = Database::open_in_memory().unwrap();
+                    if populated {
+                        seed(&db);
+                    }
+                    let mut req = request("AbsentNeedle");
+                    req.limit = Some(limit);
+                    let dense = search_page(&db, &embedding(0.0), None, &req).unwrap();
+                    assert!(dense.lexical_fallback_reason.is_none());
+
+                    let fts = codesage_storage::schema::fts_table_name(db.chunk_table_name());
+                    let vocab = format!("{fts}_vocab");
+                    let data = format!("{fts}_data");
+                    let content = format!("{fts}_content");
+                    match mode {
+                        "drop_both" => {
+                            db.execute_raw_for_tests(&format!("DROP TABLE \"{vocab}\""))
+                                .unwrap();
+                            db.execute_raw_for_tests(&format!("DROP TABLE \"{fts}\""))
+                                .unwrap();
+                        }
+                        "drop_fts_only" => {
+                            db.execute_raw_for_tests(&format!("DROP TABLE \"{fts}\""))
+                                .unwrap();
+                        }
+                        "corrupt_vocab" => {
+                            db.execute_raw_for_tests(&format!("DROP TABLE \"{vocab}\""))
+                                .unwrap();
+                            db.execute_raw_for_tests(&format!(
+                                "CREATE TABLE \"{vocab}\" (broken INTEGER)"
+                            ))
+                            .unwrap();
+                        }
+                        "drop_fts_data" => {
+                            db.execute_raw_for_tests(&format!("DROP TABLE \"{data}\""))
+                                .unwrap();
+                        }
+                        "drop_vocab_and_data" => {
+                            db.execute_raw_for_tests(&format!("DROP TABLE \"{vocab}\""))
+                                .unwrap();
+                            db.execute_raw_for_tests(&format!("DROP TABLE \"{data}\""))
+                                .unwrap();
+                        }
+                        "drop_fts_content" => {
+                            db.execute_raw_for_tests(&format!("DROP TABLE \"{content}\""))
+                                .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+
+                    let plain = search_page(&db, &embedding(0.0), None, &req).unwrap();
+                    req.explain = true;
+                    let explained = search_page(&db, &embedding(0.0), None, &req).unwrap();
+
+                    assert!(
+                        plain.lexical_fallback_reason.is_some(),
+                        "{mode} (populated={populated}, limit={limit}): bare identifier query must disclose lexical failure"
+                    );
+                    assert_eq!(
+                        plain.lexical_fallback_reason, explained.lexical_fallback_reason,
+                        "{mode} (populated={populated}, limit={limit})"
+                    );
+                    assert_eq!(
+                        serde_json::to_value(&plain.results).unwrap(),
+                        serde_json::to_value(&dense.results).unwrap(),
+                        "{mode} (populated={populated}, limit={limit}): dense results must be preserved"
+                    );
+                    for row in &explained.results {
+                        let fusion = &row.trace.as_ref().unwrap()[1];
+                        assert_eq!(
+                            Some(fusion.reason.as_str()),
+                            plain.lexical_fallback_reason.as_deref(),
+                            "{mode} (populated={populated}, limit={limit})"
+                        );
+                        assert_chain(row);
+                    }
+                }
+            }
+        }
+
+        // Legacy index: main FTS table intact, only `_vocab` absent -> no false failure.
+        let db = Database::open_in_memory().unwrap();
+        seed(&db);
+        let fts = codesage_storage::schema::fts_table_name(db.chunk_table_name());
+        let vocab = format!("{fts}_vocab");
+        db.execute_raw_for_tests(&format!("DROP TABLE \"{vocab}\""))
+            .unwrap();
+        let page = search_page(&db, &embedding(0.0), None, &request("AbsentNeedle")).unwrap();
+        assert!(
+            page.lexical_fallback_reason.is_none(),
+            "legacy index missing only _vocab must not report lexical failure: {:?}",
+            page.lexical_fallback_reason
+        );
+
+        // Common bare identifier present in every chunk (df = 1.0 >= 1%): on a
+        // healthy DB it skips BM25, so a matching `_vocab` row must still
+        // validate `_content` and disclose corruption.
+        let db = Database::open_in_memory().unwrap();
+        for (path, body) in [
+            ("src/a.rs", "pub fn CommonToken_v1() {}"),
+            ("src/b.rs", "pub fn CommonToken_v1() {}"),
+        ] {
+            db.insert_chunks(path, "rust", &[(body, 1, 2, embedding(0.0).as_slice())])
+                .unwrap();
+        }
+        let healthy = search_page(&db, &embedding(0.0), None, &request("CommonToken_v1")).unwrap();
+        assert!(healthy.lexical_fallback_reason.is_none());
+        let fts = codesage_storage::schema::fts_table_name(db.chunk_table_name());
+        let content = format!("{fts}_content");
+        db.execute_raw_for_tests(&format!("DROP TABLE \"{content}\""))
+            .unwrap();
+        let corrupt = search_page(&db, &embedding(0.0), None, &request("CommonToken_v1")).unwrap();
+        assert!(
+            corrupt.lexical_fallback_reason.is_some(),
+            "matching vocab row must still validate _content and disclose corruption"
+        );
+    }
+
+    #[test]
+    fn empty_paths_filter_behaves_consistently_across_dense_bm25_and_stem_scan() {
+        let db = Database::open_in_memory().unwrap();
+        seed(&db);
+        for query in [
+            "where is authentication handled",
+            "use `AuthHandler` here",
+            "AuthHandler",
+        ] {
+            let mut empty_paths = request(query);
+            empty_paths.paths = Some(Vec::new());
+            empty_paths.explain = true;
+            let page = search_page(&db, &embedding(0.0), None, &empty_paths).unwrap();
+            assert!(
+                page.results.is_empty(),
+                "paths: Some(vec![]) must return 0 results for {query} (no BM25 leak): {:?}",
+                page.results
+            );
+            assert!(page.lexical_fallback_reason.is_none(), "{query}");
+
+            let mut empty_langs = request(query);
+            empty_langs.languages = Some(Vec::new());
+            empty_langs.explain = true;
+            let page = search_page(&db, &embedding(0.0), None, &empty_langs).unwrap();
+            assert!(
+                page.results.is_empty(),
+                "languages: Some(vec![]) must return 0 results for {query}: {:?}",
+                page.results
+            );
+            assert!(page.lexical_fallback_reason.is_none(), "{query}");
+        }
+
+        // With `_data` or `_content` dropped, empty allowlists and nonmatching
+        // probes must still return zero rows AND disclose lexical failure.
+        for suffix in ["_data", "_content"] {
+            let db = Database::open_in_memory().unwrap();
+            seed(&db);
+            let fts = codesage_storage::schema::fts_table_name(db.chunk_table_name());
+            let shadow = format!("{fts}{suffix}");
+            db.execute_raw_for_tests(&format!("DROP TABLE \"{shadow}\""))
+                .unwrap();
+
+            let mut empty_paths = request("use `AbsentNeedle` here");
+            empty_paths.paths = Some(Vec::new());
+            let page = search_page(&db, &embedding(0.0), None, &empty_paths).unwrap();
+            assert!(page.results.is_empty());
+            assert!(
+                page.lexical_fallback_reason.is_some(),
+                "paths: Some(vec![]) must disclose dropped FTS {suffix} shadow table"
+            );
+
+            let mut empty_langs = request("use `AbsentNeedle` here");
+            empty_langs.languages = Some(Vec::new());
+            let page = search_page(&db, &embedding(0.0), None, &empty_langs).unwrap();
+            assert!(page.results.is_empty());
+            assert!(
+                page.lexical_fallback_reason.is_some(),
+                "languages: Some(vec![]) must disclose dropped FTS {suffix} shadow table"
+            );
+
+            let nonmatching = request("use `AbsentNeedle` here");
+            let page = search_page(&db, &embedding(0.0), None, &nonmatching).unwrap();
+            assert!(
+                page.lexical_fallback_reason.is_some(),
+                "nonmatching backticked query must disclose dropped FTS {suffix} shadow table"
+            );
+        }
+    }
+
+    #[test]
+    fn brace_glob_path_filter_applies_identically_to_dense_and_bm25() {
+        let db = Database::open_in_memory().unwrap();
+        // Fill the dense neighborhood with matching-path decoys so dense KNN at
+        // limit=2 cannot reach the far-embedding BM25 targets.
+        for index in 0..12 {
+            db.insert_chunks(
+                &format!("src/a/decoy_{index:02}.rs"),
+                "rust",
+                &[(
+                    &format!("pub fn decoy_{index}() {{}}"),
+                    1,
+                    2,
+                    embedding(0.0).as_slice(),
+                )],
+            )
+            .unwrap();
+        }
+        db.insert_chunks(
+            "src/a/hit.rs",
+            "rust",
+            &[(
+                "pub fn BraceNeedleAlpha() {}",
+                1,
+                2,
+                embedding(1.0).as_slice(),
+            )],
+        )
+        .unwrap();
+        db.insert_chunks(
+            "src/b/hit.rs",
+            "rust",
+            &[(
+                "pub fn BraceNeedleAlpha() {}",
+                1,
+                2,
+                embedding(0.95).as_slice(),
+            )],
+        )
+        .unwrap();
+        // Higher-scoring excluded hits that must neither leak nor displace targets.
+        for index in 0..15 {
+            db.insert_chunks(
+                &format!("src/c/excluded_{index:02}.rs"),
+                "rust",
+                &[(
+                    "BraceNeedleAlpha BraceNeedleAlpha BraceNeedleAlpha DisplaceNeedle DisplaceNeedle",
+                    1,
+                    2,
+                    embedding(0.0).as_slice(),
+                )],
+            )
+            .unwrap();
+        }
+        db.insert_chunks(
+            "src/target.rs",
+            "rust",
+            &[(
+                "// longer prose body mentioning DisplaceNeedle once far from dense query",
+                1,
+                2,
+                embedding(1.0).as_slice(),
+            )],
+        )
+        .unwrap();
+        db.insert_chunks(
+            "src/é.rs",
+            "rust",
+            &[(
+                "pub fn UnicodeNeedleAlpha() {}",
+                1,
+                2,
+                embedding(1.0).as_slice(),
+            )],
+        )
+        .unwrap();
+        for name in ["src/ab.rs", "src/cd.rs", "src/ef.rs"] {
+            db.insert_chunks(
+                name,
+                "rust",
+                &[(
+                    "pub fn two_byte_decoy() {}",
+                    1,
+                    2,
+                    embedding(0.0).as_slice(),
+                )],
+            )
+            .unwrap();
+        }
+
+        // 1. Brace glob admits both targets via BM25 (not dense coincidence).
+        let mut req = request("use `BraceNeedleAlpha` here");
+        req.paths = Some(vec!["src/{a,b}/*.rs".into()]);
+        req.limit = Some(2);
+        req.explain = true;
+        let page = search_page(&db, &embedding(0.0), None, &req).unwrap();
+        let paths: Vec<&str> = page.results.iter().map(|r| r.file_path.as_str()).collect();
+        assert!(
+            paths.contains(&"src/a/hit.rs") && paths.contains(&"src/b/hit.rs"),
+            "BM25 must admit both brace-glob targets, got {paths:?}"
+        );
+        for row in &page.results {
+            let trace = row.trace.as_ref().unwrap();
+            assert_eq!(
+                trace[0].signals.as_ref().unwrap().dense_rank,
+                None,
+                "target must be admitted by BM25, not dense KNN: {row:?}"
+            );
+            assert!(
+                trace[1].signals.as_ref().unwrap().bm25_rank.is_some(),
+                "target must carry bm25_rank evidence: {row:?}"
+            );
+        }
+
+        // 2. At limit=1 with 15 higher-scoring excluded hits and a mixed exact+brace
+        // allowlist, the sole matching hit must not be displaced before globset runs.
+        let mut mixed = request("use `DisplaceNeedle` here");
+        mixed.paths = Some(vec!["src/target.rs".into(), "src/{a,b}/*.rs".into()]);
+        mixed.limit = Some(1);
+        mixed.explain = true;
+        let page = search_page(&db, &embedding(0.0), None, &mixed).unwrap();
+        assert_eq!(page.results.len(), 1, "{:?}", page.results);
+        assert_eq!(page.results[0].file_path, "src/target.rs");
+        let trace = page.results[0].trace.as_ref().unwrap();
+        assert_eq!(trace[0].signals.as_ref().unwrap().dense_rank, None);
+        assert_eq!(trace[1].signals.as_ref().unwrap().bm25_rank, Some(1));
+
+        // 3. Unicode path matched by globset (`src/??.rs` matches 2-byte UTF-8 `é`)
+        // must also match in BM25, never rejected by SQLite GLOB.
+        let mut unicode = request("use `UnicodeNeedleAlpha` here");
+        unicode.paths = Some(vec!["src/??.rs".into()]);
+        unicode.limit = Some(1);
+        unicode.explain = true;
+        let page = search_page(&db, &embedding(0.0), None, &unicode).unwrap();
+        assert_eq!(page.results.len(), 1, "{:?}", page.results);
+        assert_eq!(page.results[0].file_path, "src/é.rs");
+        let trace = page.results[0].trace.as_ref().unwrap();
+        assert_eq!(trace[0].signals.as_ref().unwrap().dense_rank, None);
+        assert_eq!(trace[1].signals.as_ref().unwrap().bm25_rank, Some(1));
+
+        // 4. Non-matching brace glob returns zero rows.
+        let mut only_excluded = request("use `BraceNeedleAlpha` here");
+        only_excluded.paths = Some(vec!["src/{d,e}/*.rs".into()]);
+        let empty = search_page(&db, &embedding(0.0), None, &only_excluded).unwrap();
+        assert!(
+            empty.results.is_empty(),
+            "non-matching brace glob must return 0 rows, got {:?}",
+            empty.results
         );
     }
 }

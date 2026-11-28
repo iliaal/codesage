@@ -84,6 +84,15 @@ pub(crate) fn check(
     db: &Database,
     files: &[String],
 ) -> Result<RemovedDefinitionCheck> {
+    check_with_git_deadline(root, db, files, GIT_DEADLINE)
+}
+
+fn check_with_git_deadline(
+    root: &Path,
+    db: &Database,
+    files: &[String],
+    git_budget: Duration,
+) -> Result<RemovedDefinitionCheck> {
     let mut gaps = Gaps::default();
     let cwd = std::env::current_dir().ok();
     let mut paths = BTreeSet::new();
@@ -124,16 +133,17 @@ pub(crate) fn check(
         return Ok(gaps.finish(None));
     }
 
-    let git_deadline = Instant::now() + GIT_DEADLINE;
+    let git_deadline = Instant::now() + git_budget;
     // No repository or an unborn HEAD: nothing can have been removed.
-    if git_output(
-        root,
-        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-        git_deadline,
-    )
-    .is_none()
-    {
-        return Ok(gaps.finish(None));
+    match crate::drift::check_head_commit(root, git_deadline) {
+        crate::drift::HeadCommitStatus::Present => {}
+        crate::drift::HeadCommitStatus::Absent => return Ok(gaps.finish(None)),
+        crate::drift::HeadCommitStatus::Failed { timed_out } => {
+            gaps.git_deadline = timed_out || Instant::now() >= git_deadline;
+            return Ok(gaps.finish(Some(
+                "Removed-definition check did not run: Git HEAD could not be listed".to_string(),
+            )));
+        }
     }
     let Some(head_oids) = head_blobs(root, &considered, git_deadline) else {
         gaps.git_deadline = Instant::now() >= git_deadline;
@@ -2009,5 +2019,158 @@ mod tests {
         assert!(rust_chain(&[("src/b.rs", "fn used(x: i32) -> i32 { x }\n")], &["b"]).is_some());
         assert!(js_chain("export function used(x) { return x; }\n", "").is_none());
         assert!(js_chain("function used(x) { return x; }\n", "").is_some());
+    }
+
+    #[test]
+    fn non_git_and_unborn_head_stay_silent_while_git_failures_and_timeouts_disclose() {
+        // (a) Genuine non-git directory stays silent when no ancestor holds .git.
+        let nongit = tempfile::tempdir().unwrap();
+        let probe = Command::new("git")
+            .args(["rev-parse", "--git-dir"])
+            .current_dir(nongit.path())
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        if probe.status.code() == Some(128)
+            && String::from_utf8_lossy(&probe.stderr)
+                .to_ascii_lowercase()
+                .contains("not a git repository")
+        {
+            write(nongit.path(), "lib.py", "def other():\n    return 2\n");
+            let index = nongit.path().join("index.sqlite");
+            reindex(nongit.path(), &index);
+            let db = Database::open_read_only(&index).unwrap();
+            let outcome = check(nongit.path(), &db, &["lib.py".to_string()]).unwrap();
+            assert!(outcome.objection.is_none());
+            assert!(
+                outcome.notes.is_empty(),
+                "non-git dir must not emit a note: {:?}",
+                outcome.notes
+            );
+        } else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "precondition missing under CI: tempdir lies inside a Git repository"
+            );
+        }
+
+        // (b) Genuine unborn HEAD (fresh `git init` and orphan branch) stays silent.
+        let unborn = tempfile::tempdir().unwrap();
+        write(unborn.path(), "lib.py", "def other():\n    return 2\n");
+        git(unborn.path(), &["init", "-q"]);
+        let index = unborn.path().join("index.sqlite");
+        reindex(unborn.path(), &index);
+        let db = Database::open_read_only(&index).unwrap();
+        let outcome = check(unborn.path(), &db, &["lib.py".to_string()]).unwrap();
+        assert!(outcome.objection.is_none());
+        assert!(
+            outcome.notes.is_empty(),
+            "unborn HEAD must not emit a note: {:?}",
+            outcome.notes
+        );
+
+        // (c) Exit 128 git failure (corrupt .git/config) discloses skipped check.
+        let (bad_cfg, path) = fixture();
+        let db = Database::open_read_only(&path).unwrap();
+        write(bad_cfg.path(), "lib.py", "def other():\n    return 2\n");
+        let cfg_path = bad_cfg.path().join(".git/config");
+        let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        cfg.push_str("\n[broken\n");
+        std::fs::write(&cfg_path, cfg).unwrap();
+        let outcome = check(bad_cfg.path(), &db, &["lib.py".to_string()]).unwrap();
+        assert!(outcome.objection.is_none());
+        assert!(
+            outcome
+                .notes
+                .iter()
+                .any(|n| n == "Removed-definition check did not run: Git HEAD could not be listed"),
+            "exit-128 config failure must disclose skipped check: {:?}",
+            outcome.notes
+        );
+        assert!(
+            outcome.notes.iter().all(|n| !n.contains("Git deadline")),
+            "non-timeout failure must not claim deadline: {:?}",
+            outcome.notes
+        );
+
+        // (d) Corrupt/empty/malformed HEAD discloses skipped check (never silent).
+        for head_bytes in [
+            "0123456789abcdef0123456789abcdef01234567\n",
+            "",
+            "not-a-valid-head\n",
+        ] {
+            let (bad_head, path) = fixture();
+            let db = Database::open_read_only(&path).unwrap();
+            write(bad_head.path(), "lib.py", "def other():\n    return 2\n");
+            std::fs::write(bad_head.path().join(".git/HEAD"), head_bytes).unwrap();
+            let outcome = check(bad_head.path(), &db, &["lib.py".to_string()]).unwrap();
+            assert!(outcome.objection.is_none());
+            assert!(
+                outcome
+                    .notes
+                    .iter()
+                    .any(|n| n
+                        == "Removed-definition check did not run: Git HEAD could not be listed"),
+                "malformed HEAD {head_bytes:?} must disclose skipped check: {:?}",
+                outcome.notes
+            );
+        }
+
+        // (e) Stalled git rev-parse timing out discloses both deadline and skipped check.
+        let (stalled, path) = fixture();
+        let db = Database::open_read_only(&path).unwrap();
+        write(stalled.path(), "lib.py", "def other():\n    return 2\n");
+        let fifo = stalled.path().join("stall.config");
+        match Command::new("mkfifo").arg(&fifo).output() {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => panic!(
+                "mkfifo {} failed with {}: {}",
+                fifo.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let reason = "mkfifo unavailable";
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "precondition missing under CI: {reason}"
+                );
+                eprintln!("skipping timeout assertion: {reason}");
+                return;
+            }
+            Err(error) => panic!("cannot execute mkfifo {}: {error}", fifo.display()),
+        }
+        let cfg_path = stalled.path().join(".git/config");
+        let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        cfg.push_str(&format!("\n[include]\n\tpath = {}\n", fifo.display()));
+        std::fs::write(&cfg_path, cfg).unwrap();
+
+        let started = Instant::now();
+        let outcome = check_with_git_deadline(
+            stalled.path(),
+            &db,
+            &["lib.py".to_string()],
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(outcome.objection.is_none());
+        assert!(
+            outcome
+                .notes
+                .iter()
+                .any(|n| n == "Removed-definition check: Git deadline reached"),
+            "timeout must record git deadline: {:?}",
+            outcome.notes
+        );
+        assert!(
+            outcome
+                .notes
+                .iter()
+                .any(|n| n == "Removed-definition check did not run: Git HEAD could not be listed"),
+            "timeout must disclose skipped check: {:?}",
+            outcome.notes
+        );
     }
 }

@@ -1071,20 +1071,28 @@ fn brief(text: &str, detail: DescribeDetail) -> String {
     format!("{}…", &text[..end])
 }
 
-pub(crate) fn read_regular(root: &Path, relative: &str, limit: u64) -> Result<Vec<u8>> {
-    ensure!(
-        !Path::new(relative).is_absolute()
-            && Path::new(relative)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_))),
-        "invalid repository-relative path"
-    );
-    let root = root.canonicalize()?;
+pub(crate) fn read_regular_counted(
+    root: &Path,
+    relative: &str,
+    limit: u64,
+) -> std::result::Result<Vec<u8>, (anyhow::Error, u64)> {
+    let err_zero = |error: anyhow::Error| (error, 0u64);
+    if Path::new(relative).is_absolute()
+        || !Path::new(relative)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err((anyhow::anyhow!("invalid repository-relative path"), 0));
+    }
+    let root = root.canonicalize().map_err(|e| err_zero(e.into()))?;
     let path = root.join(relative);
-    ensure!(
-        path.canonicalize()?.starts_with(&root),
-        "path escapes project root"
-    );
+    if !path
+        .canonicalize()
+        .map_err(|e| err_zero(e.into()))?
+        .starts_with(&root)
+    {
+        return Err((anyhow::anyhow!("path escapes project root"), 0));
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -1092,15 +1100,22 @@ pub(crate) fn read_regular(root: &Path, relative: &str, limit: u64) -> Result<Ve
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
-    let file = options.open(path)?;
-    ensure!(file.metadata()?.is_file(), "path is not a regular file");
+    let file = options.open(path).map_err(|e| err_zero(e.into()))?;
+    if !file.metadata().map_err(|e| err_zero(e.into()))?.is_file() {
+        return Err((anyhow::anyhow!("path is not a regular file"), 0));
+    }
     let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "file exceeds describe read limit"
-    );
+    if let Err(error) = file.take(limit.saturating_add(1)).read_to_end(&mut bytes) {
+        return Err((error.into(), (bytes.len() as u64).min(limit)));
+    }
+    if bytes.len() as u64 > limit {
+        return Err((anyhow::anyhow!("file exceeds describe read limit"), limit));
+    }
     Ok(bytes)
+}
+
+pub(crate) fn read_regular(root: &Path, relative: &str, limit: u64) -> Result<Vec<u8>> {
+    read_regular_counted(root, relative, limit).map_err(|(error, _)| error)
 }
 
 #[cfg(test)]

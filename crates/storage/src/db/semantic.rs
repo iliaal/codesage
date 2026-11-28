@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
 
 use super::{Database, drop_chunk_table_group, quote_ident};
@@ -183,6 +183,24 @@ fn push_language_filter(
     for lang in languages {
         param_values.push(Box::new(lang.to_string()));
     }
+}
+
+pub(crate) fn bm25_matching_scan_sql(fts: &str, language_count: usize) -> String {
+    let t = quote_ident(fts);
+    let mut conditions = vec![format!("\"{t}\" MATCH ?1")];
+    if language_count > 0 {
+        let placeholders: Vec<String> =
+            (0..language_count).map(|i| format!("?{}", i + 2)).collect();
+        conditions.push(format!("language IN ({})", placeholders.join(",")));
+    }
+    // Omit ORDER BY and `content` so SQLite streams FTS5 hits in O(1) memory
+    // without materializing a temp B-tree over large chunk bodies.
+    format!(
+        "SELECT rowid, file_path, start_line, end_line, bm25(\"{t}\") AS score
+         FROM \"{t}\"
+         WHERE {}",
+        conditions.join(" AND ")
+    )
 }
 
 /// Unprivileged free space (f_bavail × f_frsize), or None if unavailable.
@@ -861,7 +879,8 @@ impl Database {
         if self.chunk_table.is_empty() {
             return Ok(Vec::new());
         }
-        let t = quote_ident(&self.fts_table());
+        let fts = self.fts_table();
+        let t = quote_ident(&fts);
         let mut conditions = vec![format!("\"{t}\" MATCH ?1")];
         let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> =
             vec![Box::new(match_expr.to_string())];
@@ -892,7 +911,240 @@ impl Database {
         let rows: Vec<RawSearchRow> = stmt
             .query_map(params_refs.as_slice(), row_to_raw_search)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            self.check_fts_shadow_tables(&fts)?;
+        }
         Ok(rows)
+    }
+
+    /// BM25 search applying `path_matches` before bounded top-`k` selection so
+    /// globset semantics (braces, `**`, Unicode `?`, mixed allowlists) match
+    /// dense retrieval without buffering all matching `content` blobs in a
+    /// SQLite temp sorter.
+    pub fn search_bm25_matching<F>(
+        &self,
+        match_expr: &str,
+        k: usize,
+        languages: Option<&[&str]>,
+        mut path_matches: F,
+    ) -> Result<Vec<RawSearchRow>>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        use std::cmp::Ordering;
+        use std::collections::BinaryHeap;
+
+        #[derive(Debug)]
+        struct Bm25Candidate {
+            rowid: i64,
+            score: f64,
+            file_path: String,
+            start_line: u32,
+            end_line: u32,
+        }
+
+        impl Bm25Candidate {
+            fn cmp_key(
+                &self,
+                score: f64,
+                file_path: &str,
+                start_line: u32,
+                end_line: u32,
+                rowid: i64,
+            ) -> Ordering {
+                self.score
+                    .total_cmp(&score)
+                    .then_with(|| self.file_path.as_str().cmp(file_path))
+                    .then_with(|| self.start_line.cmp(&start_line))
+                    .then_with(|| self.end_line.cmp(&end_line))
+                    .then_with(|| self.rowid.cmp(&rowid))
+            }
+        }
+
+        impl PartialEq for Bm25Candidate {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp(other) == Ordering::Equal
+            }
+        }
+
+        impl Eq for Bm25Candidate {}
+
+        impl PartialOrd for Bm25Candidate {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        // Max-heap orders the worst candidate (highest score/path/line/rowid)
+        // at the root so `peek`/`pop` evict it in O(log k) with O(k) memory.
+        impl Ord for Bm25Candidate {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.cmp_key(
+                    other.score,
+                    &other.file_path,
+                    other.start_line,
+                    other.end_line,
+                    other.rowid,
+                )
+            }
+        }
+
+        if self.chunk_table.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _snapshot = self.read_snapshot()?;
+        let fts = self.fts_table();
+        if k == 0 {
+            self.probe_fts_sidecar(&fts, match_expr)?;
+            return Ok(Vec::new());
+        }
+        let t = quote_ident(&fts);
+        let active_langs = languages.filter(|langs| !langs.is_empty()).unwrap_or(&[]);
+        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> =
+            vec![Box::new(match_expr.to_string())];
+        for lang in active_langs {
+            param_values.push(Box::new((*lang).to_string()));
+        }
+
+        let sql = bm25_matching_scan_sql(&fts, active_langs.len());
+        let params_refs: Vec<&dyn rusqlite::types::ToSql> =
+            param_values.iter().map(|p| p.as_ref()).collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_refs.as_slice())?;
+        let mut heap: BinaryHeap<Bm25Candidate> = BinaryHeap::with_capacity(k.min(1024));
+        let mut scanned = 0usize;
+        while let Some(row) = rows.next()? {
+            scanned += 1;
+            if scanned.is_multiple_of(256) {
+                codesage_protocol::work::checkpoint()?;
+            }
+            let file_path = row.get_ref(1)?.as_str()?;
+            if !path_matches(file_path) {
+                continue;
+            }
+            let rowid: i64 = row.get(0)?;
+            let start_line: u32 = row.get(2)?;
+            let end_line: u32 = row.get(3)?;
+            let score: f64 = row.get(4)?;
+            if heap.len() == k {
+                if let Some(worst) = heap.peek()
+                    && worst.cmp_key(score, file_path, start_line, end_line, rowid)
+                        != Ordering::Greater
+                {
+                    continue;
+                }
+                heap.pop();
+            }
+            heap.push(Bm25Candidate {
+                rowid,
+                score,
+                file_path: file_path.to_string(),
+                start_line,
+                end_line,
+            });
+        }
+        drop(rows);
+        drop(stmt);
+
+        if heap.is_empty() {
+            self.check_fts_shadow_tables(&fts)?;
+            return Ok(Vec::new());
+        }
+
+        let winners = heap.into_sorted_vec();
+        let hydrate_sql = format!(
+            "SELECT file_path, language, content, start_line, end_line
+             FROM \"{t}\"
+             WHERE rowid = ?1"
+        );
+        let mut hydrate = self.conn.prepare(&hydrate_sql)?;
+        let mut results = Vec::with_capacity(winners.len());
+        for winner in winners {
+            let row = hydrate
+                .query_row(params![winner.rowid], |row| {
+                    Ok(RawSearchRow {
+                        file_path: row.get(0)?,
+                        language: row.get(1)?,
+                        content: row.get(2)?,
+                        start_line: row.get(3)?,
+                        end_line: row.get(4)?,
+                        distance: winner.score as f32,
+                        retrieval: Default::default(),
+                    })
+                })
+                .with_context(|| {
+                    format!(
+                        "hydrating BM25 winner rowid {} from \"{fts}\"",
+                        winner.rowid
+                    )
+                })?;
+            results.push(row);
+        }
+        drop(hydrate);
+        Ok(results)
+    }
+
+    /// Bounded read-only FTS5 health probe that exercises `MATCH` + `bm25` at
+    /// `LIMIT 1` and verifies core shadow tables exist, without returning rows.
+    pub fn probe_bm25(&self, match_expr: &str) -> Result<()> {
+        if self.chunk_table.is_empty() {
+            return Ok(());
+        }
+        self.probe_fts_sidecar(&self.fts_table(), match_expr)
+    }
+
+    fn check_fts_shadow_tables(&self, fts: &str) -> Result<()> {
+        // Shipped FTS5 tables store content and require all five shadow tables;
+        // check using SQLite's ASCII case-folding rules (`COLLATE NOCASE`).
+        let shadows = [
+            format!("{fts}_data"),
+            format!("{fts}_idx"),
+            format!("{fts}_content"),
+            format!("{fts}_docsize"),
+            format!("{fts}_config"),
+        ];
+        let found: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table'
+               AND name COLLATE NOCASE IN (?1, ?2, ?3, ?4, ?5)",
+            params![
+                &shadows[0],
+                &shadows[1],
+                &shadows[2],
+                &shadows[3],
+                &shadows[4]
+            ],
+            |r| r.get(0),
+        )?;
+        if found < shadows.len() as i64 {
+            for shadow in &shadows {
+                let exists = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+                        params![shadow],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                anyhow::ensure!(exists, "no such table: {shadow}");
+            }
+        }
+        Ok(())
+    }
+
+    fn probe_fts_sidecar(&self, fts: &str, match_expr: &str) -> Result<()> {
+        let t = quote_ident(fts);
+        let sql = format!(
+            "SELECT file_path, language, content, start_line, end_line, bm25(\"{t}\") AS score
+             FROM \"{t}\"
+             WHERE \"{t}\" MATCH ?1
+             LIMIT 1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![match_expr])?;
+        let _ = rows.next()?;
+        self.check_fts_shadow_tables(fts)
     }
 
     /// Doc frequency of `token` in the active FTS5 sidecar, as a fraction
@@ -903,10 +1155,10 @@ impl Database {
     /// Uses the `fts5vocab` table in `row` mode: rows are one per term with
     /// `doc` counting the number of distinct docs containing the term.
     pub fn token_doc_frequency(&self, token: &str) -> Result<(u64, u64)> {
-        let total = self.chunk_count()? as u64;
-        if total == 0 {
+        if self.chunk_table.is_empty() {
             return Ok((0, 0));
         }
+        let total = self.chunk_count()? as u64;
         let fts = self.fts_table();
         let vocab = format!("{fts}_vocab");
         let vocab_ident = quote_ident(&vocab);
@@ -916,10 +1168,50 @@ impl Database {
             .conn
             .query_row(&sql, params![&term], |r| r.get::<_, i64>(0));
         let doc: Option<i64> = match doc {
-            Ok(n) => Some(n),
-            Err(rusqlite::Error::QueryReturnedNoRows) => None,
-            Err(rusqlite::Error::SqliteFailure(_, Some(msg))) if msg.contains("no such table") => {
-                return Ok((0, total));
+            Ok(n) => {
+                self.check_fts_shadow_tables(&fts)?;
+                Some(n)
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                if total == 0 {
+                    self.probe_fts_sidecar(&fts, "\"a\"")?;
+                } else {
+                    self.check_fts_shadow_tables(&fts)?;
+                }
+                None
+            }
+            Err(e)
+                if matches!(
+                    &e,
+                    rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("no such table")
+                ) =>
+            {
+                // Only treat missing `_vocab` as zero DF on legacy indexes whose
+                // main FTS table and shadow tables are intact; match SQLite's
+                // ASCII case-insensitive identifier resolution via COLLATE NOCASE.
+                let fts_exists = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+                        params![&fts],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                let vocab_exists = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
+                        params![&vocab],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if fts_exists && !vocab_exists {
+                    self.probe_fts_sidecar(&fts, "\"a\"")?;
+                    return Ok((0, total));
+                }
+                return Err(e.into());
             }
             Err(e) => return Err(e.into()),
         };

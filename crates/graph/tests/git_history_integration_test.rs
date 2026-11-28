@@ -20,6 +20,27 @@ fn codesage_repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn codesage_repo_with_git() -> Option<PathBuf> {
+    let root = codesage_repo_root();
+    let git_marker = root.join(".git");
+    match std::fs::symlink_metadata(&git_marker) {
+        Ok(_) => Some(root),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let reason = format!("codesage repo has no .git/ at {}", root.display());
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "precondition missing under CI: {reason}"
+            );
+            eprintln!("skipping: {reason}");
+            None
+        }
+        Err(error) => panic!(
+            "cannot inspect {} for git integration test: {error}",
+            git_marker.display()
+        ),
+    }
+}
+
 fn init_hermetic_repo(root: &std::path::Path) {
     run_git(root, &["init", "-q"]);
     run_git(root, &["config", "user.email", "review@example.invalid"]);
@@ -61,14 +82,9 @@ fn init_hermetic_repo_ignores_hooks_left_in_git_hooks_dir() {
 
 #[test]
 fn indexer_runs_against_codesage_repo_and_populates_tables() {
-    let root = codesage_repo_root();
-    if !root.join(".git").exists() {
-        eprintln!(
-            "skipping: codesage repo has no .git/ (sandbox?); path={}",
-            root.display()
-        );
+    let Some(root) = codesage_repo_with_git() else {
         return;
-    }
+    };
 
     let db = Database::open_in_memory().unwrap();
     let stats = git_history_index(&db, &root).expect("git-index on codesage repo must succeed");
@@ -97,11 +113,9 @@ fn indexer_runs_against_codesage_repo_and_populates_tables() {
 
 #[test]
 fn own_repo_indexer_is_idempotent() {
-    let root = codesage_repo_root();
-    if !root.join(".git").exists() {
-        eprintln!("skipping: codesage repo has no .git/");
+    let Some(root) = codesage_repo_with_git() else {
         return;
-    }
+    };
     let db = Database::open_in_memory().unwrap();
     let first = git_history_index(&db, &root).unwrap();
     let second = git_history_index(&db, &root).unwrap();
@@ -112,10 +126,9 @@ fn own_repo_indexer_is_idempotent() {
 
 #[test]
 fn incremental_after_full_is_noop_when_head_unchanged() {
-    let root = codesage_repo_root();
-    if !root.join(".git").exists() {
+    let Some(root) = codesage_repo_with_git() else {
         return;
-    }
+    };
     let db = Database::open_in_memory().unwrap();
     let full = git_history_index_with_options(&db, &root, &[], IndexMode::Full).unwrap();
     assert!(full.files_tracked > 0);
@@ -134,10 +147,9 @@ fn incremental_after_full_is_noop_when_head_unchanged() {
 
 #[test]
 fn incremental_without_state_falls_back_to_full() {
-    let root = codesage_repo_root();
-    if !root.join(".git").exists() {
+    let Some(root) = codesage_repo_with_git() else {
         return;
-    }
+    };
     let db = Database::open_in_memory().unwrap();
     let stats = git_history_index_with_options(&db, &root, &[], IndexMode::Incremental).unwrap();
     assert!(stats.commits_scanned > 0);
@@ -186,10 +198,9 @@ fn incremental_after_new_commit_updates_existing_state_hermetically() {
 
 #[test]
 fn auto_mode_matches_full_on_fresh_db() {
-    let root = codesage_repo_root();
-    if !root.join(".git").exists() {
+    let Some(root) = codesage_repo_with_git() else {
         return;
-    }
+    };
     let db_full = Database::open_in_memory().unwrap();
     let full = git_history_index_with_options(&db_full, &root, &[], IndexMode::Full).unwrap();
 

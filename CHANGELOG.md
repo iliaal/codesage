@@ -2,6 +2,11 @@
 
 ### Fixed
 
+- Hybrid bare-identifier search surfaces FTS5 sidecar and vocabulary corruption via `lexical_fallback_reason` (retaining dense results) while validating all five FTS5 shadow tables (`_data`, `_idx`, `_content`, `_docsize`, `_config`).
+- `search` applies empty `paths`/`languages` allowlists and compiled `globset` path patterns identically across dense KNN, BM25 (using an O(k) snapshot-consistent streaming top-k scan without SQLite `GLOB` mismatch or temp sorting), and stem fallback.
+- `session_end` / `risk_candidates` backfills up to 400 deterministic structural candidates ordered by trust-boundary count when Git history returns fewer than 400 files on repositories with more than 400 files.
+- `overview` `module_map` deducts only actual bytes read from its 10 MiB line-counting budget instead of penalizing unreadable or missing files by the full 10 MiB cap.
+- `removed_definitions::check` distinguishes non-git directories and unborn HEADs from Git errors, timeouts, corrupt/nested `.git` repositories, and permission failures, disclosing skipped checks and setting `gaps.git_deadline` on timeout.
 - `scripts/release.sh` verifies compiled CUDA support on Linux across the full `--version` output before and after install, stages rollback backups atomically via `link(2)`, rejects invalid pre-existing backups, and retains the original rollback binary across retries until daemon verification succeeds.
 - `codesage-review-state` skips symlinks, directories, and submodules during rename detection, verifies path components against symlinks, withholds rename transfers when regular files or `git ls-files` scans are incomplete, and requires a proven remap before importing foreign acknowledgements.
 - `codesage-eval` passes `--auto-reranker-artifacts`, and both `codesage-eval` and `codesage-bench` require a single standalone `METRICS` line with strictly validated numeric fields and no duplicate keys.

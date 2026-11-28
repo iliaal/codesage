@@ -2456,6 +2456,21 @@ impl Database {
         tags.dedup();
         Ok(tags)
     }
+
+    /// Count of distinct trust boundaries per indexed file path (omitting files with zero).
+    pub fn file_trust_boundary_counts(&self) -> Result<std::collections::HashMap<String, usize>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.path, COUNT(*) FROM file_trust_boundaries b
+             JOIN files f ON f.id = b.file_id
+             GROUP BY f.path",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+            })?
+            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+        Ok(rows)
+    }
 }
 
 fn escape_like(value: &str) -> String {

@@ -34,6 +34,7 @@ const MAX_DRIFT_BLOB_BYTES: u64 = 16 << 20;
 /// must not pin status, overview, or rehearsal callers.
 const GIT_COMMAND_BUDGET: Duration = Duration::from_secs(2);
 const MAX_GIT_OUTPUT_BYTES: usize = 4 << 20;
+const MAX_GIT_STDERR_BYTES: usize = 64 << 10;
 
 /// How one Git child ended.
 #[derive(Debug)]
@@ -46,6 +47,17 @@ enum GitRun {
     TimedOut,
     /// Spawn or pipe failure, or output past [`MAX_GIT_OUTPUT_BYTES`].
     Failed,
+}
+
+/// Whether the repository has a resolvable `HEAD` commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadCommitStatus {
+    /// `HEAD` resolves to a commit.
+    Present,
+    /// Not a Git repository, or a valid repository with an unborn `HEAD`.
+    Absent,
+    /// Git failed, timed out, or could not read repository metadata.
+    Failed { timed_out: bool },
 }
 
 fn git_command(cwd: &Path, args: &[&str]) -> Command {
@@ -117,10 +129,80 @@ fn run_git(cwd: &Path, args: &[&str], input: Option<&[u8]>, deadline: Instant) -
     outcome
 }
 
+fn configure_stderr_command(command: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_TRACE") {
+            command.env_remove(&name);
+        }
+    }
+    for name in [
+        "GIT_TRACE",
+        "GIT_TRACE_SETUP",
+        "GIT_TRACE_PERFORMANCE",
+        "GIT_TRACE_PACK_ACCESS",
+        "GIT_TRACE_PACKET",
+        "GIT_TRACE_BARE",
+        "GIT_TRACE_CURL",
+        "GIT_TRACE_FSMONITOR",
+        "GIT_TRACE_SHALLOW",
+    ] {
+        command.env_remove(name);
+    }
+    // Setting all three Trace2 targets to "0" disables global/system
+    // `trace2.{normal,event,perf}Target` config that `env_remove` leaves active.
+    command
+        .env("GIT_TRACE2", "0")
+        .env("GIT_TRACE2_EVENT", "0")
+        .env("GIT_TRACE2_PERF", "0")
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
+        .stderr(Stdio::piped());
+}
+
+fn run_git_command_with_stderr(
+    cwd: &Path,
+    log_args: &[&str],
+    mut command: Command,
+    deadline: Instant,
+) -> (GitRun, Vec<u8>) {
+    if Instant::now() >= deadline {
+        return (GitRun::TimedOut, Vec::new());
+    }
+    configure_stderr_command(&mut command);
+    let (outcome, stderr) = run_child_captured(command, None, deadline, true);
+    match &outcome {
+        GitRun::TimedOut => log_git_failure(cwd, log_args, "killed at its deadline"),
+        GitRun::Failed => {
+            log_git_failure(cwd, log_args, "failed to run or overflowed its output cap")
+        }
+        GitRun::Exited { .. } | GitRun::NotFound => {}
+    }
+    (outcome, stderr)
+}
+
+fn run_git_with_stderr_using(
+    cwd: &Path,
+    args: &[&str],
+    deadline: Instant,
+    mut build_command: impl FnMut(&Path, &[&str]) -> Command,
+) -> (GitRun, Vec<u8>) {
+    let command = build_command(cwd, args);
+    run_git_command_with_stderr(cwd, args, command, deadline)
+}
+
 /// Spawn `command` in its own process group and collect its stdout until it
 /// exits or `deadline` passes; on timeout or failure the whole group is
 /// killed and the child reaped.
-fn run_child(mut command: Command, input: Option<&[u8]>, deadline: Instant) -> GitRun {
+fn run_child(command: Command, input: Option<&[u8]>, deadline: Instant) -> GitRun {
+    run_child_captured(command, input, deadline, false).0
+}
+
+fn run_child_captured(
+    mut command: Command,
+    input: Option<&[u8]>,
+    deadline: Instant,
+    capture_stderr: bool,
+) -> (GitRun, Vec<u8>) {
     command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -130,8 +212,10 @@ fn run_child(mut command: Command, input: Option<&[u8]>, deadline: Instant) -> G
         .stdout(Stdio::piped());
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return GitRun::NotFound,
-        Err(_) => return GitRun::Failed,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (GitRun::NotFound, Vec::new());
+        }
+        Err(_) => return (GitRun::Failed, Vec::new()),
     };
     // git writes output as it reads requests, so the request side needs its
     // own thread or the two processes deadlock on full pipes.
@@ -151,7 +235,37 @@ fn run_child(mut command: Command, input: Option<&[u8]>, deadline: Instant) -> G
         if let Some(writer) = writer {
             let _ = writer.join();
         }
-        return GitRun::Failed;
+        return (GitRun::Failed, Vec::new());
+    };
+    let stderr_channel = if capture_stderr {
+        let Some(mut stderr) = child.stderr.take() else {
+            kill_git(&mut child);
+            let _ = child.wait();
+            if let Some(writer) = writer {
+                let _ = writer.join();
+            }
+            return (GitRun::Failed, Vec::new());
+        };
+        let (err_tx, err_rx) = mpsc::sync_channel(1);
+        let err_reader = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let room = MAX_GIT_STDERR_BYTES.saturating_sub(bytes.len());
+                        if room > 0 {
+                            bytes.extend_from_slice(&buf[..n.min(room)]);
+                        }
+                    }
+                }
+            }
+            let _ = err_tx.send(bytes);
+        });
+        Some((err_rx, err_reader))
+    } else {
+        None
     };
     let (tx, rx) = mpsc::sync_channel(1);
     let reader = std::thread::spawn(move || {
@@ -162,22 +276,40 @@ fn run_child(mut command: Command, input: Option<&[u8]>, deadline: Instant) -> G
             .map(|_| bytes);
         let _ = tx.send(result);
     });
+    let mut stderr_bytes = Vec::new();
     let outcome = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Ok(bytes)) if bytes.len() <= MAX_GIT_OUTPUT_BYTES => loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    break GitRun::Exited {
-                        code: status.code(),
-                        stdout: bytes,
-                    };
+        Ok(Ok(bytes)) if bytes.len() <= MAX_GIT_OUTPUT_BYTES => {
+            let stderr_ok = if let Some((ref err_rx, _)) = stderr_channel {
+                match err_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(err) => {
+                        stderr_bytes = err;
+                        Ok(())
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => Err(GitRun::TimedOut),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => Err(GitRun::Failed),
                 }
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Ok(None) => break GitRun::TimedOut,
-                Err(_) => break GitRun::Failed,
+            } else {
+                Ok(())
+            };
+            match stderr_ok {
+                Err(failure) => failure,
+                Ok(()) => loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            break GitRun::Exited {
+                                code: status.code(),
+                                stdout: bytes,
+                            };
+                        }
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Ok(None) => break GitRun::TimedOut,
+                        Err(_) => break GitRun::Failed,
+                    }
+                },
             }
-        },
+        }
         Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => GitRun::Failed,
         Err(mpsc::RecvTimeoutError::Timeout) => GitRun::TimedOut,
     };
@@ -189,7 +321,252 @@ fn run_child(mut command: Command, input: Option<&[u8]>, deadline: Instant) -> G
         let _ = writer.join();
     }
     let _ = reader.join();
-    outcome
+    if let Some((_, err_reader)) = stderr_channel {
+        let _ = err_reader.join();
+    }
+    (outcome, stderr_bytes)
+}
+
+enum GitMarkerCheck {
+    NoneFound,
+    Present(PathBuf),
+    AccessError,
+}
+
+fn find_nearest_git_marker(cwd: &Path) -> GitMarkerCheck {
+    let resolved = match std::fs::canonicalize(cwd) {
+        Ok(path) => path,
+        Err(_) => return GitMarkerCheck::AccessError,
+    };
+    #[cfg(unix)]
+    let start_dev = {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::metadata(&resolved) {
+            Ok(meta) => meta.dev(),
+            Err(_) => return GitMarkerCheck::AccessError,
+        }
+    };
+    for dir in resolved.ancestors() {
+        // `crate::git_command` strips `GIT_DISCOVERY_ACROSS_FILESYSTEM` and
+        // `GIT_CEILING_DIRECTORIES`, so Git stops discovery at a mount boundary.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::metadata(dir) {
+                Ok(meta) if meta.dev() != start_dev => break,
+                Ok(_) => {}
+                Err(_) => return GitMarkerCheck::AccessError,
+            }
+        }
+        let marker = dir.join(".git");
+        match std::fs::symlink_metadata(&marker) {
+            Ok(_) => return GitMarkerCheck::Present(marker),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return GitMarkerCheck::AccessError,
+        }
+    }
+    GitMarkerCheck::NoneFound
+}
+
+/// Decode one pathname emitted by `git rev-parse`, stripping only the single
+/// trailing newline while preserving spaces and non-UTF-8 bytes.
+fn git_path_from_stdout(cwd: &Path, mut bytes: Vec<u8>) -> Option<PathBuf> {
+    if bytes.ends_with(b"\n") {
+        bytes.pop();
+        if bytes.ends_with(b"\r") {
+            bytes.pop();
+        }
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    let raw = {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    };
+    #[cfg(not(unix))]
+    let raw = PathBuf::from(String::from_utf8(bytes).ok()?);
+    let path = if raw.is_absolute() {
+        raw
+    } else {
+        cwd.join(raw)
+    };
+    std::fs::canonicalize(path).ok()
+}
+
+/// Confirm Git resolved the repository bound to `marker` rather than skipping
+/// a corrupt nested `.git` entry to select an outer parent repository.
+fn verify_selected_git_dir(
+    cwd: &Path,
+    marker: &Path,
+    deadline: Instant,
+    build_command: &mut impl FnMut(&Path, &[&str]) -> Command,
+) -> std::result::Result<(), bool> {
+    let mut resolve_cmd = build_command(cwd, &["rev-parse", "--resolve-git-dir"]);
+    resolve_cmd.arg(marker);
+    let expected = match run_git_command_with_stderr(
+        cwd,
+        &["rev-parse", "--resolve-git-dir"],
+        resolve_cmd,
+        deadline,
+    ) {
+        (
+            GitRun::Exited {
+                code: Some(0),
+                stdout,
+            },
+            stderr,
+        ) if stderr.is_empty() => match git_path_from_stdout(cwd, stdout) {
+            Some(path) => path,
+            None => return Err(false),
+        },
+        (GitRun::TimedOut, _) => return Err(true),
+        _ => return Err(false),
+    };
+    match run_git_with_stderr_using(cwd, &["rev-parse", "--git-dir"], deadline, build_command) {
+        (
+            GitRun::Exited {
+                code: Some(0),
+                stdout,
+            },
+            stderr,
+        ) if stderr.is_empty() => match git_path_from_stdout(cwd, stdout) {
+            Some(actual) if actual == expected => Ok(()),
+            _ => Err(false),
+        },
+        (GitRun::TimedOut, _) => Err(true),
+        _ => Err(false),
+    }
+}
+
+fn is_not_a_git_repository_diagnostic(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    match lines.as_slice() {
+        ["fatal: not a git repository (or any of the parent directories): .git"] => true,
+        [first] => {
+            first.starts_with("fatal: not a git repository (or any parent up to mount point ")
+                && first.ends_with(')')
+        }
+        [
+            first,
+            "Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).",
+        ] => {
+            first.starts_with("fatal: not a git repository (or any parent up to mount point ")
+                && first.ends_with(')')
+        }
+        _ => false,
+    }
+}
+
+/// Distinguish a missing repository or genuine unborn `HEAD` from Git errors,
+/// corrupt repository metadata, and timeouts.
+pub(crate) fn check_head_commit(cwd: &Path, deadline: Instant) -> HeadCommitStatus {
+    check_head_commit_with(cwd, deadline, git_command)
+}
+
+fn check_head_commit_with(
+    cwd: &Path,
+    deadline: Instant,
+    mut build_command: impl FnMut(&Path, &[&str]) -> Command,
+) -> HeadCommitStatus {
+    match run_git_with_stderr_using(
+        cwd,
+        &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        deadline,
+        &mut build_command,
+    ) {
+        (GitRun::Exited { code: Some(0), .. }, _) => match find_nearest_git_marker(cwd) {
+            GitMarkerCheck::NoneFound => HeadCommitStatus::Present,
+            GitMarkerCheck::AccessError => HeadCommitStatus::Failed { timed_out: false },
+            GitMarkerCheck::Present(marker) => {
+                match verify_selected_git_dir(cwd, &marker, deadline, &mut build_command) {
+                    Ok(()) => HeadCommitStatus::Present,
+                    Err(timed_out) => HeadCommitStatus::Failed { timed_out },
+                }
+            }
+        },
+        (GitRun::TimedOut, _) => HeadCommitStatus::Failed { timed_out: true },
+        (GitRun::Failed, _) => HeadCommitStatus::Failed { timed_out: false },
+        (GitRun::NotFound, _) => match find_nearest_git_marker(cwd) {
+            GitMarkerCheck::NoneFound => HeadCommitStatus::Absent,
+            GitMarkerCheck::Present(_) | GitMarkerCheck::AccessError => {
+                HeadCommitStatus::Failed { timed_out: false }
+            }
+        },
+        (
+            GitRun::Exited {
+                code: Some(128), ..
+            },
+            stderr,
+        ) => {
+            if is_not_a_git_repository_diagnostic(&stderr)
+                && matches!(find_nearest_git_marker(cwd), GitMarkerCheck::NoneFound)
+            {
+                HeadCommitStatus::Absent
+            } else {
+                HeadCommitStatus::Failed { timed_out: false }
+            }
+        }
+        (GitRun::Exited { code: Some(1), .. }, stderr) if stderr.is_empty() => {
+            match find_nearest_git_marker(cwd) {
+                GitMarkerCheck::NoneFound => {}
+                GitMarkerCheck::AccessError => {
+                    return HeadCommitStatus::Failed { timed_out: false };
+                }
+                GitMarkerCheck::Present(marker) => {
+                    if let Err(timed_out) =
+                        verify_selected_git_dir(cwd, &marker, deadline, &mut build_command)
+                    {
+                        return HeadCommitStatus::Failed { timed_out };
+                    }
+                }
+            }
+            // Confirm an unborn symbolic branch rather than a corrupt HEAD.
+            match run_git_with_stderr_using(
+                cwd,
+                &["symbolic-ref", "-q", "HEAD"],
+                deadline,
+                &mut build_command,
+            ) {
+                (
+                    GitRun::Exited {
+                        code: Some(0),
+                        stdout,
+                    },
+                    sym_stderr,
+                ) if sym_stderr.is_empty() => {
+                    let refname = String::from_utf8_lossy(&stdout);
+                    let refname = refname.trim();
+                    if !refname.starts_with("refs/") {
+                        return HeadCommitStatus::Failed { timed_out: false };
+                    }
+                    match run_git_with_stderr_using(
+                        cwd,
+                        &["show-ref", "--verify", "--quiet", refname],
+                        deadline,
+                        &mut build_command,
+                    ) {
+                        (GitRun::Exited { code: Some(1), .. }, show_stderr)
+                            if show_stderr.is_empty() =>
+                        {
+                            HeadCommitStatus::Absent
+                        }
+                        (GitRun::TimedOut, _) => HeadCommitStatus::Failed { timed_out: true },
+                        _ => HeadCommitStatus::Failed { timed_out: false },
+                    }
+                }
+                (GitRun::TimedOut, _) => HeadCommitStatus::Failed { timed_out: true },
+                _ => HeadCommitStatus::Failed { timed_out: false },
+            }
+        }
+        (GitRun::Exited { .. }, _) => HeadCommitStatus::Failed { timed_out: false },
+    }
 }
 
 /// Stdout of a Git child that exited 0.
@@ -1265,10 +1642,24 @@ mod tests {
             .unwrap();
         assert!(init.success());
         let fifo = root.join("stall.config");
-        let made = Command::new("mkfifo").arg(&fifo).status();
-        if !made.is_ok_and(|status| status.success()) {
-            eprintln!("skipping: mkfifo unavailable");
-            return None;
+        match Command::new("mkfifo").arg(&fifo).output() {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => panic!(
+                "mkfifo {} failed with {}: {}",
+                fifo.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let reason = "mkfifo unavailable";
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "precondition missing under CI: {reason}"
+                );
+                eprintln!("skipping: {reason}");
+                return None;
+            }
+            Err(error) => panic!("cannot execute mkfifo {}: {error}", fifo.display()),
         }
         let config_path = root.join(".git/config");
         let mut config = std::fs::read_to_string(&config_path).unwrap();
@@ -2165,6 +2556,293 @@ mod tests {
         assert!(
             log.contains("\"head\":\"deadbeef\""),
             "unexpected record: {log}"
+        );
+    }
+
+    #[test]
+    fn check_head_commit_rejects_malformed_head_and_forged_config_diagnostics() {
+        let deadline = || Instant::now() + Duration::from_secs(5);
+
+        // Empty and garbage .git/HEAD both cause Git to print the non-repo
+        // diagnostic; existing `.git` markers must still classify them as Failed.
+        for head_bytes in ["", "not-a-valid-head\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            git_init(dir.path());
+            std::fs::write(dir.path().join(".git/HEAD"), head_bytes).unwrap();
+            assert_eq!(
+                check_head_commit(dir.path(), deadline()),
+                HeadCommitStatus::Failed { timed_out: false },
+                "malformed HEAD {head_bytes:?} must not classify as Absent"
+            );
+        }
+
+        // An inherited invalid config diagnostic containing "not a git repository"
+        // must fail the exact-diagnostic check even in a non-git directory.
+        assert!(!is_not_a_git_repository_diagnostic(
+            b"error: invalid key: not a git repository\n"
+        ));
+        assert!(!is_not_a_git_repository_diagnostic(
+            b"fatal: detected dubious ownership in repository at '/tmp/not a git repository'\n"
+        ));
+        assert!(is_not_a_git_repository_diagnostic(
+            b"fatal: not a git repository (or any of the parent directories): .git\n"
+        ));
+        assert!(is_not_a_git_repository_diagnostic(
+            b"fatal: not a git repository (or any parent up to mount point /)\n"
+        ));
+        assert!(is_not_a_git_repository_diagnostic(
+            b"fatal: not a git repository (or any parent up to mount point /dev)\n\
+              Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).\n"
+        ));
+        assert!(!is_not_a_git_repository_diagnostic(
+            b"fatal: not a git repository (or any parent up to mount point /dev)\n\
+              fatal: unexpected second line\n"
+        ));
+
+        // On Linux `/dev/shm` is a separate tmpfs mount, so Git emits the exact
+        // two-line filesystem-boundary diagnostic for a genuine non-repository.
+        #[cfg(target_os = "linux")]
+        if Path::new("/dev/shm").is_dir()
+            && let Ok(shm_dir) = tempfile::tempdir_in("/dev/shm")
+        {
+            assert_eq!(
+                check_head_commit(shm_dir.path(), deadline()),
+                HeadCommitStatus::Absent,
+                "genuine non-repo on /dev/shm mount must classify as Absent"
+            );
+        }
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        hermetic_repo(repo_dir.path());
+        write_and_commit(repo_dir.path(), &[("a.rs", "fn a() {}\n")], "init");
+        let status = check_head_commit_with(repo_dir.path(), deadline(), |cwd, args| {
+            let mut cmd = git_command(cwd, args);
+            cmd.env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "not a git repository")
+                .env("GIT_CONFIG_VALUE_0", "1");
+            cmd
+        });
+        assert_eq!(
+            status,
+            HeadCommitStatus::Failed { timed_out: false },
+            "invalid inherited config key containing 'not a git repository' must fail"
+        );
+
+        // Missing working directory causes a metadata access error -> Failed.
+        let missing = repo_dir.path().join("does-not-exist");
+        assert_eq!(
+            check_head_commit(&missing, deadline()),
+            HeadCommitStatus::Failed { timed_out: false }
+        );
+    }
+
+    #[test]
+    fn check_head_commit_rejects_corrupt_nested_repo_and_accepts_worktrees() {
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let outer = tempfile::tempdir().unwrap();
+        hermetic_repo(outer.path());
+        write_and_commit(outer.path(), &[("a.rs", "fn a() {}\n")], "init");
+
+        // Nested repo with empty .git/HEAD: Git skips inner/.git and resolves
+        // outer's commit, so marker binding must catch the mismatch as Failed.
+        let inner = outer.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        git_init(&inner);
+        std::fs::write(inner.join(".git/HEAD"), "").unwrap();
+        assert_eq!(
+            check_head_commit(&inner, deadline()),
+            HeadCommitStatus::Failed { timed_out: false },
+            "corrupt nested repo must not inherit outer repository's HEAD"
+        );
+
+        // Corrupt nested repo inside an unborn outer repo must also fail, not read as unborn.
+        let unborn_outer = tempfile::tempdir().unwrap();
+        git_init(unborn_outer.path());
+        let unborn_inner = unborn_outer.path().join("inner");
+        std::fs::create_dir(&unborn_inner).unwrap();
+        git_init(&unborn_inner);
+        std::fs::write(unborn_inner.join(".git/HEAD"), "").unwrap();
+        assert_eq!(
+            check_head_commit(&unborn_inner, deadline()),
+            HeadCommitStatus::Failed { timed_out: false },
+            "corrupt nested repo inside unborn outer repo must fail"
+        );
+
+        // A valid linked worktree (`.git` file with `gitdir:`) must resolve Present.
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt = wt_parent.path().join("linked-wt");
+        let added = Command::new("git")
+            .args(["worktree", "add", "-q", "-b", "wt-branch"])
+            .arg(&wt)
+            .current_dir(outer.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(added.success());
+        assert_eq!(
+            check_head_commit(&wt, deadline()),
+            HeadCommitStatus::Present,
+            "linked worktree with valid .git file must resolve Present"
+        );
+
+        // A `.git` file pointing to a separate gitdir whose pathname ends in a
+        // trailing space and contains non-UTF-8 bytes must still resolve Present.
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            let base = tempfile::tempdir().unwrap();
+            let repo_dir = base.path().join("work");
+            std::fs::create_dir(&repo_dir).unwrap();
+            let raw_git_dir = base
+                .path()
+                .join(OsString::from_vec(b"gitdir-\xff-space ".to_vec()));
+            let init = Command::new("git")
+                .args(["init", "-q", "--separate-git-dir"])
+                .arg(&raw_git_dir)
+                .current_dir(&repo_dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(init.success());
+            for args in [
+                &["config", "user.email", "test@example.com"][..],
+                &["config", "user.name", "Test"],
+                &["config", "commit.gpgsign", "false"],
+                &["config", "core.hooksPath", "/dev/null"],
+            ] {
+                let status = Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?}");
+            }
+            write_and_commit(&repo_dir, &[("a.rs", "fn a() {}\n")], "init");
+            assert_eq!(
+                check_head_commit(&repo_dir, deadline()),
+                HeadCommitStatus::Present,
+                "separate gitdir ending in space + non-UTF-8 bytes must resolve Present"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_head_commit_treats_permission_denied_as_failed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: geteuid is a pure read of the process effective uid.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestoreMode(locked.clone(), 0o700);
+
+        let err = std::fs::symlink_metadata(locked.join(".git"))
+            .expect_err("chmod 000 dir must yield PermissionDenied inspecting .git");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        assert_eq!(
+            check_head_commit(&locked, Instant::now() + Duration::from_secs(5)),
+            HeadCommitStatus::Failed { timed_out: false },
+            "PermissionDenied reading .git marker must classify as Failed"
+        );
+    }
+
+    #[test]
+    fn check_head_commit_isolates_git_trace_on_unborn_head() {
+        let dir = tempfile::tempdir().unwrap();
+        git_init(dir.path());
+
+        // Confirm raw git with GIT_TRACE=1 emits trace lines on stderr so the
+        // isolation assertion below is non-vacuous.
+        let raw = Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            .current_dir(dir.path())
+            .env("GIT_TRACE", "1")
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        assert_eq!(raw.status.code(), Some(1));
+        assert!(
+            !raw.stderr.is_empty(),
+            "raw git with GIT_TRACE=1 should emit trace lines on stderr"
+        );
+
+        let status = check_head_commit_with(
+            dir.path(),
+            Instant::now() + Duration::from_secs(5),
+            |cwd, args| {
+                let mut cmd = git_command(cwd, args);
+                cmd.env("GIT_TRACE", "1")
+                    .env("GIT_TRACE2", "1")
+                    .env("GIT_TRACE_SETUP", "1");
+                cmd
+            },
+        );
+        assert_eq!(
+            status,
+            HeadCommitStatus::Absent,
+            "GIT_TRACE* must not turn a genuine unborn HEAD into Failed"
+        );
+
+        // Global config `trace2.normalTarget=1` also emits stderr unless all
+        // three `GIT_TRACE2*` env vars are explicitly set to "0".
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let global_cfg = cfg_dir.path().join("gitconfig");
+        std::fs::write(
+            &global_cfg,
+            "[trace2]\n\tnormalTarget = 1\n\teventTarget = 1\n\tperfTarget = 1\n",
+        )
+        .unwrap();
+        let raw_cfg = Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            .current_dir(dir.path())
+            .env_remove("GIT_TRACE2")
+            .env_remove("GIT_TRACE2_EVENT")
+            .env_remove("GIT_TRACE2_PERF")
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        assert_eq!(raw_cfg.status.code(), Some(1));
+        assert!(
+            !raw_cfg.stderr.is_empty(),
+            "raw git with trace2.normalTarget=1 should emit trace2 stderr"
+        );
+
+        let status = check_head_commit_with(
+            dir.path(),
+            Instant::now() + Duration::from_secs(5),
+            |cwd, args| {
+                let mut cmd = git_command(cwd, args);
+                cmd.env("GIT_CONFIG_GLOBAL", &global_cfg)
+                    .env("GIT_CONFIG_NOSYSTEM", "1");
+                cmd
+            },
+        );
+        assert_eq!(
+            status,
+            HeadCommitStatus::Absent,
+            "config-enabled trace2 targets must not turn a genuine unborn HEAD into Failed"
         );
     }
 }

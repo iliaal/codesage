@@ -329,14 +329,14 @@ fn module_map(
             continue;
         }
         let limit = remaining_bytes.min(10 * 1024 * 1024);
-        match crate::describe::read_regular(root, file, limit) {
+        match crate::describe::read_regular_counted(root, file, limit) {
             Ok(bytes) => {
-                remaining_bytes -= bytes.len() as u64;
+                remaining_bytes = remaining_bytes.saturating_sub(bytes.len() as u64);
                 row.lines += bytes.iter().filter(|&&b| b == b'\n').count()
                     + usize::from(!bytes.is_empty() && bytes.last() != Some(&b'\n'))
             }
-            Err(_) => {
-                remaining_bytes -= limit;
+            Err((_, bytes_read)) => {
+                remaining_bytes = remaining_bytes.saturating_sub(bytes_read);
                 row.unmeasured_files += 1;
             }
         }
@@ -750,6 +750,57 @@ mod tests {
             ),
             (4, 3, 1)
         );
+    }
+
+    #[test]
+    fn deleted_files_do_not_exhaust_module_line_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        for index in 0..10 {
+            let path = format!("src/a{index}.rs");
+            write(
+                root.path(),
+                &path,
+                &format!("pub fn f{index}() -> usize {{\n    {index}\n}}\n"),
+            );
+        }
+        crate::full_index(root.path(), &db, &[], false).unwrap();
+        for index in 0..4 {
+            std::fs::remove_file(root.path().join(format!("src/a{index}.rs"))).unwrap();
+        }
+
+        let overview = build_project_overview(root.path(), &db).unwrap();
+        let src = overview
+            .module_map
+            .iter()
+            .find(|m| m.path == "src")
+            .expect("src module present");
+        assert_eq!(src.files, 10);
+        assert_eq!(src.unmeasured_files, 4);
+        assert_eq!(src.lines, 18, "6 surviving 3-line files must be measured");
+
+        #[cfg(unix)]
+        {
+            for index in 0..4 {
+                std::os::unix::fs::symlink(
+                    root.path().join("src/a9.rs"),
+                    root.path().join(format!("src/a{index}.rs")),
+                )
+                .unwrap();
+            }
+            let overview = build_project_overview(root.path(), &db).unwrap();
+            let src = overview
+                .module_map
+                .iter()
+                .find(|m| m.path == "src")
+                .expect("src module present");
+            assert_eq!(src.files, 10);
+            assert_eq!(src.unmeasured_files, 4);
+            assert_eq!(
+                src.lines, 18,
+                "symlink rejections must charge 0 bytes against the project budget"
+            );
+        }
     }
 
     const STALE_TOOL: &str = "codesage index";

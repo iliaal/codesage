@@ -41,8 +41,10 @@ fn prerequisites(depinfo: &str) -> Result<Vec<String>, String> {
 }
 
 fn collect_depinfo(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => panic!("cannot read {}: {error}", dir.display()),
     };
     for entry in entries {
         let path = entry.unwrap().path();
@@ -69,7 +71,12 @@ fn compiler_sources(root: &Path, test_target: Option<&str>) -> Option<BTreeSet<S
     {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("SKIP Rust dep-info oracle: cargo is absent");
+            let reason = "Rust dep-info oracle: cargo is absent";
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "precondition missing under CI: {reason}"
+            );
+            eprintln!("SKIP {reason}");
             return None;
         }
         Err(error) => panic!("cannot execute cargo check: {error}"),

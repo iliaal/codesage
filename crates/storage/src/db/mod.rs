@@ -3755,6 +3755,301 @@ mod tests {
     }
 
     #[test]
+    fn token_doc_frequency_errors_when_fts_sidecar_is_missing_or_corrupt() {
+        for populated in [false, true] {
+            for mode in [
+                "drop_both",
+                "drop_fts_only",
+                "drop_fts_data",
+                "drop_vocab_and_data",
+                "drop_fts_idx",
+                "drop_fts_content",
+            ] {
+                let db = Database::open_in_memory().unwrap();
+                let table = db.chunk_table_name().to_string();
+                let fts = crate::schema::fts_table_name(&table);
+                let vocab = format!("{fts}_vocab");
+                let data = format!("{fts}_data");
+                let idx = format!("{fts}_idx");
+                let content = format!("{fts}_content");
+                if populated {
+                    let embedding = make_embedding(0.1);
+                    db.insert_chunks(
+                        "src/lib.rs",
+                        "rust",
+                        &[("fn target() {}", 1, 1, embedding.as_slice())],
+                    )
+                    .unwrap();
+                } else {
+                    assert_eq!(db.token_doc_frequency("target").unwrap(), (0, 0));
+                }
+                match mode {
+                    "drop_both" => {
+                        db.conn
+                            .execute_batch(&format!(
+                                "DROP TABLE \"{}\"; DROP TABLE \"{}\";",
+                                crate::schema::quote_ident(&vocab),
+                                crate::schema::quote_ident(&fts)
+                            ))
+                            .unwrap();
+                    }
+                    "drop_fts_only" => {
+                        db.conn
+                            .execute_batch(&format!(
+                                "DROP TABLE \"{}\";",
+                                crate::schema::quote_ident(&fts)
+                            ))
+                            .unwrap();
+                    }
+                    "drop_fts_data" => {
+                        db.conn
+                            .execute_batch(&format!(
+                                "DROP TABLE \"{}\";",
+                                crate::schema::quote_ident(&data)
+                            ))
+                            .unwrap();
+                    }
+                    "drop_vocab_and_data" => {
+                        db.conn
+                            .execute_batch(&format!(
+                                "DROP TABLE \"{}\"; DROP TABLE \"{}\";",
+                                crate::schema::quote_ident(&vocab),
+                                crate::schema::quote_ident(&data)
+                            ))
+                            .unwrap();
+                    }
+                    "drop_fts_idx" => {
+                        db.conn
+                            .execute_batch(&format!(
+                                "DROP TABLE \"{}\";",
+                                crate::schema::quote_ident(&idx)
+                            ))
+                            .unwrap();
+                    }
+                    "drop_fts_content" => {
+                        db.conn
+                            .execute_batch(&format!(
+                                "DROP TABLE \"{}\";",
+                                crate::schema::quote_ident(&content)
+                            ))
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                let query_token = if mode == "drop_fts_content" {
+                    "absent_needle"
+                } else {
+                    "target"
+                };
+                let err = db.token_doc_frequency(query_token).expect_err(&format!(
+                    "expected lexical error for {mode} (populated={populated})"
+                ));
+                let msg = format!("{err:#}");
+                let matches_expected = match mode {
+                    "drop_both" | "drop_fts_content" => msg.contains("no such table"),
+                    "drop_fts_only" => msg.contains("no such fts5 table"),
+                    "drop_fts_data" | "drop_vocab_and_data" => {
+                        msg.contains("malformed")
+                            || msg.contains("corruption")
+                            || msg.contains("no such table")
+                    }
+                    "drop_fts_idx" => {
+                        msg.contains("malformed")
+                            || msg.contains("corruption")
+                            || msg.contains("SQL logic error")
+                            || msg.contains("no such table")
+                    }
+                    _ => unreachable!(),
+                };
+                assert!(
+                    matches_expected,
+                    "{mode} (populated={populated}): unexpected error {err:#}"
+                );
+                if mode == "drop_fts_content" {
+                    // Matching vocab term on a populated sidecar must also fail shadow validation.
+                    let matching_err = db.token_doc_frequency("target").expect_err(&format!(
+                        "matching vocab token must still validate _content (populated={populated})"
+                    ));
+                    assert!(
+                        format!("{matching_err:#}").contains("no such table"),
+                        "matching token unexpected error (populated={populated}): {matching_err:#}"
+                    );
+                    assert!(
+                        db.probe_bm25("\"absent_needle\"").is_err(),
+                        "probe_bm25 must fail when _content is missing (populated={populated})"
+                    );
+                    assert!(
+                        db.search_bm25("\"absent_needle\"", 10, None, None).is_err(),
+                        "nonmatching search_bm25 must fail when _content is missing (populated={populated})"
+                    );
+                    assert!(
+                        db.search_bm25_matching("\"absent_needle\"", 10, None, |_| true)
+                            .is_err(),
+                        "nonmatching search_bm25_matching must fail when _content is missing (populated={populated})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_bm25_matching_preserves_exact_tie_order_without_temp_sorter() {
+        let db = Database::open_in_memory().unwrap();
+        let embedding = make_embedding(0.2);
+        // Identical content produces tied BM25 scores so path/line tie-breaking is exercised.
+        for (path, start, end, body) in [
+            ("src/b.rs", 20, 25, "NeedleTie common"),
+            ("src/a.rs", 10, 15, "NeedleTie common"),
+            ("src/a.rs", 2, 8, "NeedleTie common"),
+            ("src/a.rs", 2, 5, "NeedleTie common"),
+            ("src/c.rs", 1, 2, "NeedleTie NeedleTie NeedleTie"),
+            (
+                "vendor/x.rs",
+                1,
+                2,
+                "NeedleTie NeedleTie NeedleTie NeedleTie",
+            ),
+        ] {
+            db.insert_chunks(path, "rust", &[(body, start, end, embedding.as_slice())])
+                .unwrap();
+        }
+        let unfiltered = db
+            .search_bm25("\"NeedleTie\"", 10, None, Some(&["src/*"]))
+            .unwrap();
+        let streamed = db
+            .search_bm25_matching("\"NeedleTie\"", 10, None, |p| p.starts_with("src/"))
+            .unwrap();
+        let key = |r: &RawSearchRow| (r.file_path.clone(), r.start_line, r.end_line);
+        assert_eq!(
+            streamed.iter().map(key).collect::<Vec<_>>(),
+            unfiltered.iter().map(key).collect::<Vec<_>>(),
+            "streamed top-k heap must match SQL ORDER BY score, file_path, start_line, end_line"
+        );
+        // Top-3 must keep the highest-scoring row + exact first two ties.
+        let top3 = db
+            .search_bm25_matching("\"NeedleTie\"", 3, None, |p| p.starts_with("src/"))
+            .unwrap();
+        assert_eq!(
+            top3.iter().map(key).collect::<Vec<_>>(),
+            vec![
+                ("src/c.rs".to_string(), 1, 2),
+                ("src/a.rs".to_string(), 2, 5),
+                ("src/a.rs".to_string(), 2, 8),
+            ]
+        );
+        // Confirm the production scan SQL avoids `USE TEMP B-TREE FOR ORDER BY`.
+        let fts = crate::schema::fts_table_name(db.chunk_table_name());
+        for (lang_count, sql_params) in [
+            (0usize, vec!["\"NeedleTie\""]),
+            (2usize, vec!["\"NeedleTie\"", "rust", "php"]),
+        ] {
+            let scan_sql = semantic::bm25_matching_scan_sql(&fts, lang_count);
+            let plan: Vec<String> = db
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {scan_sql}"))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(sql_params), |r| {
+                    r.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                plan.iter().all(|detail| !detail.contains("TEMP B-TREE")),
+                "production scan SQL (langs={lang_count}) must not use a SQLite temp sorter: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_bm25_matching_holds_snapshot_across_scan_and_hydration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let model = "codesage-test/snapshot";
+        let writer = Database::open_for_model(&path, model, DEFAULT_EMBEDDING_DIM).unwrap();
+        let embedding = make_embedding(0.1);
+        writer
+            .insert_chunks(
+                "src/a.rs",
+                "rust",
+                &[("fn SnapNeedle() {}", 1, 2, embedding.as_slice())],
+            )
+            .unwrap();
+        let reader = Database::open_read_only_for_existing_model(&path, model).unwrap();
+
+        let mut replaced = false;
+        let rows = reader
+            .search_bm25_matching("\"SnapNeedle\"", 1, None, |file_path| {
+                if !replaced {
+                    replaced = true;
+                    // Concurrently replace `src/a.rs` with `vendor/x.c` on another connection
+                    // mid-scan; the reader's pinned snapshot must still hydrate `src/a.rs`.
+                    writer.delete_chunks_for_file("src/a.rs").unwrap();
+                    writer
+                        .insert_chunks(
+                            "vendor/x.c",
+                            "c",
+                            &[("void SnapNeedle() {}", 1, 2, embedding.as_slice())],
+                        )
+                        .unwrap();
+                }
+                file_path.starts_with("src/")
+            })
+            .unwrap();
+        assert!(replaced);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].file_path, "src/a.rs",
+            "hydration must read the snapshot row, not a concurrently replaced rowid"
+        );
+        assert_eq!(rows[0].content, "fn SnapNeedle() {}");
+    }
+
+    #[test]
+    fn token_doc_frequency_accepts_case_differing_legacy_fts_without_vocab() {
+        let db = Database::open_in_memory().unwrap();
+        let table = db.chunk_table_name().to_string();
+        let fts = crate::schema::fts_table_name(&table);
+        let vocab = format!("{fts}_vocab");
+        let embedding = make_embedding(0.1);
+        db.insert_chunks(
+            "src/lib.rs",
+            "rust",
+            &[("fn target() {}", 1, 1, embedding.as_slice())],
+        )
+        .unwrap();
+        let upper_fts = fts.to_ascii_uppercase();
+        assert_ne!(upper_fts, fts);
+        db.conn
+            .execute_batch(&format!(
+                "DROP TABLE \"{}\";
+                 DROP TABLE \"{}\";
+                 CREATE VIRTUAL TABLE \"{}\" USING fts5(
+                     file_path, language, content, start_line UNINDEXED, end_line UNINDEXED
+                 );
+                 INSERT INTO \"{}\"(file_path, language, content, start_line, end_line)
+                 VALUES ('src/lib.rs', 'rust', 'fn target() {{}}', 1, 1);",
+                crate::schema::quote_ident(&vocab),
+                crate::schema::quote_ident(&fts),
+                crate::schema::quote_ident(&upper_fts),
+                crate::schema::quote_ident(&upper_fts),
+            ))
+            .unwrap();
+
+        assert_eq!(db.token_doc_frequency("target").unwrap(), (0, 1));
+
+        // Dropping `_data` under the differently-cased legacy FTS table must still fail.
+        let upper_data = format!("{upper_fts}_data");
+        db.conn
+            .execute_batch(&format!(
+                "DROP TABLE \"{}\";",
+                crate::schema::quote_ident(&upper_data)
+            ))
+            .unwrap();
+        assert!(db.token_doc_frequency("target").is_err());
+    }
+
+    #[test]
     fn open_for_model_repairs_missing_fts_sidecar_from_vec_chunks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.db");

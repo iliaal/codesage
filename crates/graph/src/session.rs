@@ -963,7 +963,24 @@ fn risk_candidates(db: &Database, files: &[String]) -> Result<Vec<String>> {
     // Bound per-file dependency walks by selecting high-churn candidates.
     const CANDIDATE_BUDGET: usize = 400;
     if files.len() > CANDIDATE_BUDGET {
-        db.top_churn_files_for_paths(files, CANDIDATE_BUDGET)
+        let mut candidates = db.top_churn_files_for_paths(files, CANDIDATE_BUDGET)?;
+        if candidates.len() < CANDIDATE_BUDGET {
+            let boundaries = db.file_trust_boundary_counts()?;
+            let mut seen: HashSet<&str> = candidates.iter().map(String::as_str).collect();
+            let mut remaining: Vec<&str> = files
+                .iter()
+                .map(String::as_str)
+                .filter(|path| seen.insert(*path))
+                .collect();
+            remaining.sort_unstable_by(|a, b| {
+                let count_a = boundaries.get(*a).copied().unwrap_or(0);
+                let count_b = boundaries.get(*b).copied().unwrap_or(0);
+                count_b.cmp(&count_a).then_with(|| a.cmp(b))
+            });
+            let needed = CANDIDATE_BUDGET - candidates.len();
+            candidates.extend(remaining.into_iter().take(needed).map(str::to_string));
+        }
+        Ok(candidates)
     } else {
         Ok(files.to_vec())
     }
@@ -1826,5 +1843,119 @@ mod tests {
 
         let read = read_snapshot(dir.path(), "s1").unwrap();
         assert_eq!(read.session_id, "s1");
+    }
+
+    #[test]
+    fn large_repo_without_git_history_keeps_structural_risk_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"big_nogit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut lib_rs = String::from("pub mod f000;\npub mod f001;\npub mod z_boundary;\n");
+        std::fs::write(
+            root.join("src/f000.rs"),
+            "use crate::f001::b;\npub fn a() { b(); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/f001.rs"),
+            "use crate::f000::a;\npub fn b() { a(); }\n",
+        )
+        .unwrap();
+        for index in 2..403 {
+            let name = format!("f{index:03}");
+            lib_rs.push_str(&format!("pub mod {name};\n"));
+            std::fs::write(
+                root.join(format!("src/{name}.rs")),
+                format!("pub fn fn_{index}() -> usize {{ {index} }}\n"),
+            )
+            .unwrap();
+        }
+        // Sorts after the first 400 files lexicographically; crosses trust boundaries.
+        std::fs::write(
+            root.join("src/z_boundary.rs"),
+            "use std::fs;\nuse std::net::TcpStream;\nuse std::process::Command;\npub fn risky() { let _ = (fs::read, TcpStream::connect, Command::new); }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), lib_rs).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        crate::full_index(root, &db, &[], false).unwrap();
+        assert!(db.all_file_paths().unwrap().len() > 400);
+        assert!(db.top_churn_files(10).unwrap().is_empty());
+
+        let top = top_risk_files(&db, 10).unwrap();
+        assert!(
+            !top.is_empty(),
+            "top_risk_files must not be empty when git_files is absent"
+        );
+        assert!(
+            top.iter()
+                .any(|entry| entry.file == "src/z_boundary.rs" && entry.score > 0.0),
+            "trust-boundary file must survive candidate budget: {top:?}"
+        );
+        assert!(
+            top.iter()
+                .any(|entry| entry.file == "src/f000.rs" && entry.score > 0.0),
+            "import-cycle file must survive candidate budget: {top:?}"
+        );
+
+        let snap = session_start(root, &db, "nogit-large").unwrap();
+        assert!(
+            !snap.top_risk_files.is_empty(),
+            "session_start baseline must retain structural risk candidates"
+        );
+        assert!(
+            snap.top_risk_files
+                .iter()
+                .any(|entry| entry.file == "src/z_boundary.rs"),
+            "session_start must include trust-boundary file: {:?}",
+            snap.top_risk_files
+        );
+    }
+
+    #[test]
+    fn risk_candidates_backfills_partial_git_history_without_duplicates() {
+        let db = Database::open_in_memory().unwrap();
+        let files: Vec<String> = (0..405).map(|i| format!("src/f{i:03}.rs")).collect();
+        for path in &files {
+            db.upsert_file(&codesage_protocol::FileInfo {
+                path: path.clone(),
+                language: codesage_protocol::Language::Rust,
+                content_hash: "h".into(),
+                is_test: false,
+            })
+            .unwrap();
+        }
+        for (idx, file_idx) in [404usize, 403, 402, 401, 400].into_iter().enumerate() {
+            db.upsert_git_file(
+                &format!("src/f{file_idx:03}.rs"),
+                10.0 - idx as f64,
+                1,
+                (10 - idx) as u32,
+                Some(1_700_000_000),
+            )
+            .unwrap();
+        }
+
+        let candidates = risk_candidates(&db, &files).unwrap();
+        assert_eq!(candidates.len(), 400);
+        let unique: HashSet<&str> = candidates.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), 400, "candidates must not contain duplicates");
+        assert_eq!(
+            &candidates[..5],
+            &[
+                "src/f404.rs".to_string(),
+                "src/f403.rs".to_string(),
+                "src/f402.rs".to_string(),
+                "src/f401.rs".to_string(),
+                "src/f400.rs".to_string(),
+            ]
+        );
+        assert_eq!(candidates[5], "src/f000.rs");
     }
 }
