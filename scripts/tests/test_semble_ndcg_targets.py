@@ -33,6 +33,8 @@ class NdcgTargetTests(unittest.TestCase):
                 f"#!{sys.executable}\nimport json, sys\n"
                 "if '--version' in sys.argv:\n"
                 "    print('codesage 0.0.0 (fixture)'); sys.exit(0)\n"
+                "if sys.argv[1:3] == ['status', '--json']:\n"
+                "    print(json.dumps({'semantic': {'state': 'fresh'}, 'drift': {'kind': 'fresh', 'indexed_files_behind': 0, 'indexed_files_behind_bounded': False}})); sys.exit(0)\n"
                 f"paths = {returned!r}\n"
                 "print(json.dumps({'results': [{'file_path': p} for p in paths]}))\n"
             )
@@ -100,6 +102,262 @@ class NdcgTargetTests(unittest.TestCase):
         for case in cases:
             with self.subTest(case=case):
                 self.assert_score(*case)
+
+    def test_crashed_and_empty_target_queries_excluded_from_means_and_exit_3(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "corpus" / "fixture"
+            (repo / ".codesage").mkdir(parents=True)
+            with sqlite3.connect(repo / ".codesage" / "index.db") as con:
+                con.execute("CREATE TABLE semantic_files (file_path TEXT)")
+                con.execute("INSERT INTO semantic_files VALUES ('src/gold.rs')")
+            annotations = root / "annotations"
+            annotations.mkdir()
+            (annotations / "fixture.json").write_text(json.dumps([
+                {"query": "ok-query", "relevant": ["src/gold.rs"], "secondary": []},
+                {"query": "crash-query", "relevant": ["src/gold.rs"], "secondary": []},
+                {"query": "empty-target-query", "relevant": [], "secondary": []},
+            ]))
+            repos = root / "repos.json"
+            repos.write_text(json.dumps([{"name": "fixture", "language": "rust"}]))
+            binary = root / "codesage-fixture"
+            binary.write_text(
+                f"#!{sys.executable}\nimport json, sys\n"
+                "if '--version' in sys.argv:\n"
+                "    print('codesage 0.0.0 (fixture)'); sys.exit(0)\n"
+                "if sys.argv[1:3] == ['status', '--json']:\n"
+                "    print(json.dumps({'semantic': {'state': 'fresh'}, 'drift': {'kind': 'fresh', 'indexed_files_behind': 0, 'indexed_files_behind_bounded': False}})); sys.exit(0)\n"
+                "if sys.argv[-1] == 'crash-query':\n"
+                "    sys.exit(2)\n"
+                "print(json.dumps({'results': [{'file_path': 'src/gold.rs'}]}))\n"
+            )
+            binary.chmod(0o755)
+            base_cmd = [
+                sys.executable, str(SCRIPT), "--corpus", str(root / "corpus"),
+                "--annotations", str(annotations), "--repos", str(repos),
+                "--codesage-bin", str(binary),
+            ]
+            proc = subprocess.run(base_cmd, capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            report = json.loads(proc.stdout)
+            repo_row = report["per_repo"]["fixture"]
+            self.assertEqual(repo_row["ndcg@10"], 1.0)
+            self.assertEqual(report["by_language"]["rust"]["ndcg@10"], 1.0)
+            self.assertEqual(repo_row["queries"], 3)
+            self.assertEqual(repo_row["scored_queries"], 1)
+            self.assertEqual(repo_row["unscored_queries"], 2)
+            self.assertEqual(repo_row["degraded"], {"crashed": 1, "empty-targets": 1})
+            self.assertEqual([r["ndcg@10"] for r in repo_row["query_results"]], [1.0, None, None])
+
+            allowed = subprocess.run([*base_cmd, "--allow-degraded"],
+                                     capture_output=True, text=True, timeout=20)
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_stale_semantic_index_skips_repo_and_exits_3(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "corpus" / "fixture"
+            (repo / ".codesage").mkdir(parents=True)
+            with sqlite3.connect(repo / ".codesage" / "index.db") as con:
+                con.execute("CREATE TABLE semantic_files (file_path TEXT)")
+                con.execute("INSERT INTO semantic_files VALUES ('src/gold.rs')")
+            annotations = root / "annotations"
+            annotations.mkdir()
+            (annotations / "fixture.json").write_text(json.dumps([
+                {"query": "q", "relevant": ["src/gold.rs"], "secondary": []},
+            ]))
+            repos = root / "repos.json"
+            repos.write_text(json.dumps([{"name": "fixture", "language": "rust"}]))
+            binary = root / "codesage-fixture"
+            binary.write_text(
+                f"#!{sys.executable}\nimport json, sys\n"
+                "if '--version' in sys.argv:\n"
+                "    print('codesage 0.0.0 (fixture)'); sys.exit(0)\n"
+                "if sys.argv[1:3] == ['status', '--json']:\n"
+                "    print(json.dumps({'semantic': {'state': 'stale'}})); sys.exit(0)\n"
+                "sys.exit('search should not run on stale repo')\n"
+            )
+            binary.chmod(0o755)
+            base_cmd = [
+                sys.executable, str(SCRIPT), "--corpus", str(root / "corpus"),
+                "--annotations", str(annotations), "--repos", str(repos),
+                "--codesage-bin", str(binary),
+            ]
+            proc = subprocess.run(base_cmd, capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["per_repo"], {})
+            self.assertEqual(len(report["skipped"]), 1)
+            self.assertIn("stale", report["skipped"][0])
+
+            allowed = subprocess.run([*base_cmd, "--allow-degraded"],
+                                     capture_output=True, text=True, timeout=20)
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_checkout_drift_skips_repo_even_when_semantic_state_is_fresh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "corpus" / "fixture"
+            (repo / ".codesage").mkdir(parents=True)
+            with sqlite3.connect(repo / ".codesage" / "index.db") as con:
+                con.execute("CREATE TABLE semantic_files (file_path TEXT)")
+                con.execute("INSERT INTO semantic_files VALUES ('src/gold.rs')")
+            annotations = root / "annotations"
+            annotations.mkdir()
+            (annotations / "fixture.json").write_text(json.dumps([
+                {"query": "q", "relevant": ["src/gold.rs"], "secondary": []},
+            ]))
+            repos = root / "repos.json"
+            repos.write_text(json.dumps([{"name": "fixture", "language": "rust"}]))
+            binary = root / "codesage-fixture"
+            binary.write_text(
+                f"#!{sys.executable}\nimport json, sys\n"
+                "if '--version' in sys.argv:\n"
+                "    print('codesage 0.0.0 (fixture)'); sys.exit(0)\n"
+                "if sys.argv[1:3] == ['status', '--json']:\n"
+                "    print(json.dumps({\n"
+                "        'semantic': {'state': 'fresh'},\n"
+                "        'drift': {'kind': 'behind_head', 'indexed_files_behind': 2, 'indexed_files_behind_bounded': False},\n"
+                "    })); sys.exit(0)\n"
+                "sys.exit('search should not run on drifted repo')\n"
+            )
+            binary.chmod(0o755)
+            base_cmd = [
+                sys.executable, str(SCRIPT), "--corpus", str(root / "corpus"),
+                "--annotations", str(annotations), "--repos", str(repos),
+                "--codesage-bin", str(binary),
+            ]
+            proc = subprocess.run(base_cmd, capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["per_repo"], {})
+            self.assertEqual(len(report["skipped"]), 1)
+            self.assertIn("indexed_files_behind=2", report["skipped"][0])
+
+            allowed = subprocess.run([*base_cmd, "--allow-degraded"],
+                                     capture_output=True, text=True, timeout=20)
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_unmeasured_checkout_drift_skips_repo_while_unbounded_zero_scores(self):
+        cases = (
+            ("missing-drift", {"semantic": {"state": "fresh"}}, False),
+            ("null-drift", {"semantic": {"state": "fresh"}, "drift": None}, False),
+            ("invalid-drift-type", {"semantic": {"state": "fresh"}, "drift": "fresh"}, False),
+            ("omitted-bounded", {"semantic": {"state": "fresh"}, "drift": {"kind": "fresh", "indexed_files_behind": 0}}, False),
+            ("bounded-int-zero", {"semantic": {"state": "fresh"}, "drift": {"kind": "fresh", "indexed_files_behind": 0, "indexed_files_behind_bounded": 0}}, False),
+            ("bounded-str-false", {"semantic": {"state": "fresh"}, "drift": {"kind": "fresh", "indexed_files_behind": 0, "indexed_files_behind_bounded": "false"}}, False),
+            ("bounded-null", {"semantic": {"state": "fresh"}, "drift": {"kind": "fresh", "indexed_files_behind": 0, "indexed_files_behind_bounded": None}}, False),
+            ("fresh-zero", {"semantic": {"state": "fresh"}, "drift": {"kind": "fresh", "indexed_files_behind": 0, "indexed_files_behind_bounded": False}}, True),
+            ("fresh-null", {"semantic": {"state": "fresh"}, "drift": {"kind": "fresh", "indexed_files_behind": None, "indexed_files_behind_bounded": False}}, True),
+            ("fresh-bounded", {"semantic": {"state": "fresh"}, "drift": {"kind": "fresh", "indexed_files_behind": 0, "indexed_files_behind_bounded": True}}, False),
+            ("not-git-null", {"semantic": {"state": "fresh"}, "drift": {"kind": "not_git", "indexed_files_behind": None, "indexed_files_behind_bounded": False}}, True),
+            ("not-git-bounded", {"semantic": {"state": "fresh"}, "drift": {"kind": "not_git", "indexed_files_behind": None, "indexed_files_behind_bounded": True}}, False),
+            ("behind-unbounded-zero", {"semantic": {"state": "fresh"}, "drift": {"kind": "behind_head", "indexed_files_behind": 0, "indexed_files_behind_bounded": False}}, True),
+            ("behind-bounded-zero", {"semantic": {"state": "fresh"}, "drift": {"kind": "behind_head", "indexed_files_behind": 0, "indexed_files_behind_bounded": True}}, False),
+            ("behind-null", {"semantic": {"state": "fresh"}, "drift": {"kind": "behind_head", "indexed_files_behind": None, "indexed_files_behind_bounded": False}}, False),
+            ("unrelated-unbounded-zero", {"semantic": {"state": "fresh"}, "drift": {"kind": "unrelated_ancestor", "indexed_files_behind": 0, "indexed_files_behind_bounded": False}}, True),
+            ("unrelated-bounded-zero", {"semantic": {"state": "fresh"}, "drift": {"kind": "unrelated_ancestor", "indexed_files_behind": 0, "indexed_files_behind_bounded": True}}, False),
+            ("unrelated-null", {"semantic": {"state": "fresh"}, "drift": {"kind": "unrelated_ancestor", "indexed_files_behind": None, "indexed_files_behind_bounded": False}}, False),
+            ("unrelated-nonzero", {"semantic": {"state": "fresh"}, "drift": {"kind": "unrelated_ancestor", "indexed_files_behind": 1, "indexed_files_behind_bounded": False}}, False),
+            ("never-indexed-null", {"semantic": {"state": "fresh"}, "drift": {"kind": "never_indexed", "indexed_files_behind": None, "indexed_files_behind_bounded": False}}, False),
+            ("never-indexed-zero", {"semantic": {"state": "fresh"}, "drift": {"kind": "never_indexed", "indexed_files_behind": 0, "indexed_files_behind_bounded": False}}, False),
+            ("unknown-null", {"semantic": {"state": "fresh"}, "drift": {"kind": "unknown", "indexed_files_behind": None, "indexed_files_behind_bounded": False}}, False),
+            ("unknown-zero", {"semantic": {"state": "fresh"}, "drift": {"kind": "unknown", "indexed_files_behind": 0, "indexed_files_behind_bounded": False}}, False),
+        )
+        for label, status_payload, should_score in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repo = root / "corpus" / "fixture"
+                (repo / ".codesage").mkdir(parents=True)
+                with sqlite3.connect(repo / ".codesage" / "index.db") as con:
+                    con.execute("CREATE TABLE semantic_files (file_path TEXT)")
+                    con.execute("INSERT INTO semantic_files VALUES ('src/gold.rs')")
+                annotations = root / "annotations"
+                annotations.mkdir()
+                (annotations / "fixture.json").write_text(json.dumps([
+                    {"query": "q", "relevant": ["src/gold.rs"], "secondary": []},
+                ]))
+                repos = root / "repos.json"
+                repos.write_text(json.dumps([{"name": "fixture", "language": "rust"}]))
+                binary = root / "codesage-fixture"
+                binary.write_text(
+                    f"#!{sys.executable}\nimport json, sys\n"
+                    "if '--version' in sys.argv:\n"
+                    "    print('codesage 0.0.0 (fixture)'); sys.exit(0)\n"
+                    "if sys.argv[1:3] == ['status', '--json']:\n"
+                    f"    print(json.dumps({status_payload!r})); sys.exit(0)\n"
+                    "print(json.dumps({'results': [{'file_path': 'src/gold.rs'}]}))\n"
+                )
+                binary.chmod(0o755)
+                base_cmd = [
+                    sys.executable, str(SCRIPT), "--corpus", str(root / "corpus"),
+                    "--annotations", str(annotations), "--repos", str(repos),
+                    "--codesage-bin", str(binary),
+                ]
+                proc = subprocess.run(base_cmd, capture_output=True, text=True, timeout=20)
+                report = json.loads(proc.stdout)
+                if should_score:
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(report["skipped"], [])
+                    self.assertEqual(report["per_repo"]["fixture"]["ndcg@10"], 1.0)
+                else:
+                    self.assertEqual(proc.returncode, 3, proc.stderr)
+                    self.assertEqual(report["per_repo"], {})
+                    self.assertEqual(len(report["skipped"]), 1)
+                    if label in ("missing-drift", "omitted-bounded", "unknown-null"):
+                        allowed = subprocess.run([*base_cmd, "--allow-degraded"],
+                                                 capture_output=True, text=True, timeout=20)
+                        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_lexical_fallback_reason_degrades_run_while_retaining_score(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "corpus" / "fixture"
+            (repo / ".codesage").mkdir(parents=True)
+            with sqlite3.connect(repo / ".codesage" / "index.db") as con:
+                con.execute("CREATE TABLE semantic_files (file_path TEXT)")
+                con.execute("INSERT INTO semantic_files VALUES ('src/gold.rs')")
+            annotations = root / "annotations"
+            annotations.mkdir()
+            (annotations / "fixture.json").write_text(json.dumps([
+                {"query": "AbsentNeedle", "relevant": ["src/gold.rs"], "secondary": []},
+            ]))
+            repos = root / "repos.json"
+            repos.write_text(json.dumps([{"name": "fixture", "language": "rust"}]))
+            binary = root / "codesage-fixture"
+            binary.write_text(
+                f"#!{sys.executable}\nimport json, sys\n"
+                "if '--version' in sys.argv:\n"
+                "    print('codesage 0.0.0 (fixture)'); sys.exit(0)\n"
+                "if sys.argv[1:3] == ['status', '--json']:\n"
+                "    print(json.dumps({'semantic': {'state': 'fresh'}, 'drift': {'kind': 'fresh', 'indexed_files_behind': 0, 'indexed_files_behind_bounded': False}})); sys.exit(0)\n"
+                "print(json.dumps({\n"
+                "    'results': [{'file_path': 'src/gold.rs'}],\n"
+                "    'lexical_fallback_reason': 'Lexical lookup failed; retained dense candidates: no such table',\n"
+                "}))\n"
+            )
+            binary.chmod(0o755)
+            base_cmd = [
+                sys.executable, str(SCRIPT), "--corpus", str(root / "corpus"),
+                "--annotations", str(annotations), "--repos", str(repos),
+                "--codesage-bin", str(binary),
+            ]
+            proc = subprocess.run(base_cmd, capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 3, proc.stderr)
+            report = json.loads(proc.stdout)
+            repo_row = report["per_repo"]["fixture"]
+            self.assertEqual(repo_row["ndcg@10"], 1.0)
+            self.assertEqual(report["by_language"]["rust"]["ndcg@10"], 1.0)
+            self.assertEqual(repo_row["degraded"], {"degraded": 1})
+            row = repo_row["query_results"][0]
+            self.assertEqual(row["status"], "degraded")
+            self.assertEqual(row["quality_degradation"], ["lexical-fallback"])
+            self.assertIn("no such table", row["lexical_fallback_reason"])
+            self.assertEqual(report["warnings"], ["fixture: 1 query(s) degraded"])
+
+            allowed = subprocess.run([*base_cmd, "--allow-degraded"],
+                                     capture_output=True, text=True, timeout=20)
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
 
 
 if __name__ == "__main__":

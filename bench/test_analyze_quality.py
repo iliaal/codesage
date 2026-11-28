@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shlex
 import sys
 import tempfile
 import time
@@ -20,7 +21,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 failures: list[str] = []
-skipped_blocks: list[str] = []
 
 
 def _load(filename: str, modname: str):
@@ -601,26 +601,47 @@ check(agg["grep_identifier_shaped"] == 2, f"aggregate e2e: identifier-shaped {ag
 check(agg["grep_calls"] == 2, "aggregate e2e: unparsed and non-onboarded greps excluded from the denominator")
 check(agg["identifier_grep_in_codesage_sessions_all"] == 4, "aggregate e2e: ungated denominator keeps them")
 
-# Use $HOME: /tmp is rejected before the gate, and this repo would supply
-# an inherited index.db, preventing the non-onboarded control.
-_home = Path.home()
-_home_onboarded = any((p / ".codesage" / "index.db").is_file() for p in [_home, *_home.parents])
-if _home_onboarded:
-    skipped_blocks.append("$HOME onboarded")
-else:
-    with tempfile.TemporaryDirectory(dir=_home, prefix=".codesage-gate-fixture-") as td:
-        onboarded = Path(td) / "onboarded"
+with tempfile.TemporaryDirectory() as td:
+    # Place an onboarded outer directory above the fixture boundary and include
+    # spaces in paths to prove the fixture is independent of TMPDIR placement.
+    outer = Path(td) / "onboarded ancestor"
+    (outer / ".codesage").mkdir(parents=True)
+    (outer / ".codesage" / "index.db").write_bytes(b"")
+    boundary = outer / "tmp with spaces"
+    boundary.mkdir(parents=True)
+    boundary_norm = os.path.normpath(str(boundary))
+    boundary_resolved = boundary.resolve()
+    _orig_is_scratch = aq._is_scratch_abs
+    _orig_is_file = Path.is_file
+
+    def _bounded_is_file(path_obj: Path) -> bool:
+        if path_obj.name == "index.db" and path_obj.parent.name == ".codesage":
+            try:
+                path_obj.parent.parent.resolve().relative_to(boundary_resolved)
+            except ValueError:
+                return False
+        return _orig_is_file(path_obj)
+
+    aq._is_scratch_abs = lambda norm: (
+        False if norm == boundary_norm or norm.startswith(boundary_norm + os.sep)
+        else _orig_is_scratch(norm)
+    )
+    Path.is_file = _bounded_is_file
+    try:
+        onboarded = boundary / "onboarded repo"
         (onboarded / ".codesage").mkdir(parents=True)
         (onboarded / ".codesage" / "index.db").write_bytes(b"")
-        plain = Path(td) / "plain"
+        plain = boundary / "plain repo"
         plain.mkdir()
+        q_plain = shlex.quote(str(plain))
+        q_onboarded = shlex.quote(str(onboarded))
         events = (
             cs_call("find_symbol", FS_RESULT, name="foo")
             + native("Bash", command="grep -rn alpha_one crates/")  # session project root
-            + native("Bash", command=f"cd {plain} && grep -rn beta_two src/")  # non-onboarded
-            + native("Bash", command=f"cd {onboarded} && grep -rn gamma_three src/")  # index.db present
+            + native("Bash", command=f"cd {q_plain} && grep -rn beta_two src/")  # non-onboarded
+            + native("Bash", command=f"cd {q_onboarded} && grep -rn gamma_three src/")  # index.db present
             + native("Bash", command="git grep -n delta_four")  # cwd persisted at the onboarded dir
-            + native("Bash", command=f"cd {plain} && git grep -n epsilon_five")  # git grep outside
+            + native("Bash", command=f"cd {q_plain} && git grep -n epsilon_five")  # git grep outside
         )
         agg = aq.aggregate([events])
         check(agg["shell_grep_calls"] == 3 and agg["shell_grep_calls_all"] == 5, f"gate: {agg['shell_grep_calls']} gated / {agg['shell_grep_calls_all']} all")
@@ -635,14 +656,19 @@ else:
 
         (onboarded / "crates" / "graph").mkdir(parents=True)
         (onboarded / ".claude" / "worktrees" / "agent-x").mkdir(parents=True)
+        q_sub1 = shlex.quote(f"{onboarded}/crates/graph")
+        q_sub2 = shlex.quote(f"{onboarded}/.claude/worktrees/agent-x")
         events = (
             cs_call("find_symbol", FS_RESULT, name="foo")
-            + native("Bash", command=f"cd {onboarded}/crates/graph && grep -rn sub_one src/")
-            + native("Bash", command=f"cd {onboarded}/.claude/worktrees/agent-x && rg sub_two crates")
+            + native("Bash", command=f"cd {q_sub1} && grep -rn sub_one src/")
+            + native("Bash", command=f"cd {q_sub2} && rg sub_two crates")
             + native("Bash", command="cd /repo/crates/cli && grep -rn sub_three src/")  # under the session project
         )
         agg = aq.aggregate([events])
         check(agg["shell_grep_calls"] == 3 and agg["shell_grep_calls_all"] == 3, f"gate walk-up: {agg['shell_grep_calls']} of {agg['shell_grep_calls_all']}")
+    finally:
+        aq._is_scratch_abs = _orig_is_scratch
+        Path.is_file = _orig_is_file
 
 events = cs_call("find_symbol", FS_RESULT, name="foo") + native("Bash", command="grep -rn foo crates/ && cd /nowhere")
 agg = aq.aggregate([events])
@@ -864,14 +890,67 @@ with tempfile.TemporaryDirectory() as td:
     check(names == ["agent-a.jsonl", "agent-b.jsonl", "sess1.jsonl"], f"iter_transcripts: {names}")
     check(sum(1 for p in found if aq.is_subagent_transcript(p)) == 2, "iter_transcripts: subagent count")
 
+import contextlib as _cl
+import io as _io
+import subprocess as _sp
+from unittest import mock as _mock
+with tempfile.TemporaryDirectory() as td:
+    proj = Path(td) / "-home-x-proj"
+    proj.mkdir(parents=True)
+    (proj / "sess1.jsonl").write_text("{}\n", encoding="utf-8")
+    (proj / "broken.jsonl").mkdir()
+    res = _sp.run([sys.executable, str(HERE / "analyze-codesage-quality.py"), "--projects-root", td],
+                  text=True, capture_output=True, check=True)
+    check("skipping unreadable transcript" in res.stderr, f"unreadable: per-file warning on stderr ({res.stderr!r})")
+    check("skipped 1 unreadable transcript(s)" in res.stderr, f"unreadable: summary warning on stderr ({res.stderr!r})")
+    check("**Transcripts scanned**: 1 (1 session, 0 subagent)" in res.stdout,
+          "unreadable: failed open excluded from scanned transcript count")
+    check("**Unreadable transcripts skipped**: 1" in res.stdout, "unreadable: count reported in scorecard header")
+
+    # Mid-file OSError discards partial events and excludes the transcript from scanned count.
+    mid_fail = proj / "midfail.jsonl"
+    mid_fail.write_text("{}\n", encoding="utf-8")
+    (proj / "broken.jsonl").rmdir()
+
+    class _FailMidRead:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def __iter__(self):
+            yield json.dumps({"message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": CS + "find_symbol", "input": {"name": "foo"}}]}}) + "\n"
+            yield json.dumps({"message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": FS_RESULT}]}}) + "\n"
+            raise OSError("simulated mid-read I/O error")
+
+    orig_open = Path.open
+
+    def _patched_open(self_path, *a, **kw):
+        if self_path == mid_fail:
+            return _FailMidRead()
+        return orig_open(self_path, *a, **kw)
+
+    out_buf, err_buf = _io.StringIO(), _io.StringIO()
+    with _mock.patch.object(Path, "open", _patched_open), \
+            _mock.patch.object(aq.sys, "argv", ["analyze-codesage-quality.py", "--projects-root", td]), \
+            _cl.redirect_stdout(out_buf), _cl.redirect_stderr(err_buf):
+        rc = aq.main()
+    check(rc == 0, f"mid-read failure: main exits 0 (rc={rc})")
+    check("**Transcripts scanned**: 1 (1 session, 0 subagent)" in out_buf.getvalue(),
+          "mid-read failure: partial transcript excluded from scanned count")
+    check("**CodeSage tool_results analyzed**: 0" in out_buf.getvalue(),
+          "mid-read failure: partial tool_results excluded from totals")
+    check("**Unreadable transcripts skipped**: 1" in out_buf.getvalue(),
+          "mid-read failure: skipped count reported")
+    check("simulated mid-read I/O error" in err_buf.getvalue(),
+          "mid-read failure: stderr reports OSError")
+
 
 if failures:
     print(f"FAILED ({len(failures)}):")
     for f in failures:
         print(f)
     sys.exit(1)
-suffix = ""
-if skipped_blocks:
-    suffix = f" ({len(skipped_blocks)} block skipped: {', '.join(skipped_blocks)})"
-print(f"all analyze-quality terminality tests passed{suffix}")
+print("all analyze-quality terminality tests passed")
 sys.exit(0)

@@ -43,6 +43,13 @@ from pathlib import Path
 from typing import Any
 
 TOOL_PREFIX = "mcp__codesage__"
+_UNREADABLE_TRANSCRIPTS = 0
+
+
+def _note_unreadable(path: Path, exc: OSError) -> None:
+    global _UNREADABLE_TRANSCRIPTS
+    _UNREADABLE_TRANSCRIPTS += 1
+    print(f"warning: skipping unreadable transcript {path}: {exc}", file=sys.stderr)
 
 # Risk and coupling calls are outside the retrieval-selection denominator.
 RETRIEVAL_CODESAGE_TOOLS = {
@@ -84,7 +91,8 @@ def iter_transcripts(root: Path, min_mtime: float) -> list[Path]:
             try:
                 if f.stat().st_mtime >= min_mtime:
                     out.append(f)
-            except OSError:
+            except OSError as exc:
+                _note_unreadable(f, exc)
                 continue
     return out
 
@@ -103,6 +111,94 @@ def flatten_result(content: Any) -> str:
     return ""
 
 
+def _read_events(transcript: Path) -> list[dict[str, Any]] | None:
+    """Read events from one transcript, returning None on OSError so callers
+    can exclude failed or partial reads from scanned totals.
+    """
+    try:
+        fp = transcript.open("r", encoding="utf-8", errors="replace")
+    except OSError as exc:
+        _note_unreadable(transcript, exc)
+        return None
+    events: list[dict[str, Any]] = []
+    pending_use: dict[str, dict[str, Any]] = {}
+    try:
+        with fp:
+            for line in fp:
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                msg = obj.get("message") if isinstance(obj, dict) else None
+                if not isinstance(msg, dict):
+                    continue
+                role = msg.get("role")
+                content = msg.get("content")
+                ts = obj.get("timestamp") if isinstance(obj, dict) else None
+
+                # tool_result blocks also use role=user; they are not user questions.
+                if role == "user":
+                    user_text = ""
+                    has_tool_result = False
+                    if isinstance(content, str):
+                        user_text = content
+                    elif isinstance(content, list):
+                        parts = []
+                        for c in content:
+                            if not isinstance(c, dict):
+                                continue
+                            if c.get("type") == "tool_result":
+                                has_tool_result = True
+                                break
+                            t = c.get("text")
+                            if isinstance(t, str):
+                                parts.append(t)
+                        if not has_tool_result:
+                            user_text = "\n".join(parts).strip()
+                    if user_text:
+                        events.append({"kind": "user", "text": user_text, "ts": ts})
+                    if not has_tool_result:
+                        continue
+
+                if not isinstance(content, list):
+                    continue
+                for c in content:
+                    if not isinstance(c, dict):
+                        continue
+                    ctype = c.get("type")
+                    if ctype == "tool_use":
+                        name = c.get("name") or ""
+                        tid = c.get("id")
+                        inp = c.get("input") or {}
+                        ev = {
+                            "kind": "tool_use",
+                            "tool": name,
+                            "id": tid,
+                            "input": inp,
+                            "ts": ts,
+                        }
+                        events.append(ev)
+                        if tid:
+                            pending_use[tid] = ev
+                    elif ctype == "tool_result":
+                        tid = c.get("tool_use_id")
+                        text = flatten_result(c.get("content"))
+                        use = pending_use.pop(tid, None)
+                        events.append({
+                            "kind": "tool_result",
+                            "id": tid,
+                            "text": text,
+                            "is_error": c.get("is_error") is True,
+                            "ts": ts,
+                            "pair_tool": (use or {}).get("tool"),
+                            "pair_input": (use or {}).get("input", {}),
+                        })
+    except OSError as exc:
+        _note_unreadable(transcript, exc)
+        return None
+    return events
+
+
 def extract_events(transcript: Path) -> list[dict[str, Any]]:
     """Return an ordered list of user / tool_use / tool_result events for one
     transcript. Each event carries enough context to compute the metrics
@@ -113,83 +209,8 @@ def extract_events(transcript: Path) -> list[dict[str, Any]]:
     used by the §2.3 question-shape breakdown to attribute each retrieval
     decision back to the user question that prompted it.
     """
-    try:
-        fp = transcript.open("r", encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    events: list[dict[str, Any]] = []
-    pending_use: dict[str, dict[str, Any]] = {}
-    with fp:
-        for line in fp:
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            msg = obj.get("message") if isinstance(obj, dict) else None
-            if not isinstance(msg, dict):
-                continue
-            role = msg.get("role")
-            content = msg.get("content")
-            ts = obj.get("timestamp") if isinstance(obj, dict) else None
-
-            # tool_result blocks also use role=user; they are not user questions.
-            if role == "user":
-                user_text = ""
-                has_tool_result = False
-                if isinstance(content, str):
-                    user_text = content
-                elif isinstance(content, list):
-                    parts = []
-                    for c in content:
-                        if not isinstance(c, dict):
-                            continue
-                        if c.get("type") == "tool_result":
-                            has_tool_result = True
-                            break
-                        t = c.get("text")
-                        if isinstance(t, str):
-                            parts.append(t)
-                    if not has_tool_result:
-                        user_text = "\n".join(parts).strip()
-                if user_text:
-                    events.append({"kind": "user", "text": user_text, "ts": ts})
-                if not has_tool_result:
-                    continue
-
-            if not isinstance(content, list):
-                continue
-            for c in content:
-                if not isinstance(c, dict):
-                    continue
-                ctype = c.get("type")
-                if ctype == "tool_use":
-                    name = c.get("name") or ""
-                    tid = c.get("id")
-                    inp = c.get("input") or {}
-                    ev = {
-                        "kind": "tool_use",
-                        "tool": name,
-                        "id": tid,
-                        "input": inp,
-                        "ts": ts,
-                    }
-                    events.append(ev)
-                    if tid:
-                        pending_use[tid] = ev
-                elif ctype == "tool_result":
-                    tid = c.get("tool_use_id")
-                    text = flatten_result(c.get("content"))
-                    use = pending_use.pop(tid, None)
-                    events.append({
-                        "kind": "tool_result",
-                        "id": tid,
-                        "text": text,
-                        "is_error": c.get("is_error") is True,
-                        "ts": ts,
-                        "pair_tool": (use or {}).get("tool"),
-                        "pair_input": (use or {}).get("input", {}),
-                    })
-    return events
+    events = _read_events(transcript)
+    return [] if events is None else events
 
 
 
@@ -1550,6 +1571,7 @@ def render(
     transcripts: int,
     now: str,
     subagent_transcripts: int = 0,
+    skipped_unreadable: int = 0,
 ) -> str:
     out: list[str] = []
     q: dict[str, dict[str, int]] = agg["quality"]
@@ -1562,6 +1584,8 @@ def render(
         f"**Transcripts scanned**: {transcripts} "
         f"({transcripts - subagent_transcripts} session, {subagent_transcripts} subagent)  "
     )
+    if skipped_unreadable > 0:
+        out.append(f"**Unreadable transcripts skipped**: {skipped_unreadable}  ")
     out.append(f"**Run at**: {now}  ")
     out.append(f"**CodeSage tool_results analyzed**: {agg['codesage_results_total']}  ")
     shell_all = agg.get("shell_grep_calls_all", agg.get("shell_grep_calls", 0))
@@ -1989,20 +2013,35 @@ def main() -> int:
     if args.terminality_window < 1:
         ap.error("--terminality-window must be >= 1")
 
+    global _UNREADABLE_TRANSCRIPTS
+    _UNREADABLE_TRANSCRIPTS = 0
     min_mtime = (_dt.datetime.now() - _dt.timedelta(days=args.window_days)).timestamp()
     transcripts = iter_transcripts(args.projects_root, min_mtime)
-    events_per_transcript = [extract_events(t) for t in transcripts]
+    scanned_transcripts: list[Path] = []
+    events_per_transcript: list[list[dict[str, Any]]] = []
+    for t in transcripts:
+        events = _read_events(t)
+        if events is None:
+            continue
+        scanned_transcripts.append(t)
+        events_per_transcript.append(events)
+    if _UNREADABLE_TRANSCRIPTS > 0:
+        print(
+            f"warning: skipped {_UNREADABLE_TRANSCRIPTS} unreadable transcript(s)",
+            file=sys.stderr,
+        )
     agg = aggregate(
         events_per_transcript,
         terminality_window=args.terminality_window,
-        subagent_flags=[is_subagent_transcript(t) for t in transcripts],
+        subagent_flags=[is_subagent_transcript(t) for t in scanned_transcripts],
     )
     now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     report = render(
         agg,
         window_days=args.window_days,
-        transcripts=len(transcripts),
-        subagent_transcripts=sum(1 for t in transcripts if is_subagent_transcript(t)),
+        transcripts=len(scanned_transcripts),
+        subagent_transcripts=sum(1 for t in scanned_transcripts if is_subagent_transcript(t)),
+        skipped_unreadable=_UNREADABLE_TRANSCRIPTS,
         now=now,
     )
     if args.output:

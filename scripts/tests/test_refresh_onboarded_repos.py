@@ -157,6 +157,55 @@ with open(os.environ["CALL_LOG"], "a") as stream:
                 [str(linked), ["install-hooks"]],
             ]))
 
+    def test_missing_onboard_helper_fails_closed_unless_no_hints(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            project = home / "projects" / "target"
+            (project / ".codesage").mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+            copied = root / "checkout" / "scripts" / SCRIPT.name
+            copied.parent.mkdir(parents=True)
+            shutil.copyfile(SCRIPT, copied)
+            tools = root / "tools"
+            tools.mkdir()
+            binary = tools / "codesage"
+            binary.write_text('''#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["CALL_LOG"], "a") as stream:
+    stream.write(json.dumps([os.getcwd(), sys.argv[1:]]) + "\\n")
+''')
+            binary.chmod(0o755)
+            log = root / "calls.jsonl"
+            env = {**os.environ, "HOME": str(home), "CALL_LOG": str(log),
+                   "PATH": str(tools) + os.pathsep + os.environ["PATH"]}
+
+            failed = subprocess.run(["bash", str(copied)], capture_output=True, text=True, env=env)
+            self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+            self.assertIn("not an executable file", failed.stderr)
+            self.assertNotIn("==> done.", failed.stdout)
+            self.assertFalse(log.exists())
+
+            # A directory at the helper path satisfies `-x` but cannot execute;
+            # preflight must reject it before mutating any repository.
+            helper_dir = root / "checkout/plugins/codesage-tools/bin/codesage-onboard"
+            helper_dir.mkdir(parents=True)
+            dir_failed = subprocess.run(["bash", str(copied)], capture_output=True, text=True, env=env)
+            self.assertEqual(dir_failed.returncode, 1, dir_failed.stdout + dir_failed.stderr)
+            self.assertIn("not an executable file", dir_failed.stderr)
+            self.assertNotIn("==> done.", dir_failed.stdout)
+            self.assertFalse(log.exists())
+
+            allowed = subprocess.run(["bash", str(copied), "--no-hints"],
+                                     capture_output=True, text=True, env=env)
+            self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+            self.assertIn("skipped per --no-hints", allowed.stdout)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(calls, [
+                [str(project), ["index"]],
+                [str(project), ["install-hooks"]],
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()

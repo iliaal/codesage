@@ -284,30 +284,51 @@ fi
 local_install="$(command -v codesage 2>/dev/null || true)"
 if [[ -n "$local_install" && -w "$local_install" ]]; then
 	if [[ -f target/release/codesage ]]; then
-		built_version="$(target/release/codesage --version)" || die "could not check the release binary version"
-		built_version="${built_version%%$'\n'*}"
+		built_version_full="$(target/release/codesage --version)" || die "could not check the release binary version"
+		built_version="${built_version_full%%$'\n'*}"
 		[[ "${built_version}" == "codesage ${VERSION} (release)" ]] ||
 			die "release binary is '${built_version}', expected 'codesage ${VERSION} (release)'; rebuild before refreshing the local install"
+		if [[ "$(uname -s)" == "Linux" ]] && ! grep -Eq '^[[:space:]]*features compiled:.*(,|[[:space:]])cuda(,|[[:space:]]|$)' <<<"${built_version_full}"; then
+			die "release binary lacks CUDA support; rebuild with --features cuda before refreshing the local install"
+		fi
 		backup="${local_install}.old-pre-${VERSION}"
 		echo
 		echo "Refreshing local install at $local_install ..."
-		# Legacy daemon identity includes the running executable's original pathname.
-		cp -p "${local_install}" "${backup}"
+		# Preserve a valid rollback binary across retries; reject invalid entries before replacing.
+		if [[ -e "${backup}" || -L "${backup}" ]]; then
+			if [[ -L "${backup}" || ! -f "${backup}" || ! -x "${backup}" || ! -s "${backup}" ]]; then
+				die "refusing to use invalid rollback backup at ${backup} (must be a non-empty regular executable file)"
+			fi
+			echo "Preserving existing rollback backup at ${backup}"
+		else
+			# Stage and link atomically to the exact backup path so an interrupted copy
+			# or racing directory/entry never leaves a partial backup or moves into a directory.
+			staged_backup="$(mktemp "${backup}.tmp.XXXXXX")"
+			if ! { cp -p "${local_install}" "${staged_backup}" &&
+				[[ ! -L "${staged_backup}" && -f "${staged_backup}" && -x "${staged_backup}" && -s "${staged_backup}" ]] &&
+				python3 -c 'import os, sys; os.link(sys.argv[1], sys.argv[2])' "${staged_backup}" "${backup}"; }; then
+				rm -f "${staged_backup}"
+				die "could not create rollback backup at ${backup}"
+			fi
+			rm -f "${staged_backup}"
+		fi
 		staged_install="$(mktemp "${local_install}.new.XXXXXX")"
 		if ! { cp -p target/release/codesage "${staged_install}" && mv -f "${staged_install}" "${local_install}"; }; then
 			rm -f "${staged_install}"
 			die "could not replace the installed binary; original install is at ${backup}"
 		fi
-		installed_version="$("$local_install" --version)" ||
+		installed_version_full="$("$local_install" --version)" ||
 			die "could not check the installed binary version; original install is at ${backup}"
-		installed_version="${installed_version%%$'\n'*}"
+		installed_version="${installed_version_full%%$'\n'*}"
 		[[ "${installed_version}" == "codesage ${VERSION} (release)" ]] ||
 			die "installed binary is '${installed_version}', expected 'codesage ${VERSION} (release)'; original install is at ${backup}"
-		rm -f "$backup"
+		if [[ "$(uname -s)" == "Linux" ]] && ! grep -Eq '^[[:space:]]*features compiled:.*(,|[[:space:]])cuda(,|[[:space:]]|$)' <<<"${installed_version_full}"; then
+			die "installed binary lacks CUDA support; original install is at ${backup}"
+		fi
 		echo "Local install: $installed_version"
 		echo "Restarting the shared MCP daemon ..."
-		"${local_install}" daemon stop || die "daemon stop failed after local install refresh"
-		python3 - "${local_install}" "${VERSION}" <<'PYEOF' || die "daemon verification failed after local install refresh"
+		"${local_install}" daemon stop || die "daemon stop failed after local install refresh; original install is at ${backup}"
+		python3 - "${local_install}" "${VERSION}" <<'PYEOF' || die "daemon verification failed after local install refresh; original install is at ${backup}"
 import json
 import os
 import select
@@ -392,6 +413,7 @@ try:
 except (OSError, ValueError, RuntimeError) as error:
     sys.exit(f"daemon handshake failed: {error}")
 PYEOF
+		rm -f "$backup"
 		echo "Daemon restarted. Reconnect existing agent MCP sessions to use the new daemon."
 	else
 		echo

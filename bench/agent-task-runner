@@ -74,10 +74,13 @@ from typing import Any
 sys.path.append(str(Path(__file__).resolve().parent))
 from _codesage_version import parse_version_banner, run_version_banner  # noqa: E402
 
-try:
-    import yaml
-except ImportError:
-    sys.exit("pyyaml required: pip install pyyaml")
+
+def load_corpus(path: Path) -> dict[str, Any]:
+    try:
+        import yaml
+    except ImportError:
+        sys.exit("pyyaml required: pip install pyyaml")
+    return yaml.safe_load(path.read_text())
 
 
 # Both arms exclude edits and Bash, which could bypass MCP isolation via the CLI.
@@ -576,7 +579,7 @@ def main() -> int:
         )
 
     codesage_bin = resolve_codesage_bin(args.codesage_bin)
-    corpus = yaml.safe_load(args.corpus.read_text())
+    corpus = load_corpus(args.corpus)
     project_root = Path(corpus["project_root"]).expanduser().resolve()
     if not project_root.exists():
         sys.exit(f"project_root does not exist: {project_root}")

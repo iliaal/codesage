@@ -620,12 +620,14 @@ class RetrievalControlsTest(unittest.TestCase):
     def test_canonical_settings_exclude_scratch_paths_preserve_ranking_and_model_overrides(self):
         with patch.dict(os.environ, {"CODESAGE_DAEMON_RUNTIME_DIR": "/scratch/a",
                         "CODESAGE_BENCH_CORPUS_DIR": "/scratch/corpus",
-                        "CODESAGE_QUALIFIED_NAME_BOOST": "1", "HF_HOME": "/models"}):
+                        "CODESAGE_QUALIFIED_NAME_BOOST": "1", "HF_HOME": "/models",
+                        "ORT_CUDA_GEMM_OPTIONS": "1"}):
             settings = controls.instrument_environment()
             self.assertNotIn("CODESAGE_DAEMON_RUNTIME_DIR", settings)
             self.assertNotIn("CODESAGE_BENCH_CORPUS_DIR", settings)
             self.assertEqual(settings["CODESAGE_QUALIFIED_NAME_BOOST"], "1")
             self.assertEqual(settings["HF_HOME"], "/models")
+            self.assertEqual(settings["ORT_CUDA_GEMM_OPTIONS"], "1")
 
     def test_matching_mixed_instruments_still_require_explicit_override(self):
         meta = {"control_protocol": controls.CONTROL_PROTOCOL,

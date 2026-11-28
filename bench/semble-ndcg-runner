@@ -158,6 +158,13 @@ def search(binary, repo_dir, query, limit, timeout=120):
     if isinstance(data, dict):
         if "results" not in data:
             return [], "invalid-output", evidence
+        lexical_fallback = data.get("lexical_fallback_reason")
+        if isinstance(lexical_fallback, str) and lexical_fallback.strip():
+            if "lexical-fallback" not in evidence["quality_degradation"]:
+                evidence["quality_degradation"].append("lexical-fallback")
+            evidence["lexical_fallback_reason"] = lexical_fallback
+        elif lexical_fallback is not None:
+            return [], "invalid-output", evidence
         rows = data["results"]
     else:
         rows = data
@@ -186,6 +193,75 @@ def search(binary, repo_dir, query, limit, timeout=120):
     return list(seen)[:limit], status, evidence
 
 
+UNSCOREABLE_STATUSES = frozenset({
+    "crashed", "timeout", "unparseable", "invalid-output", "empty-targets",
+})
+
+
+def check_semantic_freshness(binary, repo_dir, timeout=30):
+    """Return None when `codesage status --json` confirms a fresh semantic index, else a reason."""
+    try:
+        proc = subprocess.run(
+            [binary, "status", "--json"],
+            cwd=repo_dir, capture_output=True, text=True, timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"status check failed: {exc}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip().splitlines()
+        msg = detail[-1] if detail else f"exit {proc.returncode}"
+        return f"status check failed ({msg})"
+    start = proc.stdout.find("{")
+    if start < 0:
+        return "status check returned no JSON object"
+    try:
+        data = json.loads(proc.stdout[start:])
+    except json.JSONDecodeError as exc:
+        return f"status check returned invalid JSON: {exc}"
+    if not isinstance(data, dict) or not isinstance(data.get("semantic"), dict):
+        return "status check missing semantic field"
+    state = data["semantic"].get("state")
+    if state != "fresh":
+        return f"semantic index not fresh (state={state!r})"
+    drift = data.get("drift")
+    if not isinstance(drift, dict):
+        return "status check missing or invalid drift field"
+    if "indexed_files_behind_bounded" not in drift:
+        return "status check missing drift.indexed_files_behind_bounded"
+    bounded = drift["indexed_files_behind_bounded"]
+    if type(bounded) is not bool:
+        return f"status check returned invalid drift.indexed_files_behind_bounded={bounded!r}"
+    if bounded:
+        return "checkout drift check was bounded (indexed_files_behind_bounded=True)"
+    behind = drift.get("indexed_files_behind")
+    kind = drift.get("kind")
+    if isinstance(behind, bool) or (
+        behind is not None and (not isinstance(behind, int) or behind < 0)
+    ):
+        return f"status check returned invalid drift.indexed_files_behind={behind!r}"
+    if behind is not None and behind > 0:
+        return f"checkout drift detected (indexed_files_behind={behind})"
+    if kind == "not_git":
+        if behind is not None:
+            return f"status check returned invalid drift (kind='not_git', indexed_files_behind={behind!r})"
+    elif kind == "fresh":
+        if behind not in (None, 0):
+            return f"checkout drift detected (kind='fresh', indexed_files_behind={behind!r})"
+    elif kind in ("behind_head", "unrelated_ancestor"):
+        if behind != 0:
+            return f"checkout drift detected (kind={kind!r}, indexed_files_behind={behind!r})"
+    else:
+        return f"checkout drift unmeasured or stale (kind={kind!r}, indexed_files_behind={behind!r})"
+    interp = data.get("interpretation")
+    if isinstance(interp, dict):
+        stale = interp.get("stale_files", 0)
+        if isinstance(stale, bool) or not isinstance(stale, int) or stale < 0:
+            return f"status check returned invalid interpretation.stale_files={stale!r}"
+        if stale > 0:
+            return f"structural interpretations stale (stale_files={stale})"
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--corpus", required=True, type=Path)
@@ -195,6 +271,8 @@ def main():
     ap.add_argument("--limit", type=int, default=10)
     ap.add_argument("--json", type=Path)
     ap.add_argument("--only", nargs="*", help="restrict to these repo names")
+    ap.add_argument("--allow-degraded", action="store_true",
+                    help="exit 0 even when queries degrade or repositories are skipped")
     args = ap.parse_args()
     if args.limit < 1:
         ap.error("--limit must be a positive integer")
@@ -240,6 +318,10 @@ def main():
         if n_sem == 0:
             skipped.append(f"{name} (semantic index empty - not scored)")
             continue
+        stale_reason = check_semantic_freshness(args.codesage_bin, repo_dir)
+        if stale_reason:
+            skipped.append(f"{name} ({stale_reason})")
+            continue
 
         tasks = json.loads(ann.read_text())
         scores = []
@@ -248,43 +330,68 @@ def main():
         for query_index, t in enumerate(tasks):
             # Spans and repeated annotations must not inflate the ideal file count.
             targets = list(dict.fromkeys(
-                target_path(x) for x in (t.get("relevant", []) + t.get("secondary", []))
+                tp for x in (t.get("relevant", []) + t.get("secondary", []))
+                if (tp := target_path(x))
             ))
+            if not targets:
+                status = "empty-targets"
+                statuses[status] += 1
+                query_results.append({
+                    "query_index": query_index, "query": t["query"], "status": status,
+                    "paths": [], metric: None, "returncode": None, "timed_out": False,
+                    "stderr": "", "quality_degradation": [], "transport_fallbacks": [],
+                })
+                continue
             got, status, evidence = search(args.codesage_bin, repo_dir, t["query"], args.limit)
             statuses[status] += 1
-            ranks = [r for tp in targets if (r := file_rank(got, tp)) is not None]
-            score = ndcg_at_k(ranks, len(targets), args.limit)
-            scores.append(score)
+            if status in UNSCOREABLE_STATUSES:
+                score = None
+            else:
+                ranks = [r for tp in targets if (r := file_rank(got, tp)) is not None]
+                score = ndcg_at_k(ranks, len(targets), args.limit)
+                scores.append(score)
             query_results.append({
                 "query_index": query_index, "query": t["query"], "status": status,
                 "paths": got, metric: score, **evidence,
             })
-        mean = sum(scores) / len(scores) if scores else 0.0
+        mean = sum(scores) / len(scores) if scores else None
         degraded = {k: v for k, v in statuses.items() if k != "ok"}
+        unscored = len(query_results) - len(scores)
         per_repo[name] = {
-            "language": lang, "queries": len(scores), metric: round(mean, 4),
+            "language": lang,
+            "queries": len(query_results),
+            "scored_queries": len(scores),
+            "unscored_queries": unscored,
+            metric: round(mean, 4) if mean is not None else None,
             "query_results": query_results,
         }
         if degraded:
             per_repo[name]["degraded"] = dict(degraded)
             for k, v in degraded.items():
                 run_warnings.append(f"{name}: {v} query(s) {k}")
-        by_lang[lang].append((mean, len(scores), dict(degraded)))
+        by_lang[lang].append((mean, len(scores), len(query_results), dict(degraded)))
         flag = f"  [{', '.join(f'{v} {k}' for k, v in degraded.items())}]" if degraded else ""
-        print(f"  {name:<22} {lang:<11} n={len(scores):<4} {metric}={mean:.3f}{flag}",
+        mean_str = f"{mean:.3f}" if mean is not None else "n/a"
+        print(f"  {name:<22} {lang:<11} n={len(scores)}/{len(query_results):<4} {metric}={mean_str}{flag}",
               file=sys.stderr)
 
     lang_tbl = {}
     for lang, rows in sorted(by_lang.items()):
-        n = sum(c for _, c, _ in rows)
+        n_scored = sum(sc for _, sc, _, _ in rows)
+        n_total = sum(tot for _, _, tot, _ in rows)
         entry = {
             "repos": len(rows),
-            "queries": n,
-            metric: round(sum(m * c for m, c, _ in rows) / n, 4) if n else 0.0,
+            "queries": n_total,
+            "scored_queries": n_scored,
+            "unscored_queries": n_total - n_scored,
+            metric: (
+                round(sum(m * sc for m, sc, _, _ in rows if m is not None and sc > 0) / n_scored, 4)
+                if n_scored else None
+            ),
         }
         # Published per-language rows must retain query failure disclosures.
         lang_degraded = Counter()
-        for _, _, d in rows:
+        for _, _, _, d in rows:
             lang_degraded.update(d)
         if lang_degraded:
             entry["degraded"] = dict(lang_degraded)
@@ -326,6 +433,13 @@ def main():
     print(json.dumps(out, indent=2))
     if args.json:
         args.json.write_text(json.dumps(out, indent=2))
+    if (run_warnings or skipped) and not args.allow_degraded:
+        print(
+            f"semble-ndcg-runner: degraded run ({len(run_warnings)} warning(s), "
+            f"{len(skipped)} skipped); pass --allow-degraded to exit 0",
+            file=sys.stderr,
+        )
+        return 3
     return 0
 
 

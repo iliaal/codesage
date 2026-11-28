@@ -50,15 +50,31 @@ if [[ $CUDA -eq 1 ]]; then
 	cargo clippy --workspace --all-targets --features codesage/cuda -- -D warnings
 fi
 
-step "shellcheck scripts/*.sh scripts/leak-check-tests/*.sh"
-shellcheck scripts/*.sh scripts/leak-check-tests/*.sh
+SHELL_SCRIPTS=(
+	scripts/*.sh
+	scripts/leak-check-tests/*.sh
+	plugins/codesage-tools/hooks/brief-hook.sh
+	plugins/codesage-tools/bin/codesage-onboard
+	plugins/codesage-tools/bin/codesage-bench
+	plugins/codesage-tools/bin/codesage-eval
+	plugins/codesage-tools/bin/codesage-prompt-override
+	bench/cleanup-orphan-models.sh
+)
 
-step "shfmt -d scripts/*.sh scripts/leak-check-tests/*.sh"
-shfmt -d scripts/*.sh scripts/leak-check-tests/*.sh
+step "shellcheck (${#SHELL_SCRIPTS[@]} scripts)"
+shellcheck "${SHELL_SCRIPTS[@]}"
+
+step "shfmt -d (${#SHELL_SCRIPTS[@]} scripts)"
+shfmt -d "${SHELL_SCRIPTS[@]}"
 
 if [[ $FAST -eq 0 ]]; then
 	step "cargo test --workspace"
 	cargo test --workspace
+
+	if [[ $CUDA -eq 1 ]]; then
+		step "cargo test -p codesage-embed --lib --features cuda"
+		cargo test -p codesage-embed --lib --features cuda
+	fi
 
 	step "bash scripts/regression-tests.sh"
 	bash scripts/regression-tests.sh

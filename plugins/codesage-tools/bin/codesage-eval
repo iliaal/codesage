@@ -27,7 +27,7 @@ NO_EXTRACT=0
 project=""
 
 usage() {
-    cat >&2 <<EOF
+	cat >&2 <<EOF
 usage: codesage-eval <project-path> [options]
 
 Options:
@@ -41,31 +41,58 @@ Options:
   --no-save             Do not save a scorecard to <corpus-dir>/history/
   -h, --help            This help
 EOF
-    exit 2
+	exit 2
 }
 
 while [ $# -gt 0 ]; do
-    case "$1" in
-        --corpus-dir)    shift; CORPUS_DIR="${1:?missing value for --corpus-dir}" ;;
-        --max-cases)     shift; MAX_CASES="${1:?missing value for --max-cases}" ;;
-        --min-files)     shift; MIN_FILES="${1:?missing value for --min-files}" ;;
-        --runner)        shift; RUNNER="${1:?missing value for --runner}" ;;
-        --extractor)     shift; EXTRACTOR="${1:?missing value for --extractor}" ;;
-        --codesage-bin)  shift; CODESAGE_BIN="${1:?missing value for --codesage-bin}" ;;
-        --no-extract)    NO_EXTRACT=1 ;;
-        --no-save)       SAVE_HISTORY=0 ;;
-        -h|--help)       usage ;;
-        --*)             echo "unknown option: $1" >&2; usage ;;
-        *)               [ -z "$project" ] && project="$1" || usage ;;
-    esac
-    shift
+	case "$1" in
+	--corpus-dir)
+		shift
+		CORPUS_DIR="${1:?missing value for --corpus-dir}"
+		;;
+	--max-cases)
+		shift
+		MAX_CASES="${1:?missing value for --max-cases}"
+		;;
+	--min-files)
+		shift
+		MIN_FILES="${1:?missing value for --min-files}"
+		;;
+	--runner)
+		shift
+		RUNNER="${1:?missing value for --runner}"
+		;;
+	--extractor)
+		shift
+		EXTRACTOR="${1:?missing value for --extractor}"
+		;;
+	--codesage-bin)
+		shift
+		CODESAGE_BIN="${1:?missing value for --codesage-bin}"
+		;;
+	--no-extract) NO_EXTRACT=1 ;;
+	--no-save) SAVE_HISTORY=0 ;;
+	-h | --help) usage ;;
+	--*)
+		echo "unknown option: $1" >&2
+		usage
+		;;
+	*)
+		if [ -z "$project" ]; then
+			project="$1"
+		else
+			usage
+		fi
+		;;
+	esac
+	shift
 done
 
 [ -z "$project" ] && usage
 
 if ! project="$(cd "$project" 2>/dev/null && pwd)"; then
-    echo "error: project path does not exist or is not a directory: $project" >&2
-    exit 1
+	echo "error: project path does not exist or is not a directory: $project" >&2
+	exit 1
 fi
 
 name="$(basename "$project")"
@@ -74,12 +101,18 @@ corpus_yaml="$CORPUS_DIR/${name}-session-eval.yaml"
 
 plugin_root="$(cd "$(dirname "$0")/../../.." && pwd)"
 if [ -z "$RUNNER" ]; then
-    for cand in "$plugin_root/bench/codesage-bench-runner" "$HOME/ai/codesage/bench/codesage-bench-runner"; do
-        if [ -x "$cand" ]; then RUNNER="$cand"; break; fi
-    done
+	for cand in "$plugin_root/bench/codesage-bench-runner" "$HOME/ai/codesage/bench/codesage-bench-runner"; do
+		if [ -x "$cand" ]; then
+			RUNNER="$cand"
+			break
+		fi
+	done
 fi
 
-[ -x "$RUNNER" ]  || { echo "error: bench runner not found or not executable: $RUNNER" >&2; exit 1; }
+[ -x "$RUNNER" ] || {
+	echo "error: bench runner not found or not executable: $RUNNER" >&2
+	exit 1
+}
 
 echo "==> codesage-eval"
 echo "    project:     $project"
@@ -87,87 +120,150 @@ echo "    corpus yaml: $corpus_yaml"
 echo
 
 if [ "$NO_EXTRACT" -eq 1 ]; then
-    if [ ! -f "$corpus_yaml" ]; then
-        echo "error: --no-extract passed but $corpus_yaml does not exist" >&2
-        exit 1
-    fi
-    echo "==> [1/2] reusing existing corpus ($corpus_yaml), skipping mining"
+	if [ ! -f "$corpus_yaml" ]; then
+		echo "error: --no-extract passed but $corpus_yaml does not exist" >&2
+		exit 1
+	fi
+	echo "==> [1/2] reusing existing corpus ($corpus_yaml), skipping mining"
 else
-    if [ -z "$EXTRACTOR" ]; then
-        for cand in "$plugin_root/bench/extract-eval-cases.py" "$HOME/ai/codesage/bench/extract-eval-cases.py"; do
-            if [ -f "$cand" ]; then EXTRACTOR="$cand"; break; fi
-        done
-    fi
-    [ -f "$EXTRACTOR" ] || { echo "error: extract-eval-cases.py not found: $EXTRACTOR" >&2; exit 1; }
+	if [ -z "$EXTRACTOR" ]; then
+		for cand in "$plugin_root/bench/extract-eval-cases.py" "$HOME/ai/codesage/bench/extract-eval-cases.py"; do
+			if [ -f "$cand" ]; then
+				EXTRACTOR="$cand"
+				break
+			fi
+		done
+	fi
+	[ -f "$EXTRACTOR" ] || {
+		echo "error: extract-eval-cases.py not found: $EXTRACTOR" >&2
+		exit 1
+	}
 
-    # Claude Code slugifies absolute paths by replacing every / with -.
-    slug="$(echo "$project" | tr '/' '-')"
-    session_dir="$HOME/.claude/projects/$slug"
-    if [ ! -d "$session_dir" ]; then
-        echo "error: no Claude Code session history for $project" >&2
-        echo "       expected: $session_dir" >&2
-        echo "       use the project in Claude Code for a while, then re-run." >&2
-        exit 1
-    fi
+	# Claude Code slugifies absolute paths by replacing every / with -.
+	slug="$(echo "$project" | tr '/' '-')"
+	session_dir="$HOME/.claude/projects/$slug"
+	if [ ! -d "$session_dir" ]; then
+		echo "error: no Claude Code session history for $project" >&2
+		echo "       expected: $session_dir" >&2
+		echo "       use the project in Claude Code for a while, then re-run." >&2
+		exit 1
+	fi
 
-    echo "==> [1/2] mining session cases"
-    echo "    session dir: $session_dir"
-    echo "    max cases:   $MAX_CASES"
-    echo "    min files:   $MIN_FILES"
-    if ! python3 "$EXTRACTOR" \
-        "$session_dir" \
-        "$project" \
-        --yaml "$corpus_yaml" \
-        --max-cases "$MAX_CASES" \
-        --min-files "$MIN_FILES" \
-        --project-name "$name"
-    then
-        echo "error: no cases mined — session history may be too thin or off-topic" >&2
-        exit 1
-    fi
+	echo "==> [1/2] mining session cases"
+	echo "    session dir: $session_dir"
+	echo "    max cases:   $MAX_CASES"
+	echo "    min files:   $MIN_FILES"
+	if ! python3 "$EXTRACTOR" \
+		"$session_dir" \
+		"$project" \
+		--yaml "$corpus_yaml" \
+		--max-cases "$MAX_CASES" \
+		--min-files "$MIN_FILES" \
+		--project-name "$name"; then
+		echo "error: no cases mined — session history may be too thin or off-topic" >&2
+		exit 1
+	fi
 fi
 
 echo
 
 echo "==> [2/2] running bench on $(basename "$corpus_yaml")"
 
-runner_args=("$corpus_yaml")
+runner_args=("$corpus_yaml" --auto-reranker-artifacts)
 [ -n "$CODESAGE_BIN" ] && runner_args+=(--codesage-bin "$CODESAGE_BIN")
 
 if [ "$SAVE_HISTORY" -eq 1 ]; then
-    history_dir="$CORPUS_DIR/history"
-    mkdir -p "$history_dir"
-    timestamp="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
-    out_file="$history_dir/${timestamp}__${name}-session-eval.md"
-    if "$RUNNER" "${runner_args[@]}" > "$out_file" 2>&1; then
-        :
-    else
-        rc=$?
-        echo "error: bench runner failed (rc=$rc) — see $out_file" >&2
-        exit 1
-    fi
-    output="$(cat "$out_file")"
+	history_dir="$CORPUS_DIR/history"
+	mkdir -p "$history_dir"
+	timestamp="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
+	out_file="$history_dir/${timestamp}__${name}-session-eval.md"
+	if "$RUNNER" "${runner_args[@]}" >"$out_file" 2>&1; then
+		:
+	else
+		rc=$?
+		echo "error: bench runner failed (rc=$rc) — see $out_file" >&2
+		exit 1
+	fi
+	output="$(cat "$out_file")"
 else
-    output="$("$RUNNER" "${runner_args[@]}" 2>&1)" || {
-        rc=$?
-        echo "error: bench runner failed (rc=$rc)" >&2
-        echo "$output" >&2
-        exit 1
-    }
+	output="$("$RUNNER" "${runner_args[@]}" 2>&1)" || {
+		rc=$?
+		echo "error: bench runner failed (rc=$rc)" >&2
+		echo "$output" >&2
+		exit 1
+	}
 fi
 
-metrics_line="$(echo "$output" | grep -o '<!-- METRICS:.*-->' || true)"
-if [ -z "$metrics_line" ]; then
-    echo "error: bench runner produced no METRICS line" >&2
-    echo "$output" | tail -20 >&2
-    exit 1
+metrics_lines=()
+metrics_re='^<!-- METRICS: (.+) -->$'
+while IFS= read -r line; do
+	if [[ "$line" =~ $metrics_re ]]; then
+		metrics_lines+=("${BASH_REMATCH[1]}")
+	fi
+done <<<"$output"
+if [ "${#metrics_lines[@]}" -ne 1 ]; then
+	echo "error: expected 1 standalone METRICS line in bench runner output (found ${#metrics_lines[@]})" >&2
+	echo "$output" | tail -20 >&2
+	exit 1
 fi
 
-cases="$(echo    "$metrics_line" | grep -oE 'cases=[0-9]+'         | cut -d= -f2)"
-miss_rate="$(echo "$metrics_line" | grep -oE 'miss_rate=[0-9.]+'    | cut -d= -f2)"
-median="$(echo    "$metrics_line" | grep -oE 'median_first=[^ ]+'   | cut -d= -f2)"
-r5="$(echo        "$metrics_line" | grep -oE 'r5=[0-9.]+'           | cut -d= -f2)"
-r10="$(echo       "$metrics_line" | grep -oE 'r10=[0-9.]+'          | cut -d= -f2)"
+metrics_body="${metrics_lines[0]}"
+read -r -a metric_tokens <<<"$metrics_body"
+cases=""
+miss_rate=""
+median=""
+r5=""
+r10=""
+seen_cases=0
+seen_miss_rate=0
+seen_median_first=0
+seen_r5=0
+seen_r10=0
+dup_metric=0
+# Fixed metrics precede free-text metadata (project=, baseline=, etc.).
+for tok in "${metric_tokens[@]}"; do
+	case "$tok" in
+	project=* | head=* | model=* | reranker=* | baseline=* | run_at=* | codesage=*)
+		break
+		;;
+	cases=*)
+		if [ "$seen_cases" -ne 0 ]; then dup_metric=1; fi
+		seen_cases=1
+		cases="${tok#cases=}"
+		;;
+	miss_rate=*)
+		if [ "$seen_miss_rate" -ne 0 ]; then dup_metric=1; fi
+		seen_miss_rate=1
+		miss_rate="${tok#miss_rate=}"
+		;;
+	median_first=*)
+		if [ "$seen_median_first" -ne 0 ]; then dup_metric=1; fi
+		seen_median_first=1
+		median="${tok#median_first=}"
+		;;
+	r5=*)
+		if [ "$seen_r5" -ne 0 ]; then dup_metric=1; fi
+		seen_r5=1
+		r5="${tok#r5=}"
+		;;
+	r10=*)
+		if [ "$seen_r10" -ne 0 ]; then dup_metric=1; fi
+		seen_r10=1
+		r10="${tok#r10=}"
+		;;
+	esac
+done
+
+if [ "$dup_metric" -ne 0 ] ||
+	[[ "$metrics_body" == *"-->"* ]] ||
+	[[ ! "$cases" =~ ^[1-9][0-9]*$ ]] ||
+	[[ ! "$miss_rate" =~ ^[0-9]+(\.[0-9]+)?$ ]] ||
+	[[ ! "$median" =~ ^(MISS|[1-9][0-9]*(\.[0-9]+)?)$ ]] ||
+	[[ ! "$r5" =~ ^[0-9]+(\.[0-9]+)?$ ]] ||
+	[[ ! "$r10" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+	echo "error: bench runner produced malformed METRICS line: <!-- METRICS: $metrics_body -->" >&2
+	exit 1
+fi
 
 echo
 echo "==> effectiveness summary"

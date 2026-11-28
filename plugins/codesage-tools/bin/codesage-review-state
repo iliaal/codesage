@@ -595,30 +595,90 @@ def clean_magnitude(value):
     return {"metric": metric, "value": number}
 
 
+def inspect_project_regular_file(root, relative_path):
+    """Classify a relative path under `root` without following any symlink component.
+
+    Returns:
+      ("file", resolved_path) - existing regular file inside `root` with no symlink components
+      ("skip", None)          - missing/vanished, symlink (leaf or parent), directory/submodule, or invalid
+      ("incomplete", None)    - unexpected OS error prevented checking the path
+    """
+    if not isinstance(relative_path, str) or not relative_path:
+        return ("skip", None)
+    relative = Path(relative_path)
+    if relative.is_absolute() or ".." in relative.parts:
+        return ("skip", None)
+    parts = [part for part in relative.parts if part not in ("", ".")]
+    if not parts:
+        return ("skip", None)
+    current = root
+    for index, part in enumerate(parts):
+        current = current / part
+        try:
+            st = current.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return ("skip", None)
+        except OSError:
+            return ("incomplete", None)
+        if stat.S_ISLNK(st.st_mode):
+            return ("skip", None)
+        if index < len(parts) - 1:
+            if not stat.S_ISDIR(st.st_mode):
+                return ("skip", None)
+        elif not stat.S_ISREG(st.st_mode):
+            return ("skip", None)
+    try:
+        resolved = current.resolve()
+        resolved.relative_to(root)
+    except ValueError:
+        return ("skip", None)
+    except OSError:
+        return ("incomplete", None)
+    return ("file", resolved)
+
+
+def prior_source_missing(root, relative_path):
+    kind, _ = inspect_project_regular_file(root, relative_path)
+    return kind == "skip"
+
+
 def rename_priors(project, priors):
+    root = Path(project).resolve()
     candidates = [prior for prior in priors if prior.get("acknowledgement")
-                  and not project_file(project, prior["file"]).exists()]
+                  and prior_source_missing(root, prior.get("file"))]
     if not candidates:
         return priors
+    git_env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("GIT_TRACE")
+    }
+    git_env["LC_ALL"] = "C"
     result = subprocess.run(
         ["git", "-C", str(project), "-c", "core.fsmonitor=false", "ls-files", "--cached",
-         "--others", "--exclude-standard", "-z"], capture_output=True, check=False,
+         "--others", "--exclude-standard", "-z"],
+        capture_output=True, check=False, env=git_env,
     )
-    if result.returncode:
+    if result.returncode or result.stderr.strip():
         return priors
     by_digest = {}
-    try:
-        for raw_path in set(result.stdout.split(b"\0")) - {b""}:
-            path = os.fsdecode(raw_path)
-            source = project_file(project, path)
-            if not source.exists():
-                continue
-            if source.is_symlink() or not source.is_file():
-                return priors
-            digest = file_content_digest(project, path, {})
-            by_digest.setdefault(digest, []).append(path)
-    except (OSError, ValueError):
-        return priors
+    seen_resolved = set()
+    for raw_path in sorted(set(result.stdout.split(b"\0")) - {b""}):
+        path = os.fsdecode(raw_path)
+        kind, resolved = inspect_project_regular_file(root, path)
+        if kind == "skip":
+            continue
+        if kind == "incomplete":
+            return priors
+        if resolved in seen_resolved:
+            continue
+        seen_resolved.add(resolved)
+        try:
+            digest = "sha256:" + hashlib.sha256(resolved.read_bytes()).hexdigest()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return priors
+        by_digest.setdefault(digest, []).append(path)
     renamed = copy.deepcopy(priors)
     for prior in renamed:
         if prior not in candidates:
@@ -629,9 +689,10 @@ def rename_priors(project, priors):
     return renamed
 
 
-def foreign_ack_priors(project, feature_id):
+def _collect_foreign_ack_priors(project, feature_id):
     directory = Path(project) / ".codesage" / "findings"
     reject_symlinked_components(directory)
+    root = Path(project).resolve()
     documents = [load_json(path) for path in sorted(directory.glob("*.json"))]
     transferred = {
         (origin.get("feature_id"), origin.get("finding_id"))
@@ -646,14 +707,28 @@ def foreign_ack_priors(project, feature_id):
             if (finding.get("acknowledgement") and
                     finding.get("status") in {"false-positive", "wont-fix"} and
                     (document.get("feature_id"), finding.get("finding_id")) not in transferred and
-                    not project_file(project, finding["file"]).exists()):
+                    prior_source_missing(root, finding.get("file"))):
                 prior = copy.deepcopy(finding)
                 prior["ack_transferred_from"] = {
                     "feature_id": document.get("feature_id"),
                     "finding_id": finding["finding_id"],
                 }
                 priors.append(prior)
-    return rename_priors(project, priors)
+    remapped = rename_priors(project, priors)
+    proven = []
+    unproven = []
+    for original, candidate in zip(priors, remapped):
+        if (candidate.get("file") != original.get("file") and
+                inspect_project_regular_file(root, candidate.get("file"))[0] == "file"):
+            proven.append(candidate)
+        else:
+            unproven.append(candidate)
+    return proven, unproven
+
+
+def foreign_ack_priors(project, feature_id):
+    proven, _ = _collect_foreign_ack_priors(project, feature_id)
+    return proven
 
 
 def transferred_acknowledgements(project):
@@ -754,9 +829,10 @@ def validate_response(project, response, existing, must_read=None):
     superseded = {finding["finding_id"]: transferred[(feature_id, finding["finding_id"])]
                   for finding in existing.get("findings", [])
                   if (feature_id, finding.get("finding_id")) in transferred}
+    root = Path(project).resolve()
     priors = rename_priors(project, [finding for finding in existing.get("findings", [])
                                    if finding.get("finding_id") not in superseded])
-    foreign_priors = foreign_ack_priors(project, feature_id)
+    foreign_priors, unproven_foreign_priors = _collect_foreign_ack_priors(project, feature_id)
     imported_priors = []
     transfer_diagnostics = []
     occupied = {
@@ -829,9 +905,9 @@ def validate_response(project, response, existing, must_read=None):
                 imported_priors.append(prior)
                 foreign_priors.remove(matches[0])
             else:
-                for candidate in [*priors, *foreign_priors]:
+                for candidate in [*priors, *foreign_priors, *unproven_foreign_priors]:
                     if (candidate.get("acknowledgement") and
-                            not project_file(project, candidate["file"]).exists() and
+                            prior_source_missing(root, candidate.get("file")) and
                             match_prior({**finding, "file": candidate["file"]},
                                         [candidate], set()) is not None):
                         transfer_diagnostics.append({"finding_id": candidate["finding_id"],

@@ -18,7 +18,7 @@ RUNNER=""
 CODESAGE_BIN=""
 
 usage() {
-    cat >&2 <<EOF
+	cat >&2 <<EOF
 usage: codesage-bench [--corpus-dir DIR] [--no-save] [--runner PATH] [--codesage-bin PATH]
 
 Options:
@@ -28,58 +28,70 @@ Options:
   --codesage-bin PATH    Override codesage binary used by the runner
   -h, --help             This help
 EOF
-    exit 2
+	exit 2
 }
 
 while [ $# -gt 0 ]; do
-    case "$1" in
-        --corpus-dir)   shift; CORPUS_DIR="${1:?missing value for --corpus-dir}" ;;
-        --no-save)      SAVE_HISTORY=0 ;;
-        --runner)       shift; RUNNER="${1:?missing value for --runner}" ;;
-        --codesage-bin) shift; CODESAGE_BIN="${1:?missing value for --codesage-bin}" ;;
-        -h|--help)      usage ;;
-        *)              echo "unknown arg: $1" >&2; usage ;;
-    esac
-    shift
+	case "$1" in
+	--corpus-dir)
+		shift
+		CORPUS_DIR="${1:?missing value for --corpus-dir}"
+		;;
+	--no-save) SAVE_HISTORY=0 ;;
+	--runner)
+		shift
+		RUNNER="${1:?missing value for --runner}"
+		;;
+	--codesage-bin)
+		shift
+		CODESAGE_BIN="${1:?missing value for --codesage-bin}"
+		;;
+	-h | --help) usage ;;
+	*)
+		echo "unknown arg: $1" >&2
+		usage
+		;;
+	esac
+	shift
 done
 
 if [ ! -d "$CORPUS_DIR" ]; then
-    echo "error: corpus dir does not exist: $CORPUS_DIR" >&2
-    exit 1
+	echo "error: corpus dir does not exist: $CORPUS_DIR" >&2
+	exit 1
 fi
 
 # Default runner: repo-local script next to the plugin, then $HOME/ai/codesage.
 if [ -z "$RUNNER" ]; then
-    plugin_root="$(cd "$(dirname "$0")/../../.." && pwd)"
-    if [ -x "$plugin_root/bench/codesage-bench-runner" ]; then
-        RUNNER="$plugin_root/bench/codesage-bench-runner"
-    elif [ -x "$HOME/ai/codesage/bench/codesage-bench-runner" ]; then
-        RUNNER="$HOME/ai/codesage/bench/codesage-bench-runner"
-    else
-        echo "error: codesage-bench-runner not found; pass --runner PATH" >&2
-        exit 1
-    fi
+	plugin_root="$(cd "$(dirname "$0")/../../.." && pwd)"
+	if [ -x "$plugin_root/bench/codesage-bench-runner" ]; then
+		RUNNER="$plugin_root/bench/codesage-bench-runner"
+	elif [ -x "$HOME/ai/codesage/bench/codesage-bench-runner" ]; then
+		RUNNER="$HOME/ai/codesage/bench/codesage-bench-runner"
+	else
+		echo "error: codesage-bench-runner not found; pass --runner PATH" >&2
+		exit 1
+	fi
 fi
 
 if [ ! -x "$RUNNER" ]; then
-    echo "error: runner not executable: $RUNNER" >&2
-    exit 1
+	echo "error: runner not executable: $RUNNER" >&2
+	exit 1
 fi
 
 HISTORY_DIR="$CORPUS_DIR/history"
 if [ "$SAVE_HISTORY" -eq 1 ]; then
-    mkdir -p "$HISTORY_DIR"
+	mkdir -p "$HISTORY_DIR"
 fi
 
 TIMESTAMP="$(date -u +%Y-%m-%dT%H-%M-%SZ)"
 corpora=()
 while IFS= read -r -d '' f; do
-    corpora+=("$f")
+	corpora+=("$f")
 done < <(find "$CORPUS_DIR" -maxdepth 1 -type f -name "*-eval.yaml" -print0 | sort -z)
 
 if [ "${#corpora[@]}" -eq 0 ]; then
-    echo "no *-eval.yaml found in $CORPUS_DIR" >&2
-    exit 1
+	echo "no *-eval.yaml found in $CORPUS_DIR" >&2
+	exit 1
 fi
 
 echo "==> codesage-bench: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -93,54 +105,115 @@ declare -a summary_rows
 overall_fail=0
 
 for corpus in "${corpora[@]}"; do
-    name="$(basename "$corpus" .yaml)"
-    echo "==> $name"
+	name="$(basename "$corpus" .yaml)"
+	echo "==> $name"
 
-    runner_args=("${corpus}" --auto-reranker-artifacts)
-    [ -n "$CODESAGE_BIN" ] && runner_args+=(--codesage-bin "$CODESAGE_BIN")
+	runner_args=("${corpus}" --auto-reranker-artifacts)
+	[ -n "$CODESAGE_BIN" ] && runner_args+=(--codesage-bin "$CODESAGE_BIN")
 
-    if [ "$SAVE_HISTORY" -eq 1 ]; then
-        out_file="$HISTORY_DIR/${TIMESTAMP}__${name}.md"
-        runner_args+=(--results-json "${HISTORY_DIR}/${TIMESTAMP}__${name}.json")
-        if "$RUNNER" "${runner_args[@]}" > "$out_file" 2>&1; then
-            :
-        else
-            rc=$?
-            echo "    RUNNER FAILED rc=$rc — see $out_file"
-            overall_fail=1
-            summary_rows+=("$name|FAIL|-|-|-|-")
-            continue
-        fi
-        output="$(cat "$out_file")"
-    else
-        if output="$("$RUNNER" "${runner_args[@]}" 2>&1)"; then
-            :
-        else
-            rc=$?
-            echo "    RUNNER FAILED rc=$rc"
-            overall_fail=1
-            summary_rows+=("$name|FAIL|-|-|-|-")
-            continue
-        fi
-    fi
+	if [ "$SAVE_HISTORY" -eq 1 ]; then
+		out_file="$HISTORY_DIR/${TIMESTAMP}__${name}.md"
+		runner_args+=(--results-json "${HISTORY_DIR}/${TIMESTAMP}__${name}.json")
+		if "$RUNNER" "${runner_args[@]}" >"$out_file" 2>&1; then
+			:
+		else
+			rc=$?
+			echo "    RUNNER FAILED rc=$rc — see $out_file"
+			overall_fail=1
+			summary_rows+=("$name|FAIL|-|-|-|-")
+			continue
+		fi
+		output="$(cat "$out_file")"
+	else
+		if output="$("$RUNNER" "${runner_args[@]}" 2>&1)"; then
+			:
+		else
+			rc=$?
+			echo "    RUNNER FAILED rc=$rc"
+			overall_fail=1
+			summary_rows+=("$name|FAIL|-|-|-|-")
+			continue
+		fi
+	fi
 
-    metrics_line="$(echo "$output" | grep -o '<!-- METRICS:.*-->' || true)"
-    if [ -z "$metrics_line" ]; then
-        echo "    no METRICS line in runner output"
-        summary_rows+=("$name|?|?|?|?|?")
-        continue
-    fi
+	metrics_lines=()
+	metrics_re='^<!-- METRICS: (.+) -->$'
+	while IFS= read -r line; do
+		if [[ "$line" =~ $metrics_re ]]; then
+			metrics_lines+=("${BASH_REMATCH[1]}")
+		fi
+	done <<<"$output"
+	if [ "${#metrics_lines[@]}" -ne 1 ]; then
+		echo "    expected 1 standalone METRICS line in runner output (found ${#metrics_lines[@]})"
+		overall_fail=1
+		summary_rows+=("$name|?|?|?|?|?")
+		continue
+	fi
 
-    miss_rate="$(echo "$metrics_line" | grep -oE '(^|[[:space:]])miss_rate=[0-9.]+' | cut -d= -f2)"
-    median="$(echo "$metrics_line"    | grep -oE '(^|[[:space:]])median_first=[^ ]+' | cut -d= -f2)"
-    r5="$(echo "$metrics_line"        | grep -oE '(^|[[:space:]])r5=[0-9.]+' | cut -d= -f2)"
-    r10="$(echo "$metrics_line"       | grep -oE '(^|[[:space:]])r10=[0-9.]+' | cut -d= -f2)"
-    cases="$(echo "$metrics_line"     | grep -oE '(^|[[:space:]])cases=[0-9]+' | cut -d= -f2)"
+	metrics_body="${metrics_lines[0]}"
+	read -r -a metric_tokens <<<"$metrics_body"
+	cases=""
+	miss_rate=""
+	median=""
+	r5=""
+	r10=""
+	seen_cases=0
+	seen_miss_rate=0
+	seen_median_first=0
+	seen_r5=0
+	seen_r10=0
+	dup_metric=0
+	# Fixed metrics precede free-text metadata (project=, baseline=, etc.).
+	for tok in "${metric_tokens[@]}"; do
+		case "$tok" in
+		project=* | head=* | model=* | reranker=* | baseline=* | run_at=* | codesage=*)
+			break
+			;;
+		cases=*)
+			if [ "$seen_cases" -ne 0 ]; then dup_metric=1; fi
+			seen_cases=1
+			cases="${tok#cases=}"
+			;;
+		miss_rate=*)
+			if [ "$seen_miss_rate" -ne 0 ]; then dup_metric=1; fi
+			seen_miss_rate=1
+			miss_rate="${tok#miss_rate=}"
+			;;
+		median_first=*)
+			if [ "$seen_median_first" -ne 0 ]; then dup_metric=1; fi
+			seen_median_first=1
+			median="${tok#median_first=}"
+			;;
+		r5=*)
+			if [ "$seen_r5" -ne 0 ]; then dup_metric=1; fi
+			seen_r5=1
+			r5="${tok#r5=}"
+			;;
+		r10=*)
+			if [ "$seen_r10" -ne 0 ]; then dup_metric=1; fi
+			seen_r10=1
+			r10="${tok#r10=}"
+			;;
+		esac
+	done
 
-    echo "    cases=$cases  miss_rate=$miss_rate  median_first=$median  r@5=$r5  r@10=$r10"
-    summary_rows+=("$name|$cases|$miss_rate|$median|$r5|$r10")
-    [ "$SAVE_HISTORY" -eq 1 ] && echo "    saved: $out_file"
-    echo
+	if [ "$dup_metric" -ne 0 ] ||
+		[[ "$metrics_body" == *"-->"* ]] ||
+		[[ ! "$cases" =~ ^[1-9][0-9]*$ ]] ||
+		[[ ! "$miss_rate" =~ ^[0-9]+(\.[0-9]+)?$ ]] ||
+		[[ ! "$median" =~ ^(MISS|[1-9][0-9]*(\.[0-9]+)?)$ ]] ||
+		[[ ! "$r5" =~ ^[0-9]+(\.[0-9]+)?$ ]] ||
+		[[ ! "$r10" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+		echo "    malformed METRICS line in runner output"
+		overall_fail=1
+		summary_rows+=("$name|?|?|?|?|?")
+		continue
+	fi
+
+	echo "    cases=$cases  miss_rate=$miss_rate  median_first=$median  r@5=$r5  r@10=$r10"
+	summary_rows+=("$name|$cases|$miss_rate|$median|$r5|$r10")
+	[ "$SAVE_HISTORY" -eq 1 ] && echo "    saved: $out_file"
+	echo
 done
 
 echo "==> summary"
@@ -148,20 +221,20 @@ echo
 printf '%-40s %6s %10s %14s %8s %8s\n' corpus cases miss_rate median_first r@5 r@10
 printf '%-40s %6s %10s %14s %8s %8s\n' "$(printf '%.0s-' {1..40})" "-----" "---------" "-------------" "-------" "-------"
 for row in "${summary_rows[@]}"; do
-    IFS='|' read -r name cases miss_rate median r5 r10 <<< "$row"
-    printf '%-40s %6s %10s %14s %8s %8s\n' "$name" "$cases" "$miss_rate" "$median" "$r5" "$r10"
+	IFS='|' read -r name cases miss_rate median r5 r10 <<<"$row"
+	printf '%-40s %6s %10s %14s %8s %8s\n' "$name" "$cases" "$miss_rate" "$median" "$r5" "$r10"
 done
 
 if [ "$SAVE_HISTORY" -eq 1 ]; then
-    echo
-    echo "history: $HISTORY_DIR"
-    echo "previous runs: $(find "$HISTORY_DIR" -maxdepth 1 -type f -name "*.md" 2>/dev/null | wc -l) scorecards"
+	echo
+	echo "history: $HISTORY_DIR"
+	echo "previous runs: $(find "$HISTORY_DIR" -maxdepth 1 -type f -name "*.md" 2>/dev/null | wc -l) scorecards"
 fi
 
 if [ "$overall_fail" -eq 1 ]; then
-    echo
-    echo "==> one or more corpora failed — review scorecards before trusting results" >&2
-    exit 1
+	echo
+	echo "==> one or more corpora failed — review scorecards before trusting results" >&2
+	exit 1
 fi
 
 exit 0

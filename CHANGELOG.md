@@ -1,5 +1,16 @@
 ## [Unreleased]
 
+### Fixed
+
+- `scripts/release.sh` verifies compiled CUDA support on Linux across the full `--version` output before and after install, stages rollback backups atomically via `link(2)`, rejects invalid pre-existing backups, and retains the original rollback binary across retries until daemon verification succeeds.
+- `codesage-review-state` skips symlinks, directories, and submodules during rename detection, verifies path components against symlinks, withholds rename transfers when regular files or `git ls-files` scans are incomplete, and requires a proven remap before importing foreign acknowledgements.
+- `codesage-eval` passes `--auto-reranker-artifacts`, and both `codesage-eval` and `codesage-bench` require a single standalone `METRICS` line with strictly validated numeric fields and no duplicate keys.
+- `codesage-onboard` accepts `--device coreml`, cleans up all temporary files in one consolidated trap, and propagates failures from `claude mcp add`, `codesage git-index`, and full-mode `codesage doctor`; `scripts/refresh-onboarded-repos.sh` adds `--no-hints` and fails closed when `codesage-onboard` is missing or not an executable regular file.
+- `bench/compare-runs.py` accepts optional positive 32-bit `cudagemm` fields in CUDA v4 semantic fingerprints while rejecting non-CUDA or malformed values; `bench/_retrieval_controls.py` records `ORT_CUDA_GEMM_OPTIONS`.
+- `bench/semble-ndcg-runner` enforces semantic freshness and unbounded zero checkout drift via `codesage status --json`, excludes unscoreable queries from means, flags `lexical_fallback_reason` as degraded, and exits 3 on warnings or skips unless `--allow-degraded` is passed.
+- `bench/analyze-codesage-usage.py` and `bench/analyze-codesage-quality.py` include subagent transcripts, exclude failed or mid-read-errored transcripts from scanned totals and compression stats with stderr warnings, and count `is_error: true` tool results as errors.
+- CI, `scripts/sanity-check.sh`, and `scripts/regression-tests.sh` now run CUDA `codesage-embed` lib tests, the ignored ONNX runtime test, plugin version checks, plugin/bench `shellcheck`/`shfmt`, and all 8 stdlib Python `bench/` test suites.
+
 ## [0.56.0] - 2026-11-28
 
 ### Added

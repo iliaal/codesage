@@ -85,7 +85,21 @@ class SanityRecipeTests(unittest.TestCase):
         ])
         self.assertTrue(lines[5].startswith("shellcheck "), lines)
         self.assertTrue(lines[6].startswith("shfmt -d "), lines)
-        self.assertEqual(lines[7:], ["cargo test --workspace", "regressions"])
+        for path in (
+            "plugins/codesage-tools/hooks/brief-hook.sh",
+            "plugins/codesage-tools/bin/codesage-onboard",
+            "plugins/codesage-tools/bin/codesage-bench",
+            "plugins/codesage-tools/bin/codesage-eval",
+            "plugins/codesage-tools/bin/codesage-prompt-override",
+            "bench/cleanup-orphan-models.sh",
+        ):
+            self.assertIn(path, lines[5])
+            self.assertIn(path, lines[6])
+        self.assertEqual(lines[7:], [
+            "cargo test --workspace",
+            "cargo test -p codesage-embed --lib --features cuda",
+            "regressions",
+        ])
 
     def test_every_gate_failure_stops_before_later_gates(self):
         result, baseline = self.run_recipe("--cuda")
@@ -98,6 +112,11 @@ class SanityRecipeTests(unittest.TestCase):
                 self.assertNotIn("sanity checks passed", result.stdout)
 
     def test_cuda_is_opt_in_and_fast_skips_only_test_suites(self):
+        result, lines = self.run_recipe()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any("cuda" in line for line in lines))
+        self.assertEqual(lines[6:], ["cargo test --workspace", "regressions"])
+
         result, lines = self.run_recipe("--fast")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(lines[:2], ["changelog", "plugins"])
@@ -106,6 +125,12 @@ class SanityRecipeTests(unittest.TestCase):
         self.assertNotIn("regressions", lines)
         self.assertTrue(any(line.startswith("shellcheck ") for line in lines))
         self.assertTrue(any(line.startswith("shfmt -d ") for line in lines))
+
+        result, lines = self.run_recipe("--fast", "--cuda")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any("cargo clippy" in line and "codesage/cuda" in line for line in lines))
+        self.assertFalse(any(line.startswith("cargo test") for line in lines))
+        self.assertNotIn("regressions", lines)
 
 
 if __name__ == "__main__":

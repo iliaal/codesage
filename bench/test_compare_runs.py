@@ -6,12 +6,14 @@ Run: python3 bench/test_compare_runs.py
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib as _hashlib
 import importlib.machinery
 import importlib.util
 import io
 import json
 import math
+import os
 import random
 import subprocess
 import sys
@@ -1269,6 +1271,61 @@ check(seen[1]["complete"] is False and [r["id"] for r in seen[1]["records"]] == 
       "runner: envelope rewritten after each case")
 check(partial_env["complete"] is False and [r["id"] for r in partial_env["records"]] == ["r0", "r1"],
       "runner: interrupted run leaves 2 records marked incomplete")
+
+# Default CUDA controlled runs append `;cudagemm=1` to the v4 semantic fingerprint.
+cuda_prov = copy.deepcopy(fixture_context)
+cuda_prov["device"] = "cuda"
+cuda_base_fp = (
+    f"v4;model=test/model;artifacts={cuda_prov['artifact_digest']};dim=768;pooling=mean;device=cuda;"
+    "ort=api1.24/dylib;pipeline=1;maxseq=512;norm=l2;chunker=3;chunk=1500/350/200"
+)
+cuda_prov["semantic_fingerprint"] = cuda_base_fp + ";cudagemm=1"
+cuda_fields = cmp.validate_semantic_fingerprint(cuda_prov, "test/model", "gpu", "cuda-run")
+check(cuda_fields.get("cudagemm") == "1" and cuda_fields.get("device") == "cuda",
+      f"fingerprint: default CUDA cudagemm=1 accepted (got {cuda_fields})")
+cuda_fields_explicit = cmp.validate_semantic_fingerprint(cuda_prov, "test/model", "cuda", "cuda-run")
+check(cuda_fields_explicit.get("cudagemm") == "1",
+      "fingerprint: explicit device=cuda with cudagemm=1 accepted")
+for bad_gemm in ("0", "-1", "unparsed", "4294967296", "1.5"):
+    bad_cuda = copy.deepcopy(cuda_prov)
+    bad_cuda["semantic_fingerprint"] = cuda_base_fp + f";cudagemm={bad_gemm}"
+    refused = False
+    try:
+        cmp.validate_semantic_fingerprint(bad_cuda, "test/model", "cuda", "bad-cuda")
+    except cmp.Refused:
+        refused = True
+    check(refused, f"fingerprint: CUDA rejects invalid cudagemm={bad_gemm!r}")
+for non_cuda_device, ort_val, remove_ort in (("cpu", "api1.24/dylib", False),
+                                             ("coreml", "api1.24/static:0123456789abcdef", True)):
+    non_cuda = copy.deepcopy(fixture_context)
+    non_cuda["device"] = non_cuda_device
+    if remove_ort:
+        non_cuda["embedding_artifacts"] = [p for p in non_cuda["embedding_artifacts"] if p["label"] != "ort_runtime"]
+        non_cuda["artifact_digest"] = _hashlib.sha256("".join(
+            f"{p['label']}={p['sha256']}\n" for p in non_cuda["embedding_artifacts"]).encode()).hexdigest()
+    non_cuda["semantic_fingerprint"] = (
+        f"v4;model=test/model;artifacts={non_cuda['artifact_digest']};dim=768;pooling=mean;device={non_cuda_device};"
+        f"ort={ort_val};pipeline=1;maxseq=512;norm=l2;chunker=3;chunk=1500/350/200;cudagemm=1"
+    )
+    refused = False
+    try:
+        cmp.validate_semantic_fingerprint(non_cuda, "test/model", non_cuda_device, f"{non_cuda_device}-run")
+    except cmp.Refused as exc:
+        refused = "cudagemm" in str(exc)
+    check(refused, f"fingerprint: {non_cuda_device} rejects cudagemm=1")
+
+controls = _load("_retrieval_controls.py", "retrieval_controls_under_test")
+_prev_gemm = os.environ.get("ORT_CUDA_GEMM_OPTIONS")
+os.environ["ORT_CUDA_GEMM_OPTIONS"] = "1"
+try:
+    env_capture = controls.instrument_environment()
+    check(env_capture.get("ORT_CUDA_GEMM_OPTIONS") == "1",
+          f"instrument_environment: records ORT_CUDA_GEMM_OPTIONS (got {env_capture})")
+finally:
+    if _prev_gemm is None:
+        os.environ.pop("ORT_CUDA_GEMM_OPTIONS", None)
+    else:
+        os.environ["ORT_CUDA_GEMM_OPTIONS"] = _prev_gemm
 
 
 _tmpdir.cleanup()

@@ -35,6 +35,13 @@ from typing import Any
 
 
 TOOL_PREFIX = "mcp__codesage__"
+_UNREADABLE_TRANSCRIPTS = 0
+
+
+def _note_unreadable(path: Path, exc: OSError) -> None:
+    global _UNREADABLE_TRANSCRIPTS
+    _UNREADABLE_TRANSCRIPTS += 1
+    print(f"warning: skipping unreadable transcript {path}: {exc}", file=sys.stderr)
 
 
 def _utf8_size(text: str) -> int:
@@ -42,19 +49,27 @@ def _utf8_size(text: str) -> int:
     return len(text.encode("utf-8", errors="replace"))
 
 
+def is_subagent_transcript(path: Path) -> bool:
+    return path.parent.name == "subagents"
+
+
 def iter_transcripts(root: Path, min_mtime: float) -> list[Path]:
-    """All `*.jsonl` under `root/*/` modified at or after `min_mtime`."""
+    """Top-level session transcripts plus subagent transcripts under
+    `<project>/<session>/subagents/*.jsonl`, both filtered by mtime.
+    """
     out: list[Path] = []
     if not root.is_dir():
         return out
     for project in root.iterdir():
         if not project.is_dir():
             continue
-        for f in project.glob("*.jsonl"):
+        candidates = list(project.glob("*.jsonl")) + list(project.glob("*/subagents/*.jsonl"))
+        for f in candidates:
             try:
                 if f.stat().st_mtime >= min_mtime:
                     out.append(f)
-            except OSError:
+            except OSError as exc:
+                _note_unreadable(f, exc)
                 continue
     return out
 
@@ -74,52 +89,63 @@ def iter_calls(transcript: Path) -> Iterator[dict[str, Any]]:
     pending: dict[str, dict[str, Any]] = {}  # tool_use_id -> partial
     try:
         fp = transcript.open("r", encoding="utf-8", errors="replace")
-    except OSError:
+    except OSError as exc:
+        _note_unreadable(transcript, exc)
         return
-    with fp:
-        for line in fp:
-            line = line.strip()
-            if not line or TOOL_PREFIX not in line and '"tool_result"' not in line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            msg = obj.get("message") if isinstance(obj, dict) else None
-            content = msg.get("content") if isinstance(msg, dict) else None
-            if not isinstance(content, list):
-                continue
-            for c in content:
-                if not isinstance(c, dict):
+    try:
+        with fp:
+            for line in fp:
+                line = line.strip()
+                if not line or TOOL_PREFIX not in line and '"tool_result"' not in line:
                     continue
-                ctype = c.get("type")
-                if ctype == "tool_use":
-                    name = c.get("name") or ""
-                    if not name.startswith(TOOL_PREFIX):
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                msg = obj.get("message") if isinstance(obj, dict) else None
+                content = msg.get("content") if isinstance(msg, dict) else None
+                if not isinstance(content, list):
+                    continue
+                for c in content:
+                    if not isinstance(c, dict):
                         continue
-                    tool = name[len(TOOL_PREFIX):]
-                    tid = c.get("id")
-                    inp = c.get("input") or {}
-                    inp_bytes = _utf8_size(json.dumps(inp))
-                    pending[tid] = {
-                        "tool": tool,
-                        "input_bytes": inp_bytes,
-                        "transcript": str(transcript),
-                    }
-                elif ctype == "tool_result":
-                    tid = c.get("tool_use_id")
-                    if tid not in pending:
-                        continue
-                    partial = pending.pop(tid)
-                    text = _flatten_result(c.get("content"))
-                    partial["output_bytes"] = _utf8_size(text)
-                    partial["output_text"] = text
-                    yield partial
+                    ctype = c.get("type")
+                    if ctype == "tool_use":
+                        name = c.get("name") or ""
+                        if not name.startswith(TOOL_PREFIX):
+                            continue
+                        tool = name[len(TOOL_PREFIX):]
+                        tid = c.get("id")
+                        inp = c.get("input") or {}
+                        inp_bytes = _utf8_size(json.dumps(inp))
+                        pending[tid] = {
+                            "tool": tool,
+                            "input_bytes": inp_bytes,
+                            "transcript": str(transcript),
+                        }
+                    elif ctype == "tool_result":
+                        tid = c.get("tool_use_id")
+                        if tid not in pending:
+                            continue
+                        partial = pending.pop(tid)
+                        text = _flatten_result(c.get("content"))
+                        partial["output_bytes"] = _utf8_size(text)
+                        partial["output_text"] = text
+                        if c.get("is_error") is True:
+                            partial["is_error"] = True
+                        yield partial
+    except OSError as exc:
+        _note_unreadable(transcript, exc)
+        return
 
 
 def extract_calls(transcript: Path) -> list[dict[str, Any]]:
     """Collect completed calls for callers that need a reusable list."""
-    return list(iter_calls(transcript))
+    unreadable_before = _UNREADABLE_TRANSCRIPTS
+    rows = list(iter_calls(transcript))
+    if _UNREADABLE_TRANSCRIPTS > unreadable_before:
+        return []
+    return rows
 
 
 def _flatten_result(content: Any) -> str:
@@ -364,7 +390,7 @@ def summarize(calls: Iterable[dict[str, Any]]) -> dict[str, Any]:
         totals["calls"] += 1
         totals["bytes"] += ob
         text = c.get("output_text", "") or ""
-        if errors_re.match(text):
+        if c.get("is_error") is True or errors_re.match(text):
             totals["errors"] += 1
             continue  # error responses not subject to compression
         r1 = rule_group_by_directory(text)
@@ -397,7 +423,8 @@ def percentiles(values: list[int]) -> tuple[int, int, int, int]:
 
 
 
-def render(summary: dict[str, Any], *, window_days: int, transcripts: int, now: str) -> str:
+def render(summary: dict[str, Any], *, window_days: int, transcripts: int, now: str,
+           skipped_unreadable: int = 0) -> str:
     out: list[str] = []
     per_tool = summary["per_tool"]
     totals = summary["totals"]
@@ -408,6 +435,8 @@ def render(summary: dict[str, Any], *, window_days: int, transcripts: int, now: 
     out.append(f"**Transcript selection**: files modified within the last {window_days} days  ")
     out.append("**Event scope**: entire selected transcripts; event timestamps are not filtered.  ")
     out.append(f"**Transcripts scanned**: {transcripts}  ")
+    if skipped_unreadable > 0:
+        out.append(f"**Unreadable transcripts skipped**: {skipped_unreadable}  ")
     out.append(f"**Run at**: {now}  ")
     out.append(f"**Calls observed**: {totals['calls']} (error responses: {totals['errors']})  ")
     out.append(f"**Total output bytes**: {totals['bytes']:,} "
@@ -493,6 +522,15 @@ def render(summary: dict[str, Any], *, window_days: int, transcripts: int, now: 
 
 
 
+def merge_summary(target: dict[str, Any], delta: dict[str, Any]) -> None:
+    for tool, sizes in delta["per_tool"].items():
+        target["per_tool"][tool].extend(sizes)
+    for key, value in delta["totals"].items():
+        target["totals"][key] += value
+    for key, value in delta["compress_savings"].items():
+        target["compress_savings"][key] += value
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--window-days", type=int, default=7,
@@ -512,12 +550,34 @@ def main() -> int:
     )
     args = ap.parse_args()
 
+    global _UNREADABLE_TRANSCRIPTS
+    _UNREADABLE_TRANSCRIPTS = 0
     min_mtime = (_dt.datetime.now() - _dt.timedelta(days=args.window_days)).timestamp()
     transcripts = iter_transcripts(args.projects_root, min_mtime)
-    # Keep response text only while scoring it, rather than for the whole corpus.
-    summary = summarize(call for t in transcripts for call in iter_calls(t))
+    # Score each transcript incrementally without keeping raw response text,
+    # and commit its totals only when the file reads to completion without OSError.
+    summary = summarize(())
+    scanned = 0
+    for t in transcripts:
+        unreadable_before = _UNREADABLE_TRANSCRIPTS
+        file_summary = summarize(iter_calls(t))
+        if _UNREADABLE_TRANSCRIPTS > unreadable_before:
+            continue
+        merge_summary(summary, file_summary)
+        scanned += 1
+    if _UNREADABLE_TRANSCRIPTS > 0:
+        print(
+            f"warning: skipped {_UNREADABLE_TRANSCRIPTS} unreadable transcript(s)",
+            file=sys.stderr,
+        )
     now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    report = render(summary, window_days=args.window_days, transcripts=len(transcripts), now=now)
+    report = render(
+        summary,
+        window_days=args.window_days,
+        transcripts=scanned,
+        now=now,
+        skipped_unreadable=_UNREADABLE_TRANSCRIPTS,
+    )
 
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

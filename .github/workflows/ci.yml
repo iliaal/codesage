@@ -62,9 +62,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y ripgrep shellcheck shfmt
-      - run: shellcheck scripts/*.sh scripts/leak-check-tests/*.sh
-      - run: shfmt -d scripts/*.sh scripts/leak-check-tests/*.sh
+      - run: sudo apt-get update && sudo apt-get install -y jq ripgrep shellcheck shfmt
+      - run: >
+          shellcheck
+          scripts/*.sh
+          scripts/leak-check-tests/*.sh
+          plugins/codesage-tools/hooks/brief-hook.sh
+          plugins/codesage-tools/bin/codesage-onboard
+          plugins/codesage-tools/bin/codesage-bench
+          plugins/codesage-tools/bin/codesage-eval
+          plugins/codesage-tools/bin/codesage-prompt-override
+          bench/cleanup-orphan-models.sh
+      - run: >
+          shfmt -d
+          scripts/*.sh
+          scripts/leak-check-tests/*.sh
+          plugins/codesage-tools/hooks/brief-hook.sh
+          plugins/codesage-tools/bin/codesage-onboard
+          plugins/codesage-tools/bin/codesage-bench
+          plugins/codesage-tools/bin/codesage-eval
+          plugins/codesage-tools/bin/codesage-prompt-override
+          bench/cleanup-orphan-models.sh
+      - run: python3 scripts/check-plugin-versions.py --root .
       - run: bash scripts/regression-tests.sh
 
   changelog:

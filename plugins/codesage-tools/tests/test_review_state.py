@@ -2031,6 +2031,161 @@ class AcknowledgementTests(unittest.TestCase):
         self.assertEqual(summary["suppressed"], [self.finding_id])
         self.assertFalse(marker.exists())
 
+    def test_rename_priors_survives_git_submodule_and_symlinks(self):
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        git_env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                   "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
+        sub_origin_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(sub_origin_dir.cleanup)
+        sub_origin = Path(sub_origin_dir.name) / "sub_origin"
+        sub_origin.mkdir()
+        subprocess.run(["git", "init", "-q", str(sub_origin)], check=True, env=git_env)
+        (sub_origin / "README.md").write_text("sub\n")
+        subprocess.run(["git", "-C", str(sub_origin), "add", "README.md"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(sub_origin), "commit", "-q", "-m", "init"], check=True, env=git_env)
+        subprocess.run(
+            ["git", "-C", str(self.project), "-c", "protocol.file.allow=always",
+             "submodule", "add", "-q", str(sub_origin), "sub"],
+            check=True, env=git_env,
+        )
+        outside = Path(sub_origin_dir.name) / "outside.py"
+        outside.write_text("outside = True\n")
+        (self.project / "ext_link.py").symlink_to(outside)
+        renamed = self.project / "moved.rs"
+        self.source.rename(renamed)
+        (self.project / "in_project_link.rs").symlink_to(renamed)
+
+        remapped = self.state.rename_priors(self.project, self.document["findings"])
+        self.assertEqual(remapped[0]["file"], "moved.rs")
+        document, summary = self.review(self.document, [{**self.candidate, "file": "moved.rs"}])
+        self.assertEqual(len(document["findings"]), 1)
+        self.assertEqual(document["findings"][0]["file"], "moved.rs")
+        self.assertEqual(summary["suppressed"], [self.finding_id])
+
+    def test_rename_priors_withholds_transfer_when_regular_file_unreadable(self):
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        renamed = self.project / "moved.rs"
+        self.source.rename(renamed)
+        blocked = self.project / "unreadable.rs"
+        blocked.write_bytes(renamed.read_bytes())
+        orig_read_bytes = Path.read_bytes
+
+        def deny_blocked(path_obj):
+            if path_obj.resolve() == blocked.resolve():
+                raise PermissionError(13, "Permission denied", str(path_obj))
+            return orig_read_bytes(path_obj)
+
+        with mock.patch.object(Path, "read_bytes", deny_blocked):
+            remapped = self.state.rename_priors(self.project, self.document["findings"])
+            self.assertEqual(remapped[0]["file"], self.document["findings"][0]["file"])
+            document, summary = self.review(self.document, [{**self.candidate, "file": "moved.rs"}])
+        self.assertEqual(summary["suppressed"], [])
+        self.assertEqual(document["findings"][-1]["status"], "open")
+
+    def test_rename_priors_handles_external_symlink_old_path_and_symlinked_parent(self):
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        outside_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(outside_dir.cleanup)
+        outside = Path(outside_dir.name) / "outside.rs"
+        outside.write_text("fn external() {}\n")
+
+        real_dir = self.project / "realdir"
+        real_dir.mkdir()
+        renamed = real_dir / "moved.rs"
+        self.source.rename(renamed)
+        # Replace the acknowledged old path with an external symlink and add a
+        # symlinked parent aliasing realdir so neither crashes nor double-counts.
+        self.source.symlink_to(outside)
+        (self.project / "linkdir").symlink_to(real_dir)
+
+        remapped = self.state.rename_priors(self.project, self.document["findings"])
+        self.assertEqual(remapped[0]["file"], "realdir/moved.rs")
+
+        # Also exercise git ls-files emitting a path beneath the symlinked parent.
+        fake_ls = subprocess.CompletedProcess(
+            ["git"], 0, stdout=b"realdir/moved.rs\0linkdir/moved.rs\0", stderr=b"",
+        )
+        with mock.patch.object(self.state.subprocess, "run", return_value=fake_ls):
+            remapped_parent = self.state.rename_priors(self.project, self.document["findings"])
+        self.assertEqual(remapped_parent[0]["file"], "realdir/moved.rs")
+
+        # Foreign prior whose old path was replaced by an external symlink must
+        # not raise ValueError and must still transfer cleanly.
+        foreign = self.state.foreign_ack_priors(self.project, "feat_other")
+        self.assertEqual(len(foreign), 1)
+        self.assertEqual(foreign[0]["file"], "realdir/moved.rs")
+
+    def test_unproven_rename_with_external_symlink_old_path_leaves_finding_open(self):
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        outside_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(outside_dir.cleanup)
+        outside = Path(outside_dir.name) / "outside.rs"
+        outside.write_text("fn external() {}\n")
+
+        original_bytes = self.source.read_bytes()
+        moved = self.project / "moved.rs"
+        self.source.rename(moved)
+        # Duplicate copy prevents unique digest proof while external symlink replaces old path.
+        (self.project / "copy.rs").write_bytes(original_bytes)
+        self.source.symlink_to(outside)
+
+        feature = {"feature_id": "feat_123", "files": [{"path": "moved.rs"}]}
+        validated = self.state.validate_response(
+            self.project,
+            {"feature_id": "feat_123", "findings": [{**self.candidate, "file": "moved.rs"}]},
+            self.document,
+        )
+        document, summary = self.state.merge_document(
+            self.project, feature, self.document, validated, {}, "run", "2026-09-07", "review",
+        )
+        self.assertEqual(summary["suppressed"], [])
+        self.assertEqual(document["findings"][-1]["file"], "moved.rs")
+        self.assertEqual(document["findings"][-1]["status"], "open")
+        self.assertTrue(
+            any(entry.get("reason") == "rename-not-proven" for entry in summary["ack_sweep"]),
+            summary["ack_sweep"],
+        )
+
+    def test_foreign_ack_requires_proven_remap_when_old_path_becomes_in_project_symlink(self):
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        original_text = self.source.read_text()
+        target = self.project / "target.rs"
+        target.write_text(original_text + "fn rewritten_different_digest() {}\n")
+        self.source.unlink()
+        # Old path is now an in-project symlink to a different-digest file; no unique remap exists.
+        self.source.symlink_to(target)
+
+        self.assertEqual(self.state.foreign_ack_priors(self.project, "feat_other"), [])
+        feature = {"feature_id": "feat_other", "files": [{"path": self.source.name}]}
+        response = {"feature_id": "feat_other", "findings": [dict(self.candidate)]}
+        validated = self.state.validate_response(self.project, response, {})
+        self.assertEqual(validated["imported_priors"], [])
+        document, summary = self.state.merge_document(
+            self.project, feature, {}, validated, {}, "run", "2026-09-07", "review",
+        )
+        self.assertEqual(summary["suppressed"], [])
+        self.assertEqual(document["findings"][0]["status"], "open")
+        self.assertTrue(
+            any(entry.get("reason") == "rename-not-proven" for entry in summary["ack_sweep"]),
+            summary["ack_sweep"],
+        )
+
+    def test_rename_priors_withholds_transfer_when_git_ls_files_warns_on_stderr(self):
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        renamed = self.project / "moved.rs"
+        self.source.rename(renamed)
+        warned_ls = subprocess.CompletedProcess(
+            ["git"], 0,
+            stdout=b"moved.rs\0",
+            stderr=b"warning: could not open directory 'locked/': Permission denied\n",
+        )
+        with mock.patch.object(self.state.subprocess, "run", return_value=warned_ls):
+            remapped = self.state.rename_priors(self.project, self.document["findings"])
+            self.assertEqual(remapped[0]["file"], self.document["findings"][0]["file"])
+            document, summary = self.review(self.document, [{**self.candidate, "file": "moved.rs"}])
+        self.assertEqual(summary["suppressed"], [])
+        self.assertEqual(document["findings"][-1]["status"], "open")
+
     def test_foreign_ack_sweep_is_persisted_and_target_scoped(self):
         document, summary = self.review(self.document, [])
         self.assertEqual(summary["ack_sweep"], [{"finding_id": self.finding_id,

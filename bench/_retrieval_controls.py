@@ -72,7 +72,7 @@ def instrument_environment() -> dict[str, str]:
     return {k: v for k, v in sorted(os.environ.items())
             if ((k.startswith("CODESAGE_")
                  and k not in ("CODESAGE_BENCH_CORPUS_DIR", "CODESAGE_DAEMON_RUNTIME_DIR"))
-                or k in ("ORT_DYLIB_PATH", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"))}
+                or k in ("ORT_DYLIB_PATH", "ORT_CUDA_GEMM_OPTIONS", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"))}
 
 
 def validate_runtime(runtime: dict) -> None:

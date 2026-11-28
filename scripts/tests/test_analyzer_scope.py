@@ -91,8 +91,7 @@ class AnalyzerScopeTests(unittest.TestCase):
                         os.utime(path, (cutoff + offset, cutoff + offset))
                 selected = module.iter_transcripts(root, cutoff)
                 self.assertEqual(sorted(path.name for path in selected),
-                                 sorted(["event-0.jsonl", "event-1.jsonl"] *
-                                        (2 if "quality" in script.name else 1)))
+                                 sorted(["event-0.jsonl", "event-1.jsonl"] * 2))
 
 
 if __name__ == "__main__":

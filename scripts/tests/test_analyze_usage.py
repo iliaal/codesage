@@ -212,6 +212,92 @@ class UsageBytesTests(unittest.TestCase):
             self.assertIn("**Total output bytes**: 10 ", result.stdout)
             self.assertIn("| `search` | 1 | 10 | 10 | 10 | 10 | 10 |", result.stdout)
 
+    def test_cli_includes_subagent_transcripts_and_is_error_and_warns_unreadable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            sub = project / "sess1" / "subagents"
+            sub.mkdir(parents=True)
+            self.write_transcript(project / "sess1.jsonl", "ok payload")
+            # Subagent transcript carries a structured MCP error with is_error=True
+            # whose text does not start with "Error:" or "MCP error".
+            err_body = json.dumps([{"file": f"src/{n}.rs"} for n in range(5)])
+            sub_messages = [
+                {"message": {"content": [{"type": "tool_use", "name": "mcp__codesage__search",
+                                          "id": "sub-1", "input": {"query": "q"}}]}},
+                {"message": {"content": [{"type": "tool_result", "tool_use_id": "sub-1",
+                                          "is_error": True, "content": err_body}]}},
+                {"message": {"content": [{"type": "tool_use", "name": "mcp__codesage__search",
+                                          "id": "sub-2", "input": {"query": "q2"}}]}},
+                {"message": {"content": [{"type": "tool_result", "tool_use_id": "sub-2",
+                                          "is_error": False, "content": "plain ok"}]}},
+            ]
+            (sub / "agent-1.jsonl").write_text(
+                "\n".join(json.dumps(m) for m in sub_messages), encoding="utf-8"
+            )
+            # A directory ending in .jsonl triggers IsADirectoryError (OSError) even as root.
+            (project / "broken.jsonl").mkdir()
+
+            result = subprocess.run([sys.executable, str(SCRIPT), "--projects-root", str(root)],
+                                    text=True, capture_output=True, check=True)
+            self.assertIn("**Transcripts scanned**: 2 ", result.stdout)
+            self.assertIn("**Calls observed**: 3 (error responses: 1)", result.stdout)
+            self.assertIn("| `group_by_directory` |  | 0 | 0.0% |", result.stdout)
+            self.assertIn("**Unreadable transcripts skipped**: 1", result.stdout)
+            self.assertIn("skipping unreadable transcript", result.stderr)
+            self.assertIn("skipped 1 unreadable transcript(s)", result.stderr)
+
+    def test_mid_file_read_error_excludes_partial_calls_and_scanned_count(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            project.mkdir()
+            good = project / "good.jsonl"
+            broken = project / "midfail.jsonl"
+            self.write_transcript(good, "ok")
+            broken.write_text("{}\n", encoding="utf-8")
+
+            class FailAfterOneCall:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def __iter__(self):
+                    yield json.dumps({"message": {"content": [
+                        {"type": "tool_use", "name": "mcp__codesage__search",
+                         "id": "partial-1", "input": {"query": "q"}}]}})+ "\n"
+                    yield json.dumps({"message": {"content": [
+                        {"type": "tool_result", "tool_use_id": "partial-1",
+                         "content": "partial payload that must be dropped"}]}}) + "\n"
+                    raise OSError("simulated mid-file read failure")
+
+            orig_open = Path.open
+
+            def patched_open(self_path, *args, **kwargs):
+                if self_path == broken:
+                    return FailAfterOneCall()
+                return orig_open(self_path, *args, **kwargs)
+
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(Path, "open", patched_open), \
+                    patch.object(usage.sys, "argv", [str(SCRIPT), "--projects-root", str(root)]), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(usage.main(), 0)
+            self.assertIn("**Transcripts scanned**: 1 ", out.getvalue())
+            self.assertIn("**Calls observed**: 1 (error responses: 0)", out.getvalue())
+            self.assertIn("**Total output bytes**: 2 ", out.getvalue())
+            self.assertIn("**Unreadable transcripts skipped**: 1", out.getvalue())
+            self.assertIn("simulated mid-file read failure", err.getvalue())
+            self.assertIn("skipped 1 unreadable transcript(s)", err.getvalue())
+            with patch.object(Path, "open", patched_open), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(usage.extract_calls(broken), [])
+
 
 if __name__ == "__main__":
     unittest.main()

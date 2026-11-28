@@ -53,6 +53,8 @@ class NdcgCutoffTests(unittest.TestCase):
                 "#!/usr/bin/env python3\nimport json, sys\n"
                 "if '--version' in sys.argv:\n"
                 "    print('codesage 0.0.0 (fixture)'); sys.exit(0)\n"
+                "if sys.argv[1:3] == ['status', '--json']:\n"
+                "    print(json.dumps({'semantic': {'state': 'fresh'}, 'drift': {'kind': 'fresh', 'indexed_files_behind': 0, 'indexed_files_behind_bounded': False}})); sys.exit(0)\n"
                 "limit = int(sys.argv[sys.argv.index('--limit') + 1])\n"
                 "rank = int(sys.argv[-1])\n"
                 "paths = [f'noise-{i}.rs' for i in range(rank - 1)] + ['gold.rs']\n"

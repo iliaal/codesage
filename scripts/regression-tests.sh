@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # Regression tests for repository maintenance scripts.
+# Requires: bash, git, python3, rg, jq.
 
 set -euo pipefail
+
+for req in git python3 rg jq; do
+	if ! command -v "$req" >/dev/null 2>&1; then
+		printf 'regression-tests.sh requires %s on PATH\n' "$req" >&2
+		exit 1
+	fi
+done
 
 repo_root="$(git rev-parse --show-toplevel)"
 
@@ -343,7 +351,8 @@ PYEOF
 	grep -Fq 'Claude Code plugin refresh failed; release not pushed.' "${tmp}/release-script-claude-refresh-failure.out"
 
 	local daemon_calls daemon_failure expected_calls actual_calls daemon_status scenario
-	local target_version installed_version mcp_mode expected_error install_before install_after old_install_fd old_install_path
+	local target_version installed_version target_features installed_features mcp_mode expected_error install_before install_after old_install_fd old_install_path
+	local -a release_scenarios
 	daemon_calls="${tmp}/daemon-calls"
 	mkdir -p target/release
 	cat >target/release/codesage <<'EOF'
@@ -357,7 +366,8 @@ command = " ".join(sys.argv[1:])
 if command == "--version":
     is_target = pathlib.Path(sys.argv[0]).resolve() == pathlib.Path("target/release/codesage").resolve()
     version = os.environ.get("TARGET_VERSION" if is_target else "INSTALLED_VERSION", "1.2.4")
-    print(f"codesage {version} (release)\n  target: x86_64-unknown-linux\n  features compiled: cpu, cuda\n  device configured: cpu")
+    features = os.environ.get("TARGET_FEATURES" if is_target else "INSTALLED_FEATURES", "cpu, cuda")
+    print(f"codesage {version} (release)\n  target: x86_64-unknown-linux\n  features compiled: {features}\n  device configured: cpu")
     sys.exit(0)
 
 def log(message):
@@ -407,12 +417,19 @@ for line in sys.stdin:
 EOF
 	chmod +x target/release/codesage
 	chmod u+w "${fake_bin}/codesage"
-	for scenario in success stop startup empty malformed protocol-error wrong-version wrong-protocol ping-error timeout stale-target wrong-install; do
+	release_scenarios=(success stop startup empty malformed protocol-error wrong-version wrong-protocol ping-error timeout stale-target wrong-install)
+	if [[ "$(uname -s)" == "Linux" ]]; then
+		release_scenarios+=(missing-cuda installed-missing-cuda)
+	fi
+	for scenario in "${release_scenarios[@]}"; do
 		daemon_failure=''
 		target_version=1.2.4
 		installed_version=1.2.4
+		target_features='cpu, cuda'
+		installed_features='cpu, cuda'
 		mcp_mode="${scenario}"
 		expected_error=''
+		rm -f "${fake_bin}/codesage.old-pre-1.2.4"
 		case "${scenario}" in
 		success) ;;
 		stop)
@@ -442,6 +459,15 @@ EOF
 			installed_version=1.2.3
 			expected_error="installed binary is 'codesage 1.2.3 (release)', expected 'codesage 1.2.4 (release)'"
 			;;
+		missing-cuda)
+			target_features='cpu'
+			expected_error='release binary lacks CUDA support'
+			printf '\n# existing-install-cuda-%s\n' "${tmp}" >>"${fake_bin}/codesage"
+			;;
+		installed-missing-cuda)
+			installed_features='cpu'
+			expected_error='installed binary lacks CUDA support'
+			;;
 		*)
 			printf 'unknown release verification scenario: %s\n' "${scenario}" >&2
 			return 1
@@ -452,7 +478,9 @@ EOF
 		: >"${daemon_calls}"
 		daemon_status=0
 		printf 'n\n' | FAIL_DAEMON_COMMAND="${daemon_failure}" DAEMON_CALLS_FILE="${daemon_calls}" \
-			TARGET_VERSION="${target_version}" INSTALLED_VERSION="${installed_version}" MCP_MODE="${mcp_mode}" PATH="${fake_bin}:${PATH}" \
+			TARGET_VERSION="${target_version}" INSTALLED_VERSION="${installed_version}" \
+			TARGET_FEATURES="${target_features}" INSTALLED_FEATURES="${installed_features}" \
+			MCP_MODE="${mcp_mode}" PATH="${fake_bin}:${PATH}" \
 			"${release_script}" 1.2.4 >"${tmp}/release-script-daemon.out" 2>&1 || daemon_status=$?
 		if [[ "${scenario}" == success ]]; then
 			[[ "${daemon_status}" -eq 0 ]]
@@ -470,7 +498,7 @@ EOF
 			fi
 		fi
 		expected_calls="1.2.4 ${fake_bin}/codesage daemon stop"
-		if [[ "${scenario}" == stale-target || "${scenario}" == wrong-install ]]; then
+		if [[ "${scenario}" == stale-target || "${scenario}" == wrong-install || "${scenario}" == missing-cuda || "${scenario}" == installed-missing-cuda ]]; then
 			expected_calls=''
 		elif [[ "${scenario}" != stop ]]; then
 			expected_calls+=$'\n'"1.2.4 ${fake_bin}/codesage mcp"
@@ -487,24 +515,157 @@ EOF
 			cat "${daemon_calls}" "${tmp}/release-script-daemon.out" >&2
 			return 1
 		fi
-		if [[ "${scenario}" == stale-target ]]; then
+		if [[ "${scenario}" == stale-target || "${scenario}" == missing-cuda ]]; then
 			install_after="$(sha256sum "${fake_bin}/codesage")"
 			[[ "${install_after}" == "${install_before}" ]]
+			[[ ! -e "${fake_bin}/codesage.old-pre-1.2.4" ]]
 		else
 			old_install_path="$(readlink "/proc/$$/fd/${old_install_fd}")"
 			if [[ "${old_install_path}" != "${fake_bin}/codesage (deleted)" ]]; then
 				printf 'release replacement changed the retired executable pathname: %s\n' "${old_install_path}" >&2
 				return 1
 			fi
-			if [[ "${scenario}" == wrong-install ]]; then
+			if [[ "${scenario}" == success ]]; then
+				[[ ! -e "${fake_bin}/codesage.old-pre-1.2.4" ]]
+			else
+				[[ -f "${fake_bin}/codesage.old-pre-1.2.4" ]]
 				install_after="$(sha256sum "${fake_bin}/codesage.old-pre-1.2.4")"
 				[[ "${install_after%% *}" == "${install_before%% *}" ]]
-			else
-				[[ ! -e "${fake_bin}/codesage.old-pre-1.2.4" ]]
+				grep -Fq "original install is at ${fake_bin}/codesage.old-pre-1.2.4" "${tmp}/release-script-daemon.out"
+				rm -f "${fake_bin}/codesage.old-pre-1.2.4"
 			fi
 		fi
 		exec {old_install_fd}<&-
 	done
+
+	# Reject invalid pre-existing rollback backup entries before touching the active install.
+	local invalid_kind bad_backup_status bad_before fail_cp_bin
+	for invalid_kind in dangling-symlink self-symlink directory empty-file; do
+		rm -rf "${fake_bin}/codesage.old-pre-1.2.4" "${fake_bin}"/codesage.old-pre-1.2.4.tmp.*
+		case "${invalid_kind}" in
+		dangling-symlink) ln -s "${tmp}/nonexistent-target" "${fake_bin}/codesage.old-pre-1.2.4" ;;
+		self-symlink) ln -s "${fake_bin}/codesage" "${fake_bin}/codesage.old-pre-1.2.4" ;;
+		directory) mkdir "${fake_bin}/codesage.old-pre-1.2.4" ;;
+		empty-file)
+			: >"${fake_bin}/codesage.old-pre-1.2.4"
+			chmod 0755 "${fake_bin}/codesage.old-pre-1.2.4"
+			;;
+		esac
+		bad_before="$(sha256sum "${fake_bin}/codesage")"
+		bad_backup_status=0
+		printf 'n\n' | DAEMON_CALLS_FILE="${daemon_calls}" \
+			TARGET_VERSION=1.2.4 INSTALLED_VERSION=1.2.4 \
+			TARGET_FEATURES='cpu, cuda' INSTALLED_FEATURES='cpu, cuda' \
+			MCP_MODE=success PATH="${fake_bin}:${PATH}" \
+			"${release_script}" 1.2.4 >"${tmp}/release-invalid-backup.out" 2>&1 || bad_backup_status=$?
+		[[ "${bad_backup_status}" -ne 0 ]]
+		grep -Fq 'refusing to use invalid rollback backup' "${tmp}/release-invalid-backup.out"
+		[[ "$(sha256sum "${fake_bin}/codesage")" == "${bad_before}" ]]
+		rm -rf "${fake_bin}/codesage.old-pre-1.2.4"
+	done
+
+	# An interrupted/failing backup copy must leave neither a trusted backup nor a temp file.
+	local real_cp race_cp_bin
+	real_cp="$(command -v cp)"
+	fail_cp_bin="${tmp}/fail-cp-bin"
+	mkdir -p "${fail_cp_bin}"
+	cat >"${fail_cp_bin}/cp" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+	if [[ "\$arg" == *.old-pre-*.tmp.* ]]; then
+		printf 'partial' >"\$arg"
+		exit 1
+	fi
+done
+exec "${real_cp}" "\$@"
+EOF
+	chmod +x "${fail_cp_bin}/cp"
+	bad_before="$(sha256sum "${fake_bin}/codesage")"
+	bad_backup_status=0
+	printf 'n\n' | DAEMON_CALLS_FILE="${daemon_calls}" \
+		TARGET_VERSION=1.2.4 INSTALLED_VERSION=1.2.4 \
+		TARGET_FEATURES='cpu, cuda' INSTALLED_FEATURES='cpu, cuda' \
+		MCP_MODE=success PATH="${fail_cp_bin}:${fake_bin}:${PATH}" \
+		"${release_script}" 1.2.4 >"${tmp}/release-failed-backup-cp.out" 2>&1 || bad_backup_status=$?
+	[[ "${bad_backup_status}" -ne 0 ]]
+	grep -Fq 'could not create rollback backup' "${tmp}/release-failed-backup-cp.out"
+	[[ "$(sha256sum "${fake_bin}/codesage")" == "${bad_before}" ]]
+	[[ ! -e "${fake_bin}/codesage.old-pre-1.2.4" ]]
+	if compgen -G "${fake_bin}/codesage.old-pre-1.2.4.tmp.*" >/dev/null; then
+		printf 'failed backup copy left behind a temporary file\n' >&2
+		return 1
+	fi
+
+	# A directory appearing at the backup path after validation must abort without moving into it.
+	race_cp_bin="${tmp}/race-cp-bin"
+	mkdir -p "${race_cp_bin}"
+	cat >"${race_cp_bin}/cp" <<EOF
+#!/usr/bin/env bash
+"${real_cp}" "\$@"
+rc=\$?
+for arg in "\$@"; do
+	if [[ "\$arg" == *.old-pre-*.tmp.* ]]; then
+		mkdir "\${arg%.tmp.*}"
+	fi
+done
+exit "\$rc"
+EOF
+	chmod +x "${race_cp_bin}/cp"
+	bad_before="$(sha256sum "${fake_bin}/codesage")"
+	bad_backup_status=0
+	printf 'n\n' | DAEMON_CALLS_FILE="${daemon_calls}" \
+		TARGET_VERSION=1.2.4 INSTALLED_VERSION=1.2.4 \
+		TARGET_FEATURES='cpu, cuda' INSTALLED_FEATURES='cpu, cuda' \
+		MCP_MODE=success PATH="${race_cp_bin}:${fake_bin}:${PATH}" \
+		"${release_script}" 1.2.4 >"${tmp}/release-race-dir-backup.out" 2>&1 || bad_backup_status=$?
+	[[ "${bad_backup_status}" -ne 0 ]]
+	grep -Fq 'could not create rollback backup' "${tmp}/release-race-dir-backup.out"
+	[[ "$(sha256sum "${fake_bin}/codesage")" == "${bad_before}" ]]
+	[[ -d "${fake_bin}/codesage.old-pre-1.2.4" ]]
+	[[ -z "$(ls -A "${fake_bin}/codesage.old-pre-1.2.4")" ]]
+	if compgen -G "${fake_bin}/codesage.old-pre-1.2.4.tmp.*" >/dev/null; then
+		printf 'conflicting backup publication left behind a temporary file\n' >&2
+		return 1
+	fi
+	rmdir "${fake_bin}/codesage.old-pre-1.2.4"
+
+	# Two consecutive post-install failures must keep the original pre-release backup intact.
+	rm -f "${fake_bin}/codesage.old-pre-1.2.4"
+	printf '\n# original-rollback-binary-%s\n' "${tmp}" >>"${fake_bin}/codesage"
+	local orig_before retry_backup_sha retry_status
+	orig_before="$(sha256sum "${fake_bin}/codesage")"
+	retry_status=0
+	printf 'n\n' | DAEMON_CALLS_FILE="${daemon_calls}" \
+		TARGET_VERSION=1.2.4 INSTALLED_VERSION=1.2.4 \
+		TARGET_FEATURES='cpu, cuda' INSTALLED_FEATURES='cpu, cuda' \
+		MCP_MODE=ping-error PATH="${fake_bin}:${PATH}" \
+		"${release_script}" 1.2.4 >"${tmp}/release-retry-1.out" 2>&1 || retry_status=$?
+	[[ "${retry_status}" -ne 0 ]]
+	[[ -f "${fake_bin}/codesage.old-pre-1.2.4" ]]
+	if compgen -G "${fake_bin}/codesage.old-pre-1.2.4.tmp.*" >/dev/null; then
+		printf 'atomic backup publication left behind a temporary file\n' >&2
+		return 1
+	fi
+	retry_backup_sha="$(sha256sum "${fake_bin}/codesage.old-pre-1.2.4")"
+	[[ "${retry_backup_sha%% *}" == "${orig_before%% *}" ]]
+	[[ "$(sha256sum "${fake_bin}/codesage" | awk '{print $1}')" != "${orig_before%% *}" ]]
+	retry_status=0
+	printf 'n\n' | FAIL_DAEMON_COMMAND=mcp DAEMON_CALLS_FILE="${daemon_calls}" \
+		TARGET_VERSION=1.2.4 INSTALLED_VERSION=1.2.4 \
+		TARGET_FEATURES='cpu, cuda' INSTALLED_FEATURES='cpu, cuda' \
+		MCP_MODE=startup PATH="${fake_bin}:${PATH}" \
+		"${release_script}" 1.2.4 >"${tmp}/release-retry-2.out" 2>&1 || retry_status=$?
+	[[ "${retry_status}" -ne 0 ]]
+	grep -Fq "Preserving existing rollback backup at ${fake_bin}/codesage.old-pre-1.2.4" "${tmp}/release-retry-2.out"
+	grep -Fq "original install is at ${fake_bin}/codesage.old-pre-1.2.4" "${tmp}/release-retry-2.out"
+	retry_backup_sha="$(sha256sum "${fake_bin}/codesage.old-pre-1.2.4")"
+	[[ "${retry_backup_sha%% *}" == "${orig_before%% *}" ]]
+	printf 'n\n' | DAEMON_CALLS_FILE="${daemon_calls}" \
+		TARGET_VERSION=1.2.4 INSTALLED_VERSION=1.2.4 \
+		TARGET_FEATURES='cpu, cuda' INSTALLED_FEATURES='cpu, cuda' \
+		MCP_MODE=success PATH="${fake_bin}:${PATH}" \
+		"${release_script}" 1.2.4 >"${tmp}/release-retry-3.out" 2>&1
+	[[ ! -e "${fake_bin}/codesage.old-pre-1.2.4" ]]
 	cd "$repo_root"
 }
 
@@ -587,5 +748,13 @@ python3 "$repo_root/bench/test_impact_oracle.py"
 python3 "$repo_root/bench/test_retrieval_controls.py"
 python3 "$repo_root/bench/test_compare_runs.py"
 python3 "$repo_root/bench/test_self_eval.py"
+python3 "$repo_root/bench/brief-efficacy/test_canary.py"
+python3 "$repo_root/bench/test_ablation.py"
+python3 "$repo_root/bench/test_agent_task_runner.py"
+python3 "$repo_root/bench/test_analyze_quality.py"
+python3 "$repo_root/bench/test_daemon_performance.py"
+python3 "$repo_root/bench/test_daemon_wal.py"
+python3 "$repo_root/bench/test_generate_llm_corpus.py"
+python3 "$repo_root/bench/test_quality_classifier.py"
 
 printf 'script and plugin regression tests passed\n'

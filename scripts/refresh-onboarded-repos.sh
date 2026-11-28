@@ -23,11 +23,13 @@ set -euo pipefail
 
 dry_run=0
 do_index=1
+do_hints=1
 index_args=()
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--dry-run) dry_run=1 ;;
 	--no-index) do_index=0 ;;
+	--no-hints) do_hints=0 ;;
 	--full) index_args+=(--full) ;;
 	--no-semantic) index_args+=(--no-semantic) ;;
 	-h | --help)
@@ -62,9 +64,14 @@ case "$codesage_bin" in
 esac
 
 onboard_bin="$(dirname "$(readlink -f "$0")")/../plugins/codesage-tools/bin/codesage-onboard"
-if [ ! -x "$onboard_bin" ]; then
-	echo "error: $onboard_bin not executable; refresh-hint step will be skipped" >&2
-	onboard_bin=""
+if [ "$do_hints" -eq 1 ]; then
+	if [ ! -f "$onboard_bin" ] || [ ! -x "$onboard_bin" ]; then
+		echo "error: $onboard_bin is not an executable file (pass --no-hints to skip hint refresh)" >&2
+		exit 1
+	fi
+	onboard_label="$onboard_bin"
+else
+	onboard_label="<skipped (--no-hints)>"
 fi
 
 # Bound discovery to existing common roots, avoiding a whole-filesystem scan.
@@ -97,7 +104,7 @@ for c in "${candidates[@]:-}"; do
 done
 
 echo "==> codesage binary: $codesage_bin"
-echo "==> onboard helper:  ${onboard_bin:-<missing>}"
+echo "==> onboard helper:  $onboard_label"
 echo "==> active repos: ${#active[@]}"
 for r in "${active[@]:-}"; do echo "    + $r"; done
 if [ "${#skipped[@]}" -gt 0 ]; then
@@ -146,13 +153,15 @@ for root in "${active[@]:-}"; do
 		echo "    [2/3] (not a git repo, skipping hooks)"
 	fi
 
-	if [ -n "$onboard_bin" ]; then
+	if [ "$do_hints" -eq 1 ]; then
 		echo "    [3/3] refresh hint"
 		# Full onboarding would reset the device and index again without our flags.
 		if ! "$onboard_bin" --hint-only --refresh-hint --codesage-bin "$codesage_bin" "$root" 2>&1 | sed 's/^/        /'; then
 			failures+=("$root (hint)")
 			echo "        FAILED"
 		fi
+	else
+		echo "    [3/3] (skipped per --no-hints)"
 	fi
 done
 

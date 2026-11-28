@@ -114,9 +114,7 @@ class CommandArgumentTests(unittest.TestCase):
             with self.subTest(command=command):
                 result = self.invoke(command, arguments)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                expected = [str(corpus_file)]
-                if command == "bench":
-                    expected.append("--auto-reranker-artifacts")
+                expected = [str(corpus_file), "--auto-reranker-artifacts"]
                 self.assertEqual(json.loads(self.record.read_text()), expected)
                 self.assertIn("2", result.stdout)
                 self.assertEqual(corpus_file.read_text(), "existing corpus\n")

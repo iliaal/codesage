@@ -286,12 +286,18 @@ def validate_semantic_fingerprint(provenance: dict, model: str, device: str, whe
     fields = dict(part.split("=", 1) for part in parts)
     required = {"model", "artifacts", "dim", "pooling", "device", "ort", "pipeline",
                 "maxseq", "norm", "chunker", "chunk"}
-    if len(fields) != len(parts) or set(fields) != required:
+    optional = {"cudagemm"}
+    if len(fields) != len(parts) or not required.issubset(fields) or not set(fields).issubset(required | optional):
         invalid("fields (requires the complete v4 schema)")
     if fields["model"] != model or fields["artifacts"] != provenance["artifact_digest"]:
         invalid("model/artifacts (disagrees with metadata or pins)")
     if fields["device"] != normalized_device(device):
         invalid("device (disagrees with configured provider)")
+    if "cudagemm" in fields:
+        if fields["device"] != "cuda":
+            invalid("cudagemm (only valid for cuda)")
+        if not valid_unsigned_text(fields["cudagemm"], bits=32, positive=True):
+            invalid("cudagemm")
     if fields["pooling"] not in ("mean", "cls") or fields["norm"] not in ("l2", "none"):
         invalid("pooling/norm")
     for name in ("dim", "maxseq", "pipeline", "chunker"):

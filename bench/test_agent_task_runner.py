@@ -196,6 +196,14 @@ class MissingResultTests(unittest.TestCase):
         self.assertEqual(arm["median_tools"], 3)
         self.assertEqual(arm["result_texts"], ["src/foo.rs"])
 
+    def test_module_imports_without_pyyaml_and_defers_to_corpus_loading(self):
+        with patch.dict(sys.modules, {"yaml": None}):
+            loaded = _load("agent-task-runner", "agent_task_runner_no_yaml")
+            self.assertAlmostEqual(loaded.saved_pct(80, 100), 20.0)
+            with self.assertRaises(SystemExit) as caught:
+                loaded.load_corpus(HERE / "nonexistent.yaml")
+            self.assertIn("pyyaml required", str(caught.exception))
+
 if failures:
     print(f"FAIL ({len(failures)}):")
     print("\n".join(failures))

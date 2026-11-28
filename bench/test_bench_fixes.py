@@ -1080,6 +1080,8 @@ with tempfile.TemporaryDirectory() as td:
         "import json, os, sys\n"
         "if '--version' in sys.argv:\n"
         "    print('codesage 0.27.0 (fixture)'); sys.exit(0)\n"
+        "if sys.argv[1:3] == ['status', '--json']:\n"
+        "    print(json.dumps({'semantic': {'state': 'fresh'}, 'drift': {'kind': 'fresh', 'indexed_files_behind': 0, 'indexed_files_behind_bounded': False}})); sys.exit(0)\n"
         "warnings = {\n"
         f" 'q': 'WARN codesage_graph::search: {RERANK_FAILURE}',\n"
         " 'daemon': 'WARN codesage::query_reranker: daemon reranking failed error=connection reset',\n"
@@ -1141,7 +1143,7 @@ with tempfile.TemporaryDirectory() as td:
         "--corpus", str(root / "corpus"), "--annotations", str(annotations),
         "--repos", str(repos), "--codesage-bin", str(binary), "--json", str(artifact),
     ], capture_output=True, text=True, timeout=20)
-    check(proc.returncode == 0, "ndcg-runner: real CLI writes diagnostic score artifact")
+    check(proc.returncode == 3, f"ndcg-runner: degraded CLI exits 3 while writing diagnostic artifact (rc={proc.returncode})")
     report = json.loads(artifact.read_text())
     repo = report["per_repo"]["fixture"]
     check(repo["ndcg@10"] == 1.0 and report["by_language"]["rust"]["ndcg@10"] == 1.0,
@@ -1172,6 +1174,8 @@ with tempfile.TemporaryDirectory() as td:
         "import json, sys\n"
         "if '--version' in sys.argv:\n"
         "    print('codesage 0.27.0 (fixture)'); sys.exit(0)\n"
+        "if sys.argv[1:3] == ['status', '--json']:\n"
+        "    print(json.dumps({'semantic': {'state': 'fresh'}, 'drift': {'kind': 'fresh', 'indexed_files_behind': 0, 'indexed_files_behind_bounded': False}})); sys.exit(0)\n"
         "query = sys.argv[-1]\n"
         "rows = [{'file_path': 'a.rs'}]\n"
         "if query == 'invalid': rows.append({'file_path': ['bad.rs']})\n"
@@ -1186,19 +1190,23 @@ with tempfile.TemporaryDirectory() as td:
         "--corpus", str(root / "corpus"), "--annotations", str(annotations),
         "--repos", str(repos), "--codesage-bin", str(binary), "--json", str(artifact),
     ], capture_output=True, text=True, timeout=20)
-    check(proc.returncode == 0 and artifact.exists(),
-          "ndcg-runner: malformed file path does not crash artifact generation")
-    if proc.returncode == 0 and artifact.exists():
+    check(proc.returncode == 3 and artifact.exists(),
+          f"ndcg-runner: malformed file path exits 3 and writes artifact (rc={proc.returncode})")
+    if artifact.exists():
         report = json.loads(artifact.read_text())
         repo = report["per_repo"]["fixture"]
         rows = repo["query_results"]
         check([r["status"] for r in rows] == ["ok", "invalid-output"]
               and [r["paths"] for r in rows] == [["a.rs"], []]
-              and [r["ndcg@10"] for r in rows] == [1.0, 0.0]
+              and [r["ndcg@10"] for r in rows] == [1.0, None]
+              and repo["ndcg@10"] == 1.0
+              and report["by_language"]["rust"]["ndcg@10"] == 1.0
+              and repo["scored_queries"] == 1
+              and repo["unscored_queries"] == 1
               and repo["degraded"] == {"invalid-output": 1}
               and report["by_language"]["rust"]["degraded"] == {"invalid-output": 1}
               and report["warnings"] == ["fixture: 1 query(s) invalid-output"],
-              "ndcg-runner: artifact discloses invalid paths without partial success")
+              "ndcg-runner: artifact discloses invalid paths without averaging them as 0.0")
 
 
 if failures:
