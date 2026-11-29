@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
@@ -128,20 +128,37 @@ pub fn export_context(
     let primary = search(db, query_embedding, rerank, &search_req)?;
 
     let mut symbol_defs: Vec<Symbol> = Vec::new();
-    let mut seen_sym: HashSet<String> = HashSet::new();
+    let mut seen_sym: HashSet<(String, String, SymbolKind, u32, u32)> = HashSet::new();
     let mut related: Vec<SearchResult> = Vec::new();
     let mut related_keys: HashSet<(String, u32)> = primary
         .iter()
         .map(|r| (r.file_path.clone(), r.start_line))
         .collect();
 
+    let mut seen_summary: HashSet<(&str, u32, u32, &str, &str, SymbolKind)> = HashSet::new();
+    let mut summary_cache = SummaryDefinitionCache::default();
     for result in &primary {
         for sum in &result.symbols {
-            if !seen_sym.insert(sum.qualified_name.clone()) {
+            if !seen_summary.insert((
+                result.file_path.as_str(),
+                result.start_line,
+                result.end_line,
+                sum.name.as_str(),
+                sum.qualified_name.as_str(),
+                sum.kind,
+            )) {
                 continue;
             }
-            if let Some(d) = find_definition_for_summary(db, sum, &result.file_path)? {
-                symbol_defs.push(d);
+            for d in summary_cache.definitions_for_summary(
+                db,
+                sum,
+                &result.file_path,
+                result.start_line,
+                result.end_line,
+            )? {
+                if seen_sym.insert(symbol_dedup_key(&d)) {
+                    symbol_defs.push(d);
+                }
             }
         }
     }
@@ -311,22 +328,314 @@ fn not_found_description(what: &str, resolution: &TargetResolution) -> String {
     }
 }
 
+fn symbol_dedup_key(sym: &Symbol) -> (String, String, SymbolKind, u32, u32) {
+    (
+        sym.file_path.clone(),
+        sym.qualified_name.clone(),
+        sym.kind,
+        sym.line_start,
+        sym.col_start,
+    )
+}
+
+struct CenteredNode {
+    mid: u32,
+    /// Indices into `IntervalTree::syms` crossing `mid`, sorted by `line_start` ascending.
+    center_by_start: Vec<usize>,
+    /// Indices into `IntervalTree::syms` crossing `mid`, sorted by `line_end` descending.
+    center_by_end: Vec<usize>,
+    left: Option<usize>,
+    right: Option<usize>,
+}
+
+/// Static centered interval tree (de Berg et al. §10.1) answering range-overlap
+/// queries `[start_line, end_line]` in strict worst-case `O(log N + k)` node and
+/// entry visits, regardless of interval nesting or match sparsity.
+struct IntervalTree {
+    syms: Vec<Symbol>,
+    nodes: Vec<CenteredNode>,
+    root: Option<usize>,
+}
+
+impl IntervalTree {
+    fn new(mut syms: Vec<Symbol>) -> Self {
+        // Drop malformed reversed spans (`line_start > line_end`) from the
+        // backing list and tree so neither queries nor fallbacks ever emit them
+        // and the centered-tree partition invariant holds unconditionally.
+        syms.retain(|s| s.line_start <= s.line_end);
+        syms.sort_by_key(|s| (s.line_start, s.line_end, s.col_start));
+        let indices: Vec<usize> = (0..syms.len()).collect();
+        let mut nodes = Vec::new();
+        let root = Self::build(&syms, indices, &mut nodes);
+        Self { syms, nodes, root }
+    }
+
+    fn build(syms: &[Symbol], indices: Vec<usize>, nodes: &mut Vec<CenteredNode>) -> Option<usize> {
+        if indices.is_empty() {
+            return None;
+        }
+        // Median of all `2 * M` endpoints ensures at most `M / 2` intervals fall
+        // strictly left (`line_end < mid`) and at most `M / 2` fall strictly
+        // right (`line_start > mid`), bounding tree height to `<= floor(log2 N) + 1`.
+        let mut endpoints: Vec<u32> = Vec::with_capacity(indices.len() * 2);
+        for &idx in &indices {
+            endpoints.push(syms[idx].line_start);
+            endpoints.push(syms[idx].line_end);
+        }
+        let median_pos = endpoints.len() / 2;
+        let (_, mid_ref, _) = endpoints.select_nth_unstable(median_pos);
+        let mid = *mid_ref;
+
+        let mut left_indices = Vec::new();
+        let mut right_indices = Vec::new();
+        let mut center = Vec::new();
+        for idx in indices {
+            let sym = &syms[idx];
+            if sym.line_end < mid {
+                left_indices.push(idx);
+            } else if sym.line_start > mid {
+                right_indices.push(idx);
+            } else {
+                center.push(idx);
+            }
+        }
+        let mut center_by_start = center;
+        center_by_start.sort_unstable_by_key(|&idx| (syms[idx].line_start, idx));
+        let mut center_by_end = center_by_start.clone();
+        center_by_end.sort_unstable_by_key(|&idx| (std::cmp::Reverse(syms[idx].line_end), idx));
+
+        let left = Self::build(syms, left_indices, nodes);
+        let right = Self::build(syms, right_indices, nodes);
+        let node_id = nodes.len();
+        nodes.push(CenteredNode {
+            mid,
+            center_by_start,
+            center_by_end,
+            left,
+            right,
+        });
+        Some(node_id)
+    }
+
+    fn query_overlapping(&self, start_line: u32, end_line: u32) -> Vec<Symbol> {
+        let mut hit_indices = Vec::new();
+        let mut _visited = 0usize;
+        self.query_range(
+            self.root,
+            start_line,
+            end_line,
+            &mut hit_indices,
+            &mut _visited,
+        );
+        hit_indices.sort_unstable();
+        hit_indices
+            .into_iter()
+            .map(|idx| self.syms[idx].clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn query_overlapping_with_count(&self, start_line: u32, end_line: u32) -> (Vec<Symbol>, usize) {
+        let mut hit_indices = Vec::new();
+        let mut visited = 0usize;
+        self.query_range(
+            self.root,
+            start_line,
+            end_line,
+            &mut hit_indices,
+            &mut visited,
+        );
+        hit_indices.sort_unstable();
+        let out = hit_indices
+            .into_iter()
+            .map(|idx| self.syms[idx].clone())
+            .collect();
+        (out, visited)
+    }
+
+    fn query_range(
+        &self,
+        mut cur: Option<usize>,
+        start_line: u32,
+        end_line: u32,
+        out: &mut Vec<usize>,
+        visited: &mut usize,
+    ) {
+        while let Some(id) = cur {
+            *visited += 1;
+            let node = &self.nodes[id];
+            if end_line < node.mid {
+                for &idx in &node.center_by_start {
+                    if self.syms[idx].line_start <= end_line {
+                        out.push(idx);
+                    } else {
+                        break;
+                    }
+                }
+                cur = node.left;
+            } else if start_line > node.mid {
+                for &idx in &node.center_by_end {
+                    if self.syms[idx].line_end >= start_line {
+                        out.push(idx);
+                    } else {
+                        break;
+                    }
+                }
+                cur = node.right;
+            } else {
+                // Split node: `start_line <= node.mid <= end_line`. Every center
+                // interval overlaps; left subtree has `line_end < node.mid <= end_line`
+                // and right subtree has `line_start > node.mid >= start_line`.
+                out.extend_from_slice(&node.center_by_start);
+                self.query_left_suffix(node.left, start_line, out, visited);
+                self.query_right_prefix(node.right, end_line, out, visited);
+                return;
+            }
+        }
+    }
+
+    /// Report every interval with `line_end >= start_line` inside a subtree whose
+    /// intervals all already satisfy `line_end <= end_line`.
+    fn query_left_suffix(
+        &self,
+        mut cur: Option<usize>,
+        start_line: u32,
+        out: &mut Vec<usize>,
+        visited: &mut usize,
+    ) {
+        while let Some(id) = cur {
+            *visited += 1;
+            let node = &self.nodes[id];
+            if start_line <= node.mid {
+                out.extend_from_slice(&node.center_by_start);
+                self.report_all(node.right, out, visited);
+                cur = node.left;
+            } else {
+                for &idx in &node.center_by_end {
+                    if self.syms[idx].line_end >= start_line {
+                        out.push(idx);
+                    } else {
+                        break;
+                    }
+                }
+                cur = node.right;
+            }
+        }
+    }
+
+    /// Report every interval with `line_start <= end_line` inside a subtree whose
+    /// intervals all already satisfy `line_start >= start_line`.
+    fn query_right_prefix(
+        &self,
+        mut cur: Option<usize>,
+        end_line: u32,
+        out: &mut Vec<usize>,
+        visited: &mut usize,
+    ) {
+        while let Some(id) = cur {
+            *visited += 1;
+            let node = &self.nodes[id];
+            if end_line >= node.mid {
+                out.extend_from_slice(&node.center_by_start);
+                self.report_all(node.left, out, visited);
+                cur = node.right;
+            } else {
+                for &idx in &node.center_by_start {
+                    if self.syms[idx].line_start <= end_line {
+                        out.push(idx);
+                    } else {
+                        break;
+                    }
+                }
+                cur = node.left;
+            }
+        }
+    }
+
+    fn report_all(&self, root: Option<usize>, out: &mut Vec<usize>, visited: &mut usize) {
+        let Some(start) = root else {
+            return;
+        };
+        let mut stack = vec![start];
+        while let Some(id) = stack.pop() {
+            *visited += 1;
+            let node = &self.nodes[id];
+            out.extend_from_slice(&node.center_by_start);
+            if let Some(right) = node.right {
+                stack.push(right);
+            }
+            if let Some(left) = node.left {
+                stack.push(left);
+            }
+        }
+    }
+}
+
+struct CachedSummarySymbols {
+    by_file: HashMap<String, IntervalTree>,
+    fallback: Option<Symbol>,
+}
+
+#[derive(Default)]
+struct SummaryDefinitionCache {
+    by_key: HashMap<(String, SymbolKind, String), CachedSummarySymbols>,
+}
+
+impl SummaryDefinitionCache {
+    fn definitions_for_summary(
+        &mut self,
+        db: &Database,
+        summary: &SymbolSummary,
+        file_path: &str,
+        start_line: u32,
+        end_line: u32,
+    ) -> Result<Vec<Symbol>> {
+        let key = (
+            summary.name.clone(),
+            summary.kind,
+            summary.qualified_name.clone(),
+        );
+        let entry = match self.by_key.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                let candidates: Vec<Symbol> = db
+                    .find_symbols(&summary.name, Some(summary.kind))?
+                    .into_iter()
+                    .filter(|d| {
+                        d.qualified_name == summary.qualified_name && d.line_start <= d.line_end
+                    })
+                    .collect();
+                let fallback = candidates.first().cloned();
+                let mut grouped: HashMap<String, Vec<Symbol>> = HashMap::new();
+                for sym in candidates {
+                    grouped.entry(sym.file_path.clone()).or_default().push(sym);
+                }
+                let by_file = grouped
+                    .into_iter()
+                    .map(|(path, syms)| (path, IntervalTree::new(syms)))
+                    .collect();
+                vacant.insert(CachedSummarySymbols { by_file, fallback })
+            }
+        };
+
+        if let Some(tree) = entry.by_file.get(file_path) {
+            return Ok(tree.query_overlapping(start_line, end_line));
+        }
+
+        Ok(entry.fallback.clone().into_iter().collect())
+    }
+}
+
+#[cfg(test)]
 fn find_definition_for_summary(
     db: &Database,
     summary: &SymbolSummary,
     file_path: &str,
 ) -> Result<Option<Symbol>> {
-    let candidates: Vec<Symbol> = db
-        .find_symbols(&summary.name, Some(summary.kind))?
+    Ok(SummaryDefinitionCache::default()
+        .definitions_for_summary(db, summary, file_path, 1, u32::MAX)?
         .into_iter()
-        .filter(|d| d.qualified_name == summary.qualified_name)
-        .collect();
-
-    if let Some(same_file) = candidates.iter().find(|d| d.file_path == file_path) {
-        return Ok(Some(same_file.clone()));
-    }
-
-    Ok(candidates.into_iter().next())
+        .next())
 }
 
 /// A curated bundle around one named symbol.
@@ -546,7 +855,7 @@ fn build_feature_bundle(
 
     // Prefer the entry file to avoid unrelated homonyms such as `main`.
     let mut symbol_definitions: Vec<Symbol> = Vec::new();
-    let mut seen_sym: HashSet<String> = HashSet::new();
+    let mut seen_sym: HashSet<(String, String, SymbolKind, u32, u32)> = HashSet::new();
     for entry in &feature.entrypoints {
         if symbol_definitions.len() >= limit {
             break;
@@ -557,7 +866,7 @@ fn build_feature_bundle(
             .into_iter()
             .filter(|definition| definition.file_path == entry.path)
         {
-            if seen_sym.insert(definition.handle().to_string()) {
+            if seen_sym.insert(symbol_dedup_key(&definition)) {
                 symbol_definitions.push(definition);
                 if symbol_definitions.len() >= limit {
                     break;
@@ -578,20 +887,41 @@ fn build_feature_bundle(
             in_entry_file
         };
         for def in preferred {
-            if seen_sym.insert(def.handle().to_string()) {
+            if seen_sym.insert(symbol_dedup_key(&def)) {
                 symbol_definitions.push(def);
             }
         }
     }
+    let mut seen_summary: HashSet<(&str, u32, u32, &str, &str, SymbolKind)> = HashSet::new();
+    let mut summary_cache = SummaryDefinitionCache::default();
     for r in &primary {
         for sum in &r.symbols {
             if !feature.entrypoints.is_empty() && symbol_definitions.len() >= limit {
                 break;
             }
-            if let Some(d) = find_definition_for_summary(db, sum, &r.file_path)?
-                && seen_sym.insert(d.handle().to_string())
-            {
-                symbol_definitions.push(d);
+            if !seen_summary.insert((
+                r.file_path.as_str(),
+                r.start_line,
+                r.end_line,
+                sum.name.as_str(),
+                sum.qualified_name.as_str(),
+                sum.kind,
+            )) {
+                continue;
+            }
+            for d in summary_cache.definitions_for_summary(
+                db,
+                sum,
+                &r.file_path,
+                r.start_line,
+                r.end_line,
+            )? {
+                if !feature.entrypoints.is_empty() && symbol_definitions.len() >= limit {
+                    break;
+                }
+                if seen_sym.insert(symbol_dedup_key(&d)) {
+                    symbol_definitions.push(d);
+                }
             }
         }
     }
@@ -607,11 +937,7 @@ fn build_feature_bundle(
                 let mut definitions = db.symbols_for_file(&file.path)?;
                 crate::resolver::retain_definitions(&mut definitions, false);
                 for definition in definitions {
-                    if seen.insert((
-                        definition.file_path.clone(),
-                        definition.qualified_name.clone(),
-                        definition.line_start,
-                    )) {
+                    if seen.insert(symbol_dedup_key(&definition)) {
                         symbol_definitions.push(definition);
                         if symbol_definitions.len() >= limit {
                             break;
@@ -3081,6 +3407,7 @@ mod overlay_source_tests {
             is_test: false,
             signature: None,
             overloaded: false,
+            same_line_overload: false,
         };
         reader
             .install_structural_overlay(
@@ -3182,6 +3509,7 @@ mod context_export_tests {
             is_test: false,
             signature: None,
             overloaded: false,
+            same_line_overload: false,
         }
     }
 
@@ -3548,5 +3876,286 @@ mod context_export_tests {
 
         assert_eq!(found.qualified_name, "Database::open");
         assert_eq!(found.file_path, "src/db.rs");
+    }
+
+    #[test]
+    fn feature_bundle_keeps_same_line_macro_and_function_definitions() {
+        let db = Database::open_in_memory().unwrap();
+        let file_id = db
+            .upsert_file(&FileInfo {
+                path: "src/main.rs".to_string(),
+                language: Language::Rust,
+                content_hash: "h_main".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        let macro_def = Symbol {
+            name: "main".to_string(),
+            qualified_name: "main".to_string(),
+            kind: SymbolKind::Macro,
+            file_path: "src/main.rs".to_string(),
+            line_start: 1,
+            line_end: 1,
+            col_start: 0,
+            col_end: 25,
+            rationale: Vec::new(),
+            visibility: None,
+            signature: None,
+            is_test: false,
+            overloaded: false,
+            same_line_overload: false,
+        };
+        let fn_def = Symbol {
+            name: "main".to_string(),
+            qualified_name: "main".to_string(),
+            kind: SymbolKind::Function,
+            file_path: "src/main.rs".to_string(),
+            line_start: 1,
+            line_end: 1,
+            col_start: 26,
+            col_end: 38,
+            rationale: Vec::new(),
+            visibility: Some(codesage_protocol::Visibility::Public),
+            signature: None,
+            is_test: false,
+            overloaded: false,
+            same_line_overload: false,
+        };
+        db.insert_symbols(file_id, &[macro_def, fn_def]).unwrap();
+        let feature = codesage_protocol::FeatureRecord {
+            feature_id: "feat_0123456789abcdef".to_string(),
+            title: "main".to_string(),
+            summary: String::new(),
+            kind: codesage_protocol::FeatureKind::CliCommand,
+            source: "test".to_string(),
+            confidence: codesage_protocol::FeatureConfidence::High,
+            entry_path: "src/main.rs".to_string(),
+            entry_symbol: Some("main".to_string()),
+            entrypoints: Vec::new(),
+            entry_route: None,
+            entry_command: None,
+            test_command: None,
+            language: Language::Rust,
+            tags: Vec::new(),
+            trust_boundaries: Vec::new(),
+            files: vec![codesage_protocol::FeatureFileRef {
+                path: "src/main.rs".to_string(),
+                role: codesage_protocol::FeatureFileRole::Entry,
+                reason: None,
+            }],
+        };
+        db.upsert_feature(&feature).unwrap();
+
+        let bundle = feature_bundle(&db, "feat_0123456789abcdef", false, false, 10).unwrap();
+        assert!(bundle.found);
+        assert_eq!(
+            bundle.symbol_definitions.len(),
+            2,
+            "same-line macro and function must both be kept: {:?}",
+            bundle.symbol_definitions
+        );
+        let kinds: Vec<SymbolKind> = bundle.symbol_definitions.iter().map(|s| s.kind).collect();
+        assert!(kinds.contains(&SymbolKind::Macro));
+        assert!(kinds.contains(&SymbolKind::Function));
+        assert!(
+            bundle
+                .symbol_definitions
+                .iter()
+                .all(|s| s.try_handle().is_none()),
+            "colliding @1 handles must be omitted: {:?}",
+            bundle.symbol_definitions
+        );
+
+        // Same-line C++ overloads discovered through an owned chunk must also
+        // both survive in `symbol_definitions` when `entry_symbol` is absent.
+        let cpp_db = Database::open_in_memory().unwrap();
+        let cpp_file = cpp_db
+            .upsert_file(&FileInfo {
+                path: "src/overloads.cpp".to_string(),
+                language: Language::Cpp,
+                content_hash: "h_cpp_ov".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        let ov1 = Symbol {
+            name: "dup".to_string(),
+            qualified_name: "dup".to_string(),
+            kind: SymbolKind::Function,
+            file_path: "src/overloads.cpp".to_string(),
+            line_start: 1,
+            line_end: 1,
+            col_start: 0,
+            col_end: 13,
+            rationale: Vec::new(),
+            visibility: None,
+            signature: None,
+            is_test: false,
+            overloaded: false,
+            same_line_overload: false,
+        };
+        let ov2 = Symbol {
+            col_start: 14,
+            col_end: 30,
+            ..ov1.clone()
+        };
+        cpp_db.insert_symbols(cpp_file, &[ov1, ov2]).unwrap();
+        let emb = vec![0.1f32; codesage_storage::db::DEFAULT_EMBEDDING_DIM];
+        cpp_db
+            .insert_chunks(
+                "src/overloads.cpp",
+                "cpp",
+                &[("void dup() {} void dup(int) {}", 1, 1, emb.as_slice())],
+            )
+            .unwrap();
+        let cpp_feature = codesage_protocol::FeatureRecord {
+            feature_id: "feat_abcdef0123456789".to_string(),
+            title: "overloads".to_string(),
+            summary: String::new(),
+            kind: codesage_protocol::FeatureKind::Library,
+            source: "test".to_string(),
+            confidence: codesage_protocol::FeatureConfidence::High,
+            entry_path: "src/overloads.cpp".to_string(),
+            entry_symbol: None,
+            entrypoints: Vec::new(),
+            entry_route: None,
+            entry_command: None,
+            test_command: None,
+            language: Language::Cpp,
+            tags: Vec::new(),
+            trust_boundaries: Vec::new(),
+            files: vec![codesage_protocol::FeatureFileRef {
+                path: "src/overloads.cpp".to_string(),
+                role: codesage_protocol::FeatureFileRole::Owned,
+                reason: None,
+            }],
+        };
+        cpp_db.upsert_feature(&cpp_feature).unwrap();
+
+        let cpp_bundle =
+            feature_bundle(&cpp_db, "feat_abcdef0123456789", false, false, 10).unwrap();
+        assert!(cpp_bundle.found);
+        assert_eq!(cpp_bundle.primary.len(), 1);
+        assert_eq!(
+            cpp_bundle.symbol_definitions.len(),
+            2,
+            "chunk-discovered same-line C++ overloads must both survive: {:?}",
+            cpp_bundle.symbol_definitions
+        );
+        let cols: Vec<u32> = cpp_bundle
+            .symbol_definitions
+            .iter()
+            .map(|s| s.col_start)
+            .collect();
+        assert!(cols.contains(&0) && cols.contains(&14), "{cols:?}");
+    }
+
+    #[test]
+    fn summary_interval_tree_prunes_nested_non_overlapping_intervals_in_log_time() {
+        let mut syms = Vec::with_capacity(10_001);
+        let mut outer = symbol("dup", "dup", "src/nested.cpp");
+        outer.line_start = 1;
+        outer.line_end = 100_000;
+        syms.push(outer);
+        for i in 1..=10_000u32 {
+            let mut short = symbol("dup", "dup", "src/nested.cpp");
+            short.line_start = i * 10;
+            short.line_end = i * 10;
+            syms.push(short);
+        }
+        let tree = IntervalTree::new(syms);
+        let (hits, visited) = tree.query_overlapping_with_count(99_995, 99_996);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].line_start, hits[0].line_end), (1, 100_000));
+        assert!(
+            visited < 64,
+            "centered interval tree must visit O(log N + k) nodes for 1 hit, visited {visited}"
+        );
+
+        // Spread-out multi-hit query (512 hits across 262,144 intervals):
+        // must stay strictly O(log N + k), avoiding Theta(k log(N/k)) visits.
+        let n = 262_144u32;
+        let stride = n / 512;
+        let mut sparse = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let mut s = symbol("dup", "dup", "src/sparse.cpp");
+            s.line_start = i * 2 + 1;
+            s.line_end = if i % stride == 0 { n * 3 } else { i * 2 + 1 };
+            sparse.push(s);
+        }
+        let sparse_tree = IntervalTree::new(sparse);
+        let (sparse_hits, sparse_visited) =
+            sparse_tree.query_overlapping_with_count(n * 2 + 10, n * 2 + 20);
+        assert_eq!(sparse_hits.len(), 512);
+        assert!(
+            sparse_visited < 128,
+            "centered interval tree must visit O(log N + k) nodes for 512 sparse hits, visited {sparse_visited}"
+        );
+        // Range spanning 512 disjoint short intervals exercises split + left/right
+        // suffixes + report_all, still visiting O(log N + k) nodes in total.
+        let (range_hits, range_visited) = sparse_tree.query_overlapping_with_count(1, 1024);
+        assert_eq!(range_hits.len(), 512);
+        assert!(
+            range_visited <= 2 * range_hits.len() + 128,
+            "range query must visit O(log N + k) nodes, visited {range_visited}"
+        );
+
+        // Reversed stored spans (`line_start > line_end`) must not cause
+        // unbounded recursion during tree construction or querying.
+        let mut reversed = symbol("dup", "dup", "src/corrupt.cpp");
+        reversed.line_start = 2;
+        reversed.line_end = 1;
+        let singleton_bad = IntervalTree::new(vec![reversed.clone()]);
+        assert!(singleton_bad.query_overlapping(1, 5).is_empty());
+
+        let mut valid = symbol("dup", "dup", "src/corrupt.cpp");
+        valid.line_start = 3;
+        valid.line_end = 4;
+        let mixed = IntervalTree::new(vec![reversed.clone(), valid.clone()]);
+        let mixed_hits = mixed.query_overlapping(1, 5);
+        assert_eq!(mixed_hits.len(), 1);
+        assert_eq!((mixed_hits[0].line_start, mixed_hits[0].line_end), (3, 4));
+
+        // End-to-end check: a 1..2 chunk in a file containing reversed (2, 1)
+        // and non-overlapping (3, 4) rows must neither annotate (2, 1) nor fall
+        // back to emitting (2, 1) or (3, 4) through SummaryDefinitionCache.
+        let db = Database::open_in_memory().unwrap();
+        let file_id = db
+            .upsert_file(&FileInfo {
+                path: "src/corrupt.cpp".to_string(),
+                language: Language::Cpp,
+                content_hash: "h_corrupt".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        db.insert_symbols(file_id, &[reversed, valid]).unwrap();
+        let mut results = vec![SearchResult {
+            trace: None,
+            file_path: "src/corrupt.cpp".to_string(),
+            language: Language::Cpp,
+            content: "void dup() {}".to_string(),
+            start_line: 1,
+            end_line: 2,
+            score: 1.0,
+            symbols: Vec::new(),
+        }];
+        annotate_with_symbols(&db, &mut results).unwrap();
+        assert!(
+            results[0].symbols.is_empty(),
+            "reversed (2, 1) span must not annotate chunk 1..2: {:?}",
+            results[0].symbols
+        );
+        let summary = SymbolSummary {
+            name: "dup".to_string(),
+            qualified_name: "dup".to_string(),
+            kind: SymbolKind::Function,
+        };
+        let mut cache = SummaryDefinitionCache::default();
+        let defs = cache
+            .definitions_for_summary(&db, &summary, "src/corrupt.cpp", 1, 2)
+            .unwrap();
+        assert!(
+            defs.is_empty(),
+            "chunk 1..2 must not fall back to reversed (2, 1) or non-overlapping (3, 4): {defs:?}"
+        );
     }
 }

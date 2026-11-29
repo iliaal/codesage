@@ -1749,6 +1749,7 @@ SUMMARY: AddressSanitizer: heap-use-after-free /home/u/proj/src/parse.c:123:12 i
             is_test: false,
             signature: None,
             overloaded: false,
+            same_line_overload: false,
         }
     }
 

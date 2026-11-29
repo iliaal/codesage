@@ -32,6 +32,17 @@ const REF_IS_TEST_SQL: &str = "(f.is_test <> 0 OR COALESCE( \
         WHERE s.file_id = r.from_file_id AND s.qualified_name = r.from_symbol), \
      0) <> 0)";
 
+// Projecting `visibility` in the first branch prevents SQLite from choosing a
+// full-file covering scan on `uq_symbols_identity(file_id=?)` over the
+// two-column seek on `idx_symbols_file_qualified(file_id, qualified_name)`.
+const OVERLOAD_LINE_COUNT_SQL: &str = "SELECT line_start, COUNT(*), MAX(visibility) FROM (
+     SELECT line_start, visibility FROM symbols
+     WHERE file_id = ?1 AND qualified_name = ?2 AND ?2 != ''
+     UNION ALL
+     SELECT line_start, NULL AS visibility FROM symbols
+     WHERE file_id = ?1 AND qualified_name = '' AND name = ?2
+ ) GROUP BY line_start";
+
 /// `refs.lazy` value for a [`Reference::type_checking`] row. Every reader that
 /// only asks whether a row is lazy tests `lazy <> 0` or `MIN(lazy) = 0`.
 pub(crate) const LAZY_TYPE_CHECKING: i64 = 2;
@@ -273,6 +284,7 @@ fn row_to_symbol(row: &rusqlite::Row<'_>) -> rusqlite::Result<Symbol> {
         signature,
         is_test: is_test != 0,
         overloaded: false,
+        same_line_overload: false,
     })
 }
 
@@ -918,19 +930,72 @@ impl Database {
         name: &str,
         kind: Option<SymbolKind>,
     ) -> Result<Vec<Symbol>> {
+        let _snapshot = self.read_snapshot()?;
         let signature = self.symbol_signature_projection()?;
-        let sql = format!("SELECT s.name, s.qualified_name, s.kind, f.path, s.line_start, s.line_end, s.col_start, s.col_end, s.rationale, s.visibility, s.is_test, {signature}
-              FROM symbols s JOIN files f ON s.file_id = f.id
-              WHERE {condition}");
+        let sql = format!(
+            "SELECT s.name, s.qualified_name, s.kind, f.path,
+                    s.line_start, s.line_end, s.col_start, s.col_end,
+                    s.rationale, s.visibility, s.is_test, {signature}, s.file_id
+             FROM symbols s JOIN files f ON s.file_id = f.id
+             WHERE {condition}"
+        );
 
         let mut stmt = self.conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map(params![name], row_to_symbol)?;
+        let rows = stmt.query_map(params![name], |row| {
+            Ok((row.get::<_, i64>(15)?, row_to_symbol(row)?))
+        })?;
 
-        let mut symbols: Vec<Symbol> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        // Mark before the kind filter: the sibling set must be complete.
-        mark_overloads(&mut symbols);
-        if let Some(k) = kind {
-            symbols.retain(|s| s.kind == k);
+        let matched: Vec<(i64, Symbol)> = rows
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, sym)| kind.is_none_or(|k| sym.kind == k))
+            .collect();
+        if matched.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Derive `overloaded` and `same_line_overload` from the full file using
+        // index-covered seeks on `(file_id, qualified_name)` once per unique
+        // `(file_id, effective_qualified)` pair (avoiding quadratic scans and
+        // catching siblings whose `name` differs from `qualified_name`, such as
+        // C `ZEND_FRAMELESS_FUNCTION` `zflf_foo_0` colliding with `struct zflf_foo_0`).
+        let mut counts_by_key: HashMap<(i64, String), (i64, HashMap<u32, i64>)> = HashMap::new();
+        let mut count_stmt = self.conn.prepare_cached(OVERLOAD_LINE_COUNT_SQL)?;
+        for (file_id, sym) in &matched {
+            let effective_qual = if sym.qualified_name.is_empty() {
+                sym.name.as_str()
+            } else {
+                sym.qualified_name.as_str()
+            };
+            let key = (*file_id, effective_qual.to_string());
+            if let std::collections::hash_map::Entry::Vacant(entry) = counts_by_key.entry(key) {
+                let mut total = 0i64;
+                let mut by_line = HashMap::new();
+                let mut line_rows = count_stmt.query(params![*file_id, effective_qual])?;
+                while let Some(line_row) = line_rows.next()? {
+                    let line: u32 = line_row.get(0)?;
+                    let cnt: i64 = line_row.get(1)?;
+                    total += cnt;
+                    by_line.insert(line, cnt);
+                }
+                entry.insert((total, by_line));
+            }
+        }
+
+        let mut symbols = Vec::with_capacity(matched.len());
+        for (file_id, mut sym) in matched {
+            let effective_qual = if sym.qualified_name.is_empty() {
+                sym.name.as_str()
+            } else {
+                sym.qualified_name.as_str()
+            };
+            if let Some((total, by_line)) =
+                counts_by_key.get(&(file_id, effective_qual.to_string()))
+            {
+                sym.overloaded = *total > 1;
+                sym.same_line_overload = by_line.get(&sym.line_start).copied().unwrap_or(0) > 1;
+            }
+            symbols.push(sym);
         }
         Ok(symbols)
     }
@@ -2726,5 +2791,126 @@ mod tests {
         let loaded = db.load_feature("owned").unwrap().expect("head remains");
         assert_eq!(loaded.files.len(), 1);
         assert_eq!(loaded.files[0].path, "src/entry.rs");
+    }
+
+    #[test]
+    fn symbols_where_overload_count_uses_file_qualified_index() {
+        let db = Database::open_in_memory().unwrap();
+        let explain_sql = format!("EXPLAIN QUERY PLAN {}", super::OVERLOAD_LINE_COUNT_SQL);
+        let mut stmt = db.conn.prepare(&explain_sql).unwrap();
+        let plans: Vec<String> = stmt
+            .query_map(rusqlite::params![1i64, "zflf_foo_0"], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let qualified_seeks = plans
+            .iter()
+            .filter(|detail| {
+                (detail.contains("idx_symbols_file_qualified")
+                    && detail.contains("file_id=? AND qualified_name=?"))
+                    || (detail.contains("uq_symbols_identity")
+                        && detail.contains("file_id=? AND name=? AND qualified_name=?"))
+            })
+            .count();
+        let has_file_only_scan = plans
+            .iter()
+            .any(|detail| detail.ends_with("(file_id=?)") || detail.contains("SCAN symbols"));
+        assert!(
+            qualified_seeks == 2 && !has_file_only_scan,
+            "both branches must seek by (file_id, qualified_name[/name]) without scanning a whole file: {plans:?}"
+        );
+    }
+
+    #[test]
+    fn symbols_where_holds_read_snapshot_across_overload_count() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use codesage_protocol::{FileInfo, Language, Symbol, SymbolKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let writer = Database::open(&path).unwrap();
+        let file_id = writer
+            .upsert_file(&FileInfo {
+                path: "src/overloads.rs".to_string(),
+                language: Language::Rust,
+                content_hash: "h_snap".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        let make = |line: u32| Symbol {
+            name: "dup".to_string(),
+            qualified_name: "dup".to_string(),
+            kind: SymbolKind::Function,
+            file_path: "src/overloads.rs".to_string(),
+            line_start: line,
+            line_end: line + 1,
+            col_start: 0,
+            col_end: 10,
+            signature: None,
+            is_test: false,
+            visibility: None,
+            overloaded: false,
+            same_line_overload: false,
+            rationale: Vec::new(),
+        };
+        writer
+            .insert_symbols(file_id, &[make(1), make(10)])
+            .unwrap();
+
+        let mut reader = Database::open_read_only(&path).unwrap();
+        let deleted = Arc::new(AtomicBool::new(false));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let deleted_cb = Arc::clone(&deleted);
+        let ticks_cb = Arc::clone(&ticks);
+        let path_cb = path.clone();
+        reader
+            .conn
+            .progress_handler(
+                10,
+                Some(move || {
+                    // Fire after the initial read mark is established so a
+                    // snapshot-less `symbols_where` would still read both rows
+                    // while its follow-up overload count sees only the survivor.
+                    if ticks_cb.fetch_add(1, Ordering::SeqCst) >= 2
+                        && !deleted_cb.swap(true, Ordering::SeqCst)
+                    {
+                        let mutator = Database::open(&path_cb).unwrap();
+                        mutator
+                            .conn
+                            .execute("DELETE FROM symbols WHERE line_start = 10", [])
+                            .unwrap();
+                    }
+                    false
+                }),
+            )
+            .unwrap();
+
+        let found = reader.find_symbols("dup", None).unwrap();
+        assert!(deleted.load(Ordering::SeqCst), "race hook must have fired");
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found.iter().all(|s| s.overloaded && !s.same_line_overload),
+            "pinned snapshot must preserve overload flags despite concurrent deletion: {found:?}"
+        );
+        let handles: Vec<String> = found
+            .iter()
+            .map(|s| s.try_handle().expect("valid @line handle").to_string())
+            .collect();
+        assert_eq!(
+            handles,
+            vec![
+                "sym:src/overloads.rs#dup@1".to_string(),
+                "sym:src/overloads.rs#dup@10".to_string(),
+            ]
+        );
+
+        // Once the snapshot ends, a fresh lookup sees only the surviving row.
+        let after = reader.find_symbols("dup", None).unwrap();
+        assert_eq!(after.len(), 1);
+        assert!(!after[0].overloaded);
     }
 }

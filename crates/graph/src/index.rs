@@ -753,11 +753,32 @@ pub fn index_files(
 ) -> Result<IndexStats> {
     let mut stats = IndexStats::default();
 
-    if files.is_empty() {
+    let mut normalized_files: Vec<FileInfo> = Vec::with_capacity(files.len());
+    let mut seen_paths: HashSet<String> = HashSet::with_capacity(files.len());
+    for file in files {
+        let Some(normalized) =
+            codesage_protocol::Handle::normalize_relative_path(Path::new(&file.path))
+        else {
+            tracing::warn!(
+                path = %file.path.escape_debug(),
+                "skipping unsupported path in index_files"
+            );
+            continue;
+        };
+        if seen_paths.insert(normalized.clone()) {
+            normalized_files.push(FileInfo {
+                path: normalized,
+                ..file.clone()
+            });
+        }
+    }
+    let mut file_refs: Vec<&FileInfo> = normalized_files.iter().collect();
+
+    if file_refs.is_empty() {
         return Ok(stats);
     }
     let known_paths: HashSet<_> = db.all_file_paths()?.into_iter().collect();
-    if files.iter().any(|file| {
+    if file_refs.iter().any(|file| {
         codesage_parser::header::is_cpp_evidence(Path::new(&file.path))
             || (file.path.ends_with(".h") && !known_paths.contains(&file.path))
     }) {
@@ -765,18 +786,17 @@ pub fn index_files(
     }
 
     if verbose {
-        tracing::info!(count = files.len(), "indexing specific files");
+        tracing::info!(count = file_refs.len(), "indexing specific files");
     }
 
-    let mut file_refs: Vec<&FileInfo> = files.iter().collect();
-    let java_changed = files.iter().any(|file| file.language == Language::Java);
+    let java_changed = file_refs.iter().any(|file| file.language == Language::Java);
     let java_paths: Vec<_> = if java_changed {
         db.all_files_with_id_and_language()?
             .into_iter()
             .filter(|(_, _, language)| *language == Language::Java)
             .map(|(_, path, _)| path)
             .chain(
-                files
+                file_refs
                     .iter()
                     .filter(|file| file.language == Language::Java)
                     .map(|file| file.path.clone()),
@@ -804,7 +824,11 @@ pub fn index_files(
     parse_and_write(root, db, &file_refs, &mut stats, &java_context, false)?;
     // Only JS/TS rows and files feed the alias mappings; a pass over other
     // languages keeps them unless an earlier pass left them stale.
-    if refresh_js_path_configs_for(root, db, files)? || js_touched || db.js_aliases_stale()? {
+    let valid_owned: Vec<FileInfo> = file_refs.iter().map(|f| (*f).clone()).collect();
+    if refresh_js_path_configs_for(root, db, &valid_owned)?
+        || js_touched
+        || db.js_aliases_stale()?
+    {
         refresh_js_import_mappings(db)?;
     }
     if let Some(error) = context_error {
@@ -1494,6 +1518,7 @@ mod tests {
                 is_test: false,
                 signature: None,
                 overloaded: false,
+                same_line_overload: false,
             }],
         )
         .unwrap();
@@ -1908,6 +1933,55 @@ mod tests {
             db.symbols_for_file("b.c").unwrap().len(),
             1,
             "an incremental pass never saw the whole table and keeps the old rows"
+        );
+    }
+
+    #[test]
+    fn index_files_skips_unsupported_handle_paths_without_inserting_or_failing() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/good.rs"), "pub fn good() {}\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::write(root.path().join("src/a\\b.rs"), "pub fn bad_bs() {}\n").unwrap();
+            std::fs::write(root.path().join("src/a\nb.rs"), "pub fn bad_nl() {}\n").unwrap();
+        }
+        let files = vec![
+            FileInfo {
+                path: "./src/good.rs".to_string(),
+                language: Language::Rust,
+                content_hash: "h1".to_string(),
+                is_test: false,
+            },
+            FileInfo {
+                path: "src/a\\b.rs".to_string(),
+                language: Language::Rust,
+                content_hash: "h2".to_string(),
+                is_test: false,
+            },
+            FileInfo {
+                path: "src/a\nb.rs".to_string(),
+                language: Language::Rust,
+                content_hash: "h3".to_string(),
+                is_test: false,
+            },
+            FileInfo {
+                path: "../escape.rs".to_string(),
+                language: Language::Rust,
+                content_hash: "h4".to_string(),
+                is_test: false,
+            },
+        ];
+
+        let stats = index_files(root.path(), &db, &files, false).unwrap();
+        assert_eq!(stats.files_indexed, 1);
+        assert_eq!(stats.files_failed, 0);
+        assert!(stats.failed_paths.is_empty());
+        assert_eq!(
+            db.all_file_paths().unwrap(),
+            vec!["src/good.rs".to_string()],
+            "./src/good.rs must normalize and index as src/good.rs while invalid paths are skipped"
         );
     }
 }

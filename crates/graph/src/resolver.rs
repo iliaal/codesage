@@ -26,7 +26,7 @@
 //! wrong as a union return [`TargetError::Ambiguous`] with the candidates'
 //! handles. Nothing bails with prose.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use codesage_protocol::{
@@ -236,14 +236,30 @@ impl TargetError {
         }
     }
 
-    /// Every candidate handle, in resolution order.
+    /// Every candidate's valid handle, in resolution order. For ambiguous
+    /// targets, handles that collide across multiple candidates (such as
+    /// same-line overloads sharing `@line`) are omitted because retrying with
+    /// them cannot disambiguate.
     pub fn handles(&self) -> Vec<String> {
         match self {
-            Self::Ambiguous { candidates, .. }
-            | Self::NotFound {
-                nearest: candidates,
-                ..
-            } => candidates.iter().map(|c| c.handle.clone()).collect(),
+            Self::Ambiguous { candidates, .. } => {
+                let mut counts: HashMap<&str, usize> = HashMap::with_capacity(candidates.len());
+                for c in candidates {
+                    if Handle::parse(&c.handle).is_some() {
+                        *counts.entry(c.handle.as_str()).or_insert(0) += 1;
+                    }
+                }
+                candidates
+                    .iter()
+                    .filter(|c| counts.get(c.handle.as_str()).copied() == Some(1))
+                    .map(|c| c.handle.clone())
+                    .collect()
+            }
+            Self::NotFound { nearest, .. } => nearest
+                .iter()
+                .filter(|c| Handle::parse(&c.handle).is_some())
+                .map(|c| c.handle.clone())
+                .collect(),
             Self::Unsupported { .. } => Vec::new(),
         }
     }
@@ -275,28 +291,50 @@ impl std::fmt::Display for TargetError {
         match self {
             Self::Ambiguous {
                 input,
-                candidates,
                 candidates_total,
                 overloads,
+                ..
             } => {
                 write!(
                     f,
                     "ambiguous target '{input}': {candidates_total} definitions"
                 )?;
+                let usable = self.handles();
                 if *overloads > 0 {
-                    write!(
-                        f,
-                        " ({overloads} of them are same-file overloads, addressed by @line)"
-                    )?;
+                    let usable_line_handles = usable
+                        .iter()
+                        .filter(|h| {
+                            matches!(Handle::parse(h), Some(Handle::Symbol { line: Some(_), .. }))
+                        })
+                        .count();
+                    if usable_line_handles == *overloads {
+                        write!(
+                            f,
+                            " ({overloads} of them are same-file overloads, addressed by @line)"
+                        )?;
+                    } else if usable_line_handles > 0 {
+                        write!(
+                            f,
+                            " ({overloads} of them are same-file overloads; {usable_line_handles} returned with @line handles)"
+                        )?;
+                    } else {
+                        write!(
+                            f,
+                            " ({overloads} of them are same-file overloads; no returned candidates carry usable @line handles)"
+                        )?;
+                    }
                 }
-                write!(f, " — retry with one handle: {}", sample(candidates))
-            }
-            Self::NotFound { input, nearest } => {
-                write!(f, "no indexed target named '{input}'")?;
-                if nearest.is_empty() {
-                    Ok(())
+                if let Some(shown) = sample_handles(&usable) {
+                    write!(f, " — retry with one handle: {shown}")
                 } else {
-                    write!(f, " — nearest: {}", sample(nearest))
+                    Ok(())
+                }
+            }
+            Self::NotFound { input, .. } => {
+                write!(f, "no indexed target named '{input}'")?;
+                match sample_handles(&self.handles()) {
+                    None => Ok(()),
+                    Some(shown) => write!(f, " — nearest: {shown}"),
                 }
             }
             Self::Unsupported {
@@ -314,18 +352,21 @@ impl std::fmt::Display for TargetError {
 
 impl std::error::Error for TargetError {}
 
-fn sample(candidates: &[ResolvedTarget]) -> String {
+fn sample_handles(valid: &[String]) -> Option<String> {
     const SHOWN: usize = 5;
-    let shown = candidates
+    if valid.is_empty() {
+        return None;
+    }
+    let shown = valid
         .iter()
         .take(SHOWN)
-        .map(|c| c.handle.as_str())
+        .map(String::as_str)
         .collect::<Vec<_>>()
         .join(", ");
-    if candidates.len() > SHOWN {
-        format!("{shown}, +{} more", candidates.len() - SHOWN)
+    if valid.len() > SHOWN {
+        Some(format!("{shown}, +{} more", valid.len() - SHOWN))
     } else {
-        shown
+        Some(shown)
     }
 }
 
@@ -357,12 +398,14 @@ pub(crate) fn resolve_symbols(
     input: &str,
     opts: ResolveOptions,
 ) -> Result<(TargetResolution, Vec<Symbol>)> {
+    // Parse handles before trimming so paths with trailing spaces (e.g. `dir:src/alpha `)
+    // remain distinct from `dir:src/alpha`.
+    if let Some(handle) = Handle::parse(input) {
+        return resolve_handle(db, input, handle, &opts);
+    }
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Ok((TargetResolution::text(trimmed), Vec::new()));
-    }
-    if let Some(handle) = Handle::parse(trimmed) {
-        return resolve_handle(db, trimmed, handle, &opts);
     }
     if opts.allows_features() {
         if let Some(route) = trimmed.strip_prefix("route:") {
@@ -380,8 +423,25 @@ pub(crate) fn resolve_symbols(
     }
     // Paths are stored without a leading `./`; the spelling a shell completes
     // to must still name the file.
+    let exact_path = strip_current_dir(input);
     let path_input = strip_current_dir(trimmed);
     if opts.allows_paths() {
+        if input != trimmed && db.file_id_for_path(exact_path)?.is_some() {
+            return Ok((
+                one(
+                    input,
+                    TargetKind::File,
+                    file_candidate(exact_path, ResolveVia::Exact),
+                ),
+                Vec::new(),
+            ));
+        }
+        if input != trimmed
+            && let Some((path, line)) = split_path_line(exact_path.trim_end())
+            && db.file_id_for_path(path)?.is_some()
+        {
+            return resolve_path_line(db, input, path, line, &opts);
+        }
         if db.file_id_for_path(path_input)?.is_some() {
             return Ok((
                 one(
@@ -709,7 +769,7 @@ fn narrow_by_imports(
     };
     Ok(symbols
         .iter()
-        .any(|s| identity(s) == identity(only))
+        .any(|s| exact_identity(s) == exact_identity(only))
         .then(|| only.clone()))
 }
 
@@ -723,6 +783,31 @@ fn narrow_by_imports(
 /// only its trailing name segment did. `qualified` would put the lead at
 /// confidence 1.0 and let a stale handle silently answer for a definition it
 /// never named.
+/// Retain only entries whose storage-verified `try_handle()` is non-empty and
+/// unique within `items`, dropping unparseable legacy paths and same-line
+/// overloads (`same_line_overload == true`) without re-hydrating files.
+fn retain_unique_handles<T>(items: Vec<T>, symbol_of: impl Fn(&T) -> &Symbol) -> Vec<T> {
+    let handles: Vec<Option<String>> = items
+        .iter()
+        .map(|item| symbol_of(item).try_handle().map(|h| h.to_string()))
+        .collect();
+    let mut counts: HashMap<&str, usize> = HashMap::with_capacity(handles.len());
+    for handle in handles.iter().flatten() {
+        *counts.entry(handle.as_str()).or_insert(0) += 1;
+    }
+    let mut kept = Vec::with_capacity(items.len());
+    for (item, handle) in items.into_iter().zip(handles.iter()) {
+        let Some(h) = handle.as_deref() else {
+            continue;
+        };
+        if counts.get(h).copied() != Some(1) {
+            continue;
+        }
+        kept.push(item);
+    }
+    kept
+}
+
 fn moved_definition(
     db: &Database,
     input: &str,
@@ -730,9 +815,12 @@ fn moved_definition(
     opts: &ResolveOptions,
 ) -> Result<Option<(TargetResolution, Vec<Symbol>)>> {
     let mut symbols = db.find_symbols(qualified, None)?;
-    // A lead is a suggestion, so module declarations stay out of it even
-    // though an exact handle may name one.
+    // A lead is a suggestion, so module declarations, unparseable legacy paths,
+    // and same-line overloads sharing an identical `@line` handle (including
+    // collisions against filtered-out siblings such as `mod dual;`) stay out
+    // before checking fallback tiers.
     opts.retain(&mut symbols);
+    let mut symbols = retain_unique_handles(symbols, |sym| sym);
     if symbols.is_empty() {
         return Ok(
             nearest_symbols(db, qualified, opts)?.map(|(mut resolution, symbols)| {
@@ -743,13 +831,12 @@ fn moved_definition(
     }
     sort_definitions(&mut symbols);
     let total = symbols.len();
-    let resolution = TargetResolution::new(
-        input,
-        TargetKind::Symbol,
-        candidates(&symbols, ResolveVia::Suffix, opts.limit),
-        total,
-        0,
-    );
+    let resolved: Vec<ResolvedTarget> = symbols
+        .iter()
+        .take(opts.limit)
+        .map(|sym| candidate_of(sym, ResolveVia::Suffix))
+        .collect();
+    let resolution = TargetResolution::new(input, TargetKind::Symbol, resolved, total, 0);
     Ok(Some((resolution, symbols)))
 }
 
@@ -760,27 +847,30 @@ fn nearest_symbols(
     input: &str,
     opts: &ResolveOptions,
 ) -> Result<Option<(TargetResolution, Vec<Symbol>)>> {
-    let mut seen: HashSet<(String, String, u32)> = HashSet::new();
+    let mut seen: HashSet<(String, String, u32, u32)> = HashSet::new();
     let mut found: Vec<(Symbol, ResolveVia)> = Vec::new();
     for variant in case_variants(input) {
         let mut symbols = db.find_symbols(&variant, None)?;
         opts.retain(&mut symbols);
         for sym in symbols {
-            if seen.insert(identity(&sym)) {
+            if seen.insert(exact_identity(&sym)) {
                 found.push((sym, ResolveVia::Casefold));
             }
         }
     }
+    let mut found = retain_unique_handles(found, |(sym, _)| sym);
     if found.is_empty()
         && let Some(tail) = last_segment(input)
     {
         let mut symbols = db.find_symbols(tail, None)?;
         opts.retain(&mut symbols);
+        let mut suffix_found = Vec::new();
         for sym in symbols {
-            if seen.insert(identity(&sym)) {
-                found.push((sym, ResolveVia::Suffix));
+            if seen.insert(exact_identity(&sym)) {
+                suffix_found.push((sym, ResolveVia::Suffix));
             }
         }
+        found = retain_unique_handles(suffix_found, |(sym, _)| sym);
     }
     if found.is_empty() {
         return Ok(None);
@@ -816,13 +906,15 @@ fn nearest_paths(
     let paths = db.all_file_paths()?;
     let suffix: Vec<&String> = paths
         .iter()
-        .filter(|p| path_suffix_matches(p, input, false))
+        .filter(|p| path_suffix_matches(p, input, false) && Handle::file(p.as_str()).is_some())
         .collect();
     let (matched, via) = if suffix.is_empty() {
         (
             paths
                 .iter()
-                .filter(|p| path_suffix_matches(p, input, true))
+                .filter(|p| {
+                    path_suffix_matches(p, input, true) && Handle::file(p.as_str()).is_some()
+                })
                 .collect::<Vec<_>>(),
             ResolveVia::Casefold,
         )
@@ -903,18 +995,19 @@ fn sort_definitions(symbols: &mut [Symbol]) {
     });
 }
 
-fn identity(sym: &Symbol) -> (String, String, u32) {
+fn exact_identity(sym: &Symbol) -> (String, String, u32, u32) {
     (
         sym.file_path.clone(),
         sym.qualified_name.clone(),
         sym.line_start,
+        sym.col_start,
     )
 }
 
 /// `path:line`, where `line` is all digits. A Windows drive letter or a
 /// `chunk:` range never reaches here: handles parse first and paths are
 /// repository-relative.
-fn split_path_line(input: &str) -> Option<(&str, u32)> {
+pub fn split_path_line(input: &str) -> Option<(&str, u32)> {
     let (path, digits) = input.rsplit_once(':')?;
     if path.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -927,11 +1020,39 @@ fn is_test_path(path: &str) -> bool {
 }
 
 fn candidates(symbols: &[Symbol], via: ResolveVia, limit: usize) -> Vec<ResolvedTarget> {
-    symbols
+    if symbols.len() <= 1 {
+        return symbols
+            .iter()
+            .take(limit)
+            .map(|sym| candidate_of(sym, via))
+            .collect();
+    }
+    // Apply the candidate cap only to usable, uniquely disambiguating handles so
+    // unparseable legacy paths or same-line overloads (marked by storage via
+    // `same_line_overload`, including filtered-out siblings such as `mod dual;`)
+    // never become dead-end retries or crowd out later usable remedies.
+    let handles: Vec<Option<String>> = symbols
         .iter()
-        .take(limit)
-        .map(|sym| candidate_of(sym, via))
-        .collect()
+        .map(|sym| sym.try_handle().map(|h| h.to_string()))
+        .collect();
+    let mut handle_counts: HashMap<&str, usize> = HashMap::with_capacity(handles.len());
+    for handle in handles.iter().flatten() {
+        *handle_counts.entry(handle.as_str()).or_insert(0) += 1;
+    }
+    let mut out = Vec::with_capacity(limit.min(symbols.len()));
+    for (sym, handle) in symbols.iter().zip(handles.iter()) {
+        if out.len() >= limit {
+            break;
+        }
+        let Some(h) = handle.as_deref() else {
+            continue;
+        };
+        if handle_counts.get(h).copied() != Some(1) {
+            continue;
+        }
+        out.push(candidate_of(sym, via));
+    }
+    out
 }
 
 /// `is_test` is the stored symbol flag, which reads 0 for rows indexed
@@ -939,7 +1060,7 @@ fn candidates(symbols: &[Symbol], via: ResolveVia, limit: usize) -> Vec<Resolved
 /// [`file_candidate`] derives the same flag from the path instead.
 fn candidate_of(sym: &Symbol, via: ResolveVia) -> ResolvedTarget {
     ResolvedTarget {
-        handle: sym.handle().to_string(),
+        handle: sym.try_handle().map(|h| h.to_string()).unwrap_or_default(),
         kind: sym.kind.as_str().to_string(),
         is_test: sym.is_test,
         path: Some(sym.file_path.clone()),
@@ -1473,5 +1594,710 @@ mod tests {
         assert_eq!(unknown.kind, TargetKind::Feature);
         assert!(unknown.resolved.is_empty());
         assert!(resolve(&db, "route:GET /nothing").resolved.is_empty());
+    }
+
+    #[test]
+    fn candidate_of_omits_unparseable_symbol_handles_on_wire() {
+        for bad_path in ["src/a\\b.rs", "src/a\nb.rs", "../escape.rs"] {
+            let sym = Symbol {
+                name: "bad_target".to_string(),
+                qualified_name: "bad_target".to_string(),
+                kind: SymbolKind::Function,
+                file_path: bad_path.to_string(),
+                line_start: 1,
+                line_end: 3,
+                col_start: 0,
+                col_end: 1,
+                signature: None,
+                visibility: None,
+                is_test: false,
+                overloaded: false,
+                same_line_overload: false,
+                rationale: Vec::new(),
+            };
+            let target = candidate_of(&sym, ResolveVia::Exact);
+            assert!(
+                target.handle.is_empty(),
+                "path {bad_path:?} must not produce a handle, got {:?}",
+                target.handle
+            );
+            let json = serde_json::to_value(&target).unwrap();
+            assert!(
+                json.get("handle").is_none(),
+                "unparseable symbol handle for {bad_path:?} must be omitted from ResolvedTarget wire JSON: {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn target_error_filters_unparseable_and_empty_handles() {
+        let legacy = ResolvedTarget {
+            handle: String::new(),
+            kind: "function".to_string(),
+            path: Some("src/a\\b.rs".to_string()),
+            line_start: Some(1),
+            line_end: Some(2),
+            is_test: false,
+            confidence: 1.0,
+            via: ResolveVia::Exact,
+        };
+        let malformed = ResolvedTarget {
+            handle: "sym:../escape.rs#bad".to_string(),
+            ..legacy.clone()
+        };
+        let valid = ResolvedTarget {
+            handle: "sym:src/ok.rs#good".to_string(),
+            path: Some("src/ok.rs".to_string()),
+            ..legacy.clone()
+        };
+
+        let mixed = TargetError::Ambiguous {
+            input: "good".to_string(),
+            candidates: vec![legacy.clone(), malformed.clone(), valid.clone()],
+            candidates_total: 3,
+            overloads: 0,
+        };
+        assert_eq!(mixed.handles(), vec!["sym:src/ok.rs#good".to_string()]);
+        let mixed_msg = mixed.to_string();
+        assert!(
+            mixed_msg.contains("retry with one handle: sym:src/ok.rs#good"),
+            "{mixed_msg}"
+        );
+        assert!(!mixed_msg.contains("handle: ,"), "{mixed_msg}");
+
+        let all_unusable = TargetError::Ambiguous {
+            input: "bad".to_string(),
+            candidates: vec![legacy.clone(), malformed.clone()],
+            candidates_total: 2,
+            overloads: 0,
+        };
+        assert!(all_unusable.handles().is_empty());
+        assert_eq!(
+            all_unusable.to_string(),
+            "ambiguous target 'bad': 2 definitions"
+        );
+
+        let not_found_unusable = TargetError::NotFound {
+            input: "bad".to_string(),
+            nearest: vec![legacy],
+        };
+        assert!(not_found_unusable.handles().is_empty());
+        assert_eq!(
+            not_found_unusable.to_string(),
+            "no indexed target named 'bad'"
+        );
+    }
+
+    #[test]
+    fn candidate_cap_applies_to_usable_handles_without_hiding_later_valid_definitions() {
+        let db = Database::open_in_memory().unwrap();
+        // Seed 10 legacy rows whose paths cannot form valid handles (sorted before `src/z_ok.rs`),
+        // plus an 11th valid definition. The default 10-candidate cap must still surface the 11th
+        // usable handle while preserving candidates_total = 11.
+        for idx in 0..DEFAULT_CANDIDATE_LIMIT {
+            let bad_path = format!("src/a_{idx:02}\\legacy.rs");
+            let file_id = db
+                .upsert_file(&codesage_protocol::FileInfo {
+                    path: bad_path.clone(),
+                    language: Language::Rust,
+                    content_hash: format!("h_{idx}"),
+                    is_test: false,
+                })
+                .unwrap();
+            db.insert_symbols(
+                file_id,
+                &[Symbol {
+                    name: "shared_fn".to_string(),
+                    qualified_name: "shared_fn".to_string(),
+                    kind: SymbolKind::Function,
+                    file_path: bad_path,
+                    line_start: 1,
+                    line_end: 2,
+                    col_start: 0,
+                    col_end: 0,
+                    signature: None,
+                    is_test: false,
+                    visibility: None,
+                    overloaded: false,
+                    same_line_overload: false,
+                    rationale: Vec::new(),
+                }],
+            )
+            .unwrap();
+        }
+        let ok_file = db
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "src/z_ok.rs".to_string(),
+                language: Language::Rust,
+                content_hash: "h_ok".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        db.insert_symbols(
+            ok_file,
+            &[Symbol {
+                name: "shared_fn".to_string(),
+                qualified_name: "shared_fn".to_string(),
+                kind: SymbolKind::Function,
+                file_path: "src/z_ok.rs".to_string(),
+                line_start: 10,
+                line_end: 15,
+                col_start: 0,
+                col_end: 0,
+                signature: None,
+                is_test: false,
+                visibility: None,
+                overloaded: false,
+                same_line_overload: false,
+                rationale: Vec::new(),
+            }],
+        )
+        .unwrap();
+
+        let res = resolve_target(&db, "shared_fn", ResolveOptions::default()).unwrap();
+        assert!(res.ambiguous);
+        assert_eq!(res.candidates_total, DEFAULT_CANDIDATE_LIMIT + 1);
+        assert_eq!(
+            res.handles(),
+            vec!["sym:src/z_ok.rs#shared_fn".to_string()],
+            "11th valid definition must not be hidden behind 10 earlier unparseable rows"
+        );
+        let err = TargetError::of(&res).expect("ambiguous resolution must produce TargetError");
+        assert_eq!(err.handles(), vec!["sym:src/z_ok.rs#shared_fn".to_string()]);
+    }
+
+    #[test]
+    fn dir_handle_with_trailing_space_does_not_collapse_onto_trimmed_directory() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_file(&codesage_protocol::FileInfo {
+            path: "src/alpha/lib.rs".to_string(),
+            language: Language::Rust,
+            content_hash: "h1".to_string(),
+            is_test: false,
+        })
+        .unwrap();
+
+        let exact = resolve_target(&db, "dir:src/alpha", ResolveOptions::default()).unwrap();
+        assert_eq!(
+            exact.sole().map(|c| c.handle.as_str()),
+            Some("dir:src/alpha")
+        );
+
+        let trailing_space =
+            resolve_target(&db, "dir:src/alpha ", ResolveOptions::default()).unwrap();
+        assert!(
+            trailing_space.resolved.is_empty(),
+            "dir:src/alpha  with trailing space must not resolve to distinct directory src/alpha: {trailing_space:?}"
+        );
+
+        db.upsert_file(&codesage_protocol::FileInfo {
+            path: "src/alpha /lib.rs".to_string(),
+            language: Language::Rust,
+            content_hash: "h2".to_string(),
+            is_test: false,
+        })
+        .unwrap();
+        let trailing_hit =
+            resolve_target(&db, "dir:src/alpha ", ResolveOptions::default()).unwrap();
+        assert_eq!(
+            trailing_hit.sole().map(|c| c.handle.as_str()),
+            Some("dir:src/alpha ")
+        );
+    }
+
+    #[test]
+    fn unusable_higher_tier_leads_fall_through_to_usable_lower_tier_matches() {
+        let db = Database::open_in_memory().unwrap();
+        let make_file = |path: &str, hash: &str| codesage_protocol::FileInfo {
+            path: path.to_string(),
+            language: Language::Rust,
+            content_hash: hash.to_string(),
+            is_test: false,
+        };
+        let make_sym = |path: &str, name: &str, qualified: &str| Symbol {
+            name: name.to_string(),
+            qualified_name: qualified.to_string(),
+            kind: SymbolKind::Function,
+            file_path: path.to_string(),
+            line_start: 1,
+            line_end: 5,
+            col_start: 0,
+            col_end: 0,
+            signature: None,
+            is_test: false,
+            visibility: None,
+            overloaded: false,
+            same_line_overload: false,
+            rationale: Vec::new(),
+        };
+
+        // 1. moved_definition: exact qualified name exists only on an unusable legacy path,
+        //    while a usable case-folded / tail match exists in a valid file.
+        let bad_sym_file = db
+            .upsert_file(&make_file("src/bad\\legacy.rs", "h1"))
+            .unwrap();
+        let ok_sym_file = db.upsert_file(&make_file("src/good.rs", "h2")).unwrap();
+        db.insert_symbols(
+            bad_sym_file,
+            &[
+                make_sym("src/bad\\legacy.rs", "run", "OldMod::run"),
+                make_sym("src/bad\\legacy.rs", "Widget", "widget::build"),
+            ],
+        )
+        .unwrap();
+        db.insert_symbols(
+            ok_sym_file,
+            &[
+                make_sym("src/good.rs", "run", "NewMod::run"),
+                make_sym("src/good.rs", "build", "RealWidget::build"),
+            ],
+        )
+        .unwrap();
+
+        let moved = resolve_target(
+            &db,
+            "sym:src/gone.rs#OldMod::run",
+            ResolveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            moved.handles(),
+            vec!["sym:src/good.rs#NewMod::run".to_string()],
+            "unusable moved_definition match must fall through to nearest_symbols: {moved:?}"
+        );
+
+        // 2. nearest_symbols: casefold tier matches only an unusable legacy path (`widget::build`),
+        //    so lookup must fall through to the usable last-segment (`build`) suffix match.
+        let sym_lead = resolve_target(&db, "Widget::build", ResolveOptions::default()).unwrap();
+        assert_eq!(
+            sym_lead.handles(),
+            vec!["sym:src/good.rs#RealWidget::build".to_string()],
+            "unusable casefold match must fall through to usable tail match: {sym_lead:?}"
+        );
+
+        // 3. nearest_paths: exact-case suffix matches only an unusable legacy path,
+        //    so lookup must fall through to the usable case-folded path match.
+        db.upsert_file(&make_file("src/bad\\dir/widget.rs", "h3"))
+            .unwrap();
+        db.upsert_file(&make_file("src/good/Widget.rs", "h4"))
+            .unwrap();
+        let path_lead = resolve_target(&db, "widget.rs", ResolveOptions::file()).unwrap();
+        assert_eq!(
+            path_lead.handles(),
+            vec!["file:src/good/Widget.rs".to_string()],
+            "unusable exact-case path suffix must fall through to usable case-folded match: {path_lead:?}"
+        );
+    }
+
+    #[test]
+    fn path_line_checks_untrimmed_leading_space_path_before_trimmed_fallback() {
+        let db = Database::open_in_memory().unwrap();
+        let make_file = |path: &str, hash: &str| codesage_protocol::FileInfo {
+            path: path.to_string(),
+            language: Language::Rust,
+            content_hash: hash.to_string(),
+            is_test: false,
+        };
+        let plain_id = db.upsert_file(&make_file("lib.rs", "h1")).unwrap();
+        let spaced_id = db.upsert_file(&make_file(" lib.rs", "h2")).unwrap();
+        let make_sym = |path: &str, name: &str| Symbol {
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            kind: SymbolKind::Function,
+            file_path: path.to_string(),
+            line_start: 1,
+            line_end: 5,
+            col_start: 0,
+            col_end: 0,
+            signature: None,
+            is_test: false,
+            visibility: None,
+            overloaded: false,
+            same_line_overload: false,
+            rationale: Vec::new(),
+        };
+        db.insert_symbols(plain_id, &[make_sym("lib.rs", "plain_fn")])
+            .unwrap();
+        db.insert_symbols(spaced_id, &[make_sym(" lib.rs", "spaced_fn")])
+            .unwrap();
+
+        let spaced_res = resolve_target(&db, " lib.rs:1", ResolveOptions::default()).unwrap();
+        assert_eq!(
+            spaced_res.sole().and_then(|c| c.path.as_deref()),
+            Some(" lib.rs"),
+            "path:line with leading space must resolve indexed ' lib.rs' before trimmed 'lib.rs': {spaced_res:?}"
+        );
+        assert_eq!(
+            spaced_res.sole().map(|c| c.handle.as_str()),
+            Some("sym: lib.rs#spaced_fn")
+        );
+
+        let plain_res = resolve_target(&db, "lib.rs:1", ResolveOptions::default()).unwrap();
+        assert_eq!(
+            plain_res.sole().and_then(|c| c.path.as_deref()),
+            Some("lib.rs")
+        );
+        assert_eq!(
+            plain_res.sole().map(|c| c.handle.as_str()),
+            Some("sym:lib.rs#plain_fn")
+        );
+    }
+
+    #[test]
+    fn same_line_overloads_omit_duplicate_line_handles_from_ambiguous_candidates() {
+        let db = Database::open_in_memory().unwrap();
+        let file_id = db
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "src/overloads.cpp".to_string(),
+                language: codesage_protocol::Language::Cpp,
+                content_hash: "h_overloads".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        let make_sym = |name: &str, line: u32, col: u32| Symbol {
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            kind: SymbolKind::Function,
+            file_path: "src/overloads.cpp".to_string(),
+            line_start: line,
+            line_end: line,
+            col_start: col,
+            col_end: col + 10,
+            signature: None,
+            is_test: false,
+            visibility: None,
+            overloaded: true,
+            same_line_overload: false,
+            rationale: Vec::new(),
+        };
+        db.insert_symbols(
+            file_id,
+            &[
+                make_sym("same_line_only", 1, 0),
+                make_sym("same_line_only", 1, 20),
+                make_sym("mixed_overload", 2, 0),
+                make_sym("mixed_overload", 2, 20),
+                make_sym("mixed_overload", 8, 0),
+            ],
+        )
+        .unwrap();
+
+        let all_same = resolve_target(&db, "same_line_only", ResolveOptions::default()).unwrap();
+        assert!(all_same.ambiguous);
+        assert_eq!(all_same.candidates_total, 2);
+        assert_eq!(all_same.overloads, 2);
+        assert!(
+            all_same.resolved.is_empty(),
+            "identical @1 handles must be omitted: {all_same:?}"
+        );
+        let all_err = TargetError::of(&all_same).expect("must be ambiguous");
+        assert!(all_err.handles().is_empty());
+        let all_err_text = all_err.to_string();
+        assert!(
+            !all_err_text.contains("retry with one handle"),
+            "{all_err_text}"
+        );
+        assert!(
+            !all_err_text.contains("addressed by @line"),
+            "{all_err_text}"
+        );
+        assert!(
+            all_err_text.contains(
+                "2 of them are same-file overloads; no returned candidates carry usable @line handles"
+            ),
+            "{all_err_text}"
+        );
+
+        let mixed = resolve_target(&db, "mixed_overload", ResolveOptions::default()).unwrap();
+        assert!(mixed.ambiguous);
+        assert_eq!(mixed.candidates_total, 3);
+        assert_eq!(mixed.overloads, 3);
+        let mixed_err = TargetError::of(&mixed).expect("must be ambiguous");
+        assert_eq!(
+            mixed_err.handles(),
+            vec!["sym:src/overloads.cpp#mixed_overload@8"]
+        );
+        assert!(
+            mixed_err
+                .to_string()
+                .contains("3 of them are same-file overloads; 1 returned with @line handles"),
+            "{}",
+            mixed_err
+        );
+
+        // Distinct-line overloads on an unsupported legacy path have zero usable
+        // handles too and must not be mislabeled as sharing a line.
+        let legacy_file = db
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "src/a\\b.cpp".to_string(),
+                language: codesage_protocol::Language::Cpp,
+                content_hash: "h_legacy_overloads".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        let make_legacy = |line: u32| Symbol {
+            file_path: "src/a\\b.cpp".to_string(),
+            ..make_sym("legacy_distinct", line, 0)
+        };
+        db.insert_symbols(legacy_file, &[make_legacy(1), make_legacy(10)])
+            .unwrap();
+        let legacy_res = resolve_target(&db, "legacy_distinct", ResolveOptions::default()).unwrap();
+        let legacy_err = TargetError::of(&legacy_res).expect("must be ambiguous");
+        assert!(legacy_err.handles().is_empty());
+        let legacy_text = legacy_err.to_string();
+        assert!(
+            legacy_text.contains(
+                "2 of them are same-file overloads; no returned candidates carry usable @line handles"
+            ),
+            "{legacy_text}"
+        );
+        assert!(!legacy_text.contains("sharing a line"), "{legacy_text}");
+
+        // Eleven distinct-line overloads hit the default 10-candidate cap;
+        // diagnostics must label the count as returned handles rather than
+        // claiming only 10 of the 11 are addressable.
+        let many_file = db
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "src/many_overloads.cpp".to_string(),
+                language: codesage_protocol::Language::Cpp,
+                content_hash: "h_many_overloads".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        let eleven: Vec<Symbol> = (1..=11)
+            .map(|line| Symbol {
+                file_path: "src/many_overloads.cpp".to_string(),
+                ..make_sym("eleven_distinct", line, 0)
+            })
+            .collect();
+        db.insert_symbols(many_file, &eleven).unwrap();
+        let eleven_res = resolve_target(&db, "eleven_distinct", ResolveOptions::default()).unwrap();
+        let eleven_err = TargetError::of(&eleven_res).expect("must be ambiguous");
+        assert_eq!(eleven_err.handles().len(), 10);
+        let eleven_text = eleven_err.to_string();
+        assert!(
+            eleven_text
+                .contains("11 of them are same-file overloads; 10 returned with @line handles"),
+            "{eleven_text}"
+        );
+
+        // Nearest-symbol leads (casefold + suffix) and moved-definition leads must
+        // also omit colliding same-line `@line` handles rather than collapsing them
+        // into a dead-end suggestion.
+        let nearest_all_same =
+            resolve_target(&db, "SAME_LINE_ONLY", ResolveOptions::default()).unwrap();
+        assert!(
+            nearest_all_same.resolved.is_empty(),
+            "casefold nearest must not emit colliding same-line @1 handle: {nearest_all_same:?}"
+        );
+        let nearest_mixed =
+            resolve_target(&db, "MIXED_OVERLOAD", ResolveOptions::default()).unwrap();
+        assert_eq!(
+            nearest_mixed.handles(),
+            vec!["sym:src/overloads.cpp#mixed_overload@8"]
+        );
+        let moved_all_same = resolve_target(
+            &db,
+            "sym:src/old.cpp#same_line_only",
+            ResolveOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            moved_all_same.resolved.is_empty(),
+            "moved_definition must not emit colliding same-line @1 handle: {moved_all_same:?}"
+        );
+        let moved_mixed = resolve_target(
+            &db,
+            "sym:src/old.cpp#mixed_overload",
+            ResolveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            moved_mixed.handles(),
+            vec!["sym:src/overloads.cpp#mixed_overload@8"]
+        );
+
+        // `mod dual; fn dual() {}` on line 1 of `src/a.rs` plus `fn dual() {}` in `src/b.rs`:
+        // `opts.retain` filters out `mod dual;`, leaving 2 functions, yet retrying with
+        // `sym:src/a.rs#dual@1` restores `mod dual;` and returns E_AMBIGUOUS. Candidate
+        // filtering must check full-file collisions and recommend only `sym:src/b.rs#dual`.
+        let mod_a = db
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "src/a.rs".to_string(),
+                language: codesage_protocol::Language::Rust,
+                content_hash: "h_mod_a".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        let mod_b = db
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "src/b.rs".to_string(),
+                language: codesage_protocol::Language::Rust,
+                content_hash: "h_mod_b".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        db.insert_symbols(
+            mod_a,
+            &[
+                Symbol {
+                    name: "dual".to_string(),
+                    qualified_name: "dual".to_string(),
+                    kind: SymbolKind::Module,
+                    file_path: "src/a.rs".to_string(),
+                    line_start: 1,
+                    line_end: 1,
+                    col_start: 0,
+                    col_end: 9,
+                    signature: None,
+                    is_test: false,
+                    visibility: None,
+                    overloaded: true,
+                    same_line_overload: false,
+                    rationale: Vec::new(),
+                },
+                Symbol {
+                    name: "dual".to_string(),
+                    qualified_name: "dual".to_string(),
+                    kind: SymbolKind::Function,
+                    file_path: "src/a.rs".to_string(),
+                    line_start: 1,
+                    line_end: 1,
+                    col_start: 10,
+                    col_end: 25,
+                    signature: None,
+                    is_test: false,
+                    visibility: None,
+                    overloaded: true,
+                    same_line_overload: false,
+                    rationale: Vec::new(),
+                },
+            ],
+        )
+        .unwrap();
+        db.insert_symbols(
+            mod_b,
+            &[Symbol {
+                name: "dual".to_string(),
+                qualified_name: "dual".to_string(),
+                kind: SymbolKind::Function,
+                file_path: "src/b.rs".to_string(),
+                line_start: 1,
+                line_end: 3,
+                col_start: 0,
+                col_end: 10,
+                signature: None,
+                is_test: false,
+                visibility: None,
+                overloaded: false,
+                same_line_overload: false,
+                rationale: Vec::new(),
+            }],
+        )
+        .unwrap();
+        let dual_res = resolve_target(&db, "dual", ResolveOptions::default()).unwrap();
+        assert!(dual_res.ambiguous);
+        assert_eq!(dual_res.candidates_total, 2);
+        let dual_err = TargetError::of(&dual_res).expect("dual must be ambiguous");
+        assert_eq!(
+            dual_err.handles(),
+            vec!["sym:src/b.rs#dual"],
+            "must omit sym:src/a.rs#dual@1 which collides with mod dual; on retry"
+        );
+
+        // Singleton fast path: when only `src/a.rs` defines `mod solo; fn solo() {}` on
+        // line 1, bare `solo` and `src/a.rs:1` filter out the module and resolve uniquely
+        // to `fn solo`, preserving `sole()` while omitting the colliding `@1` handle.
+        let solo_file = db
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "src/solo.rs".to_string(),
+                language: codesage_protocol::Language::Rust,
+                content_hash: "h_solo".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        db.insert_symbols(
+            solo_file,
+            &[
+                Symbol {
+                    name: "solo".to_string(),
+                    qualified_name: "solo".to_string(),
+                    kind: SymbolKind::Module,
+                    file_path: "src/solo.rs".to_string(),
+                    line_start: 1,
+                    line_end: 1,
+                    col_start: 0,
+                    col_end: 9,
+                    signature: None,
+                    is_test: false,
+                    visibility: None,
+                    overloaded: true,
+                    same_line_overload: false,
+                    rationale: Vec::new(),
+                },
+                Symbol {
+                    name: "solo".to_string(),
+                    qualified_name: "solo".to_string(),
+                    kind: SymbolKind::Function,
+                    file_path: "src/solo.rs".to_string(),
+                    line_start: 1,
+                    line_end: 1,
+                    col_start: 10,
+                    col_end: 25,
+                    signature: None,
+                    is_test: false,
+                    visibility: None,
+                    overloaded: true,
+                    same_line_overload: false,
+                    rationale: Vec::new(),
+                },
+            ],
+        )
+        .unwrap();
+        for query in ["solo", "src/solo.rs:1"] {
+            let (solo_res, solo_syms) =
+                resolve_symbols(&db, query, ResolveOptions::default()).unwrap();
+            assert!(!solo_res.ambiguous, "{query} must resolve uniquely");
+            assert_eq!(solo_syms.len(), 1, "{query} must return the function");
+            assert_eq!(solo_syms[0].kind, SymbolKind::Function);
+            let sole = solo_res
+                .sole()
+                .expect("singleton resolution must preserve sole()");
+            assert_eq!(sole.kind, "function");
+            assert_eq!(sole.path.as_deref(), Some("src/solo.rs"));
+            assert_eq!(sole.line_start, Some(1));
+            assert!(
+                sole.handle.is_empty(),
+                "{query} must omit colliding handle sym:src/solo.rs#solo@1: {sole:?}"
+            );
+            assert!(solo_res.handles().is_empty());
+            let json = serde_json::to_value(sole).unwrap();
+            assert!(
+                json.get("handle").is_none(),
+                "{query} serialized target must omit colliding handle: {json}"
+            );
+        }
+
+        // Kind-filtered handle singleton (`sym:src/solo.rs#solo@1` with kind=function)
+        // also resolves uniquely to `fn solo`, preserving `sole()` while omitting the
+        // colliding `@1` handle (which becomes ambiguous without the kind filter).
+        let (kind_res, kind_syms) = resolve_symbols(
+            &db,
+            "sym:src/solo.rs#solo@1",
+            ResolveOptions::symbol().with_kind(Some(SymbolKind::Function)),
+        )
+        .unwrap();
+        assert!(!kind_res.ambiguous);
+        assert_eq!(kind_syms.len(), 1);
+        let kind_sole = kind_res
+            .sole()
+            .expect("kind-filtered handle singleton must preserve sole()");
+        assert_eq!(kind_sole.path.as_deref(), Some("src/solo.rs"));
+        assert_eq!(kind_sole.kind, "function");
+        assert!(
+            kind_sole.handle.is_empty(),
+            "kind-filtered singleton must omit colliding handle: {kind_sole:?}"
+        );
+        assert!(kind_res.handles().is_empty());
     }
 }

@@ -102,10 +102,24 @@ pub fn build_project_overview_with_top_risk(
     let module_map = module_map(root, &files, &symbols, &flags)?;
     let hot_symbols = top_hot_symbols(&symbols, &flags, &counts)
         .into_iter()
-        .map(|s| OverviewHotSymbol {
-            handle: s.handle().to_string(),
-            fan_in: counts.get(&s.name).copied().unwrap_or(0),
-            counts_floor: true,
+        .map(|s| {
+            let handle = s.try_handle().map(|h| h.to_string()).unwrap_or_default();
+            let omitted = handle.is_empty();
+            OverviewHotSymbol {
+                handle,
+                name: omitted.then(|| {
+                    if s.qualified_name.is_empty() {
+                        s.name.clone()
+                    } else {
+                        s.qualified_name.clone()
+                    }
+                }),
+                file_path: omitted.then(|| s.file_path.clone()),
+                line_start: omitted.then_some(s.line_start),
+                col_start: omitted.then_some(s.col_start),
+                fan_in: counts.get(&s.name).copied().unwrap_or(0),
+                counts_floor: true,
+            }
         })
         .collect();
     let entrypoints = ranked_entrypoints(db, &features, &symbols, &counts, &flags)?;
@@ -687,6 +701,96 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].fan_in >= pair[1].fan_in)
         );
+
+        // Same-line colliding overloads omit `handle` in `hot_symbols` while
+        // preserving `name`, `file_path`, and `line_start` so ranked rows stay
+        // identifiable instead of anonymous.
+        let solo_id = db
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "components/core/src/solo.rs".to_string(),
+                language: Language::Rust,
+                content_hash: "h_solo_hot".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        let make_solo =
+            |kind: codesage_protocol::SymbolKind, col_start: u32| codesage_protocol::Symbol {
+                name: "hot_solo".to_string(),
+                qualified_name: "hot_solo".to_string(),
+                kind,
+                file_path: "components/core/src/solo.rs".to_string(),
+                line_start: 1,
+                line_end: 1,
+                col_start,
+                col_end: col_start + 10,
+                signature: None,
+                is_test: false,
+                visibility: Some(codesage_protocol::Visibility::Public),
+                overloaded: false,
+                same_line_overload: false,
+                rationale: Vec::new(),
+            };
+        db.insert_symbols(
+            solo_id,
+            &[
+                make_solo(codesage_protocol::SymbolKind::Module, 0),
+                make_solo(codesage_protocol::SymbolKind::Function, 12),
+            ],
+        )
+        .unwrap();
+        db.insert_references(
+            solo_id,
+            &(0..10)
+                .map(|i| codesage_protocol::Reference {
+                    from_file: "components/core/src/solo.rs".to_string(),
+                    from_symbol: Some("hot_solo".to_string()),
+                    to_name: "hot_solo".to_string(),
+                    kind: codesage_protocol::ReferenceKind::Call,
+                    line: 2 + i,
+                    col: 0,
+                    lazy: false,
+                    type_checking: false,
+                    is_test: false,
+                    to: None,
+                    from_line: None,
+                    macro_mask: 0,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let overview_with_solo = build_project_overview(root.path(), &db).unwrap();
+        let solo_rows: Vec<_> = overview_with_solo
+            .hot_symbols
+            .iter()
+            .filter(|row| row.name.as_deref() == Some("hot_solo"))
+            .collect();
+        assert!(
+            !solo_rows.is_empty(),
+            "colliding hot_solo must retain name/location in overview.hot_symbols: {:?}",
+            overview_with_solo.hot_symbols
+        );
+        for row in &solo_rows {
+            assert!(row.handle.is_empty(), "{row:?}");
+            assert_eq!(
+                row.file_path.as_deref(),
+                Some("components/core/src/solo.rs")
+            );
+            assert_eq!(row.line_start, Some(1));
+            assert!(row.col_start.is_some(), "{row:?}");
+            let val = serde_json::to_value(row).unwrap();
+            assert!(val.get("handle").is_none(), "{val}");
+            assert_eq!(val["name"], "hot_solo");
+            assert_eq!(val["file_path"], "components/core/src/solo.rs");
+            assert_eq!(val["line_start"], 1);
+            assert!(val.get("col_start").is_some(), "{val}");
+        }
+        let mut solo_cols: Vec<u32> = solo_rows.iter().filter_map(|row| row.col_start).collect();
+        solo_cols.sort_unstable();
+        assert_eq!(
+            solo_cols,
+            vec![0, 12],
+            "same-line definitions in overview.hot_symbols must stay distinguishable by col_start"
+        );
     }
 
     #[test]
@@ -1240,6 +1344,7 @@ mod tests {
                         is_test: next(6) == 0,
                         signature: None,
                         overloaded: next(2) == 0,
+                        same_line_overload: false,
                     })
                     .collect();
                 symbols.insert(path, rows);

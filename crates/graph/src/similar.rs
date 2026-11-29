@@ -25,7 +25,8 @@ fn as_sig(fp: &[u64]) -> Option<&Fingerprint> {
 /// Functions structurally similar to `symbol_name`, Jaccard ≥ `min_jaccard`,
 /// capped at `limit`. Excludes test files and the target's own occurrence.
 ///
-/// `symbol_name` takes the whole target grammar (see [`crate::resolver`]).
+/// `symbol_name` takes the symbol-shaped arms of the target grammar (`sym:`
+/// handle, qualified name, or bare name; see [`crate::resolver`]).
 /// Fingerprints are stored by bare name, so the rows are keyed on the bare
 /// name of whatever the input resolved to: a `sym:` handle or `Foo::run`
 /// finds the same clones as `run`. Rows are the union across every
@@ -69,10 +70,20 @@ pub(crate) fn find_similar_with_seeds(
     }
     targets.retain(|seed| as_sig(&seed.fp).is_some());
     targets.sort_by(|a, b| {
-        (&a.file_path, a.line_start, &a.name).cmp(&(&b.file_path, b.line_start, &b.name))
+        (&a.file_path, a.line_start, a.line_end, &a.kind, &a.name).cmp(&(
+            &b.file_path,
+            b.line_start,
+            b.line_end,
+            &b.kind,
+            &b.name,
+        ))
     });
     targets.dedup_by(|a, b| {
-        a.file_path == b.file_path && a.line_start == b.line_start && a.name == b.name
+        a.file_path == b.file_path
+            && a.line_start == b.line_start
+            && a.line_end == b.line_end
+            && a.kind == b.kind
+            && a.name == b.name
     });
     if targets.is_empty() {
         return Ok((
@@ -87,7 +98,7 @@ pub(crate) fn find_similar_with_seeds(
     // Tree-sitter kind IDs are grammar-local; compare only within one language.
     let mut language_indexes: HashMap<String, LanguageFingerprintIndex> = HashMap::new();
 
-    let mut best: HashMap<(String, u32), SimilarSymbol> = HashMap::new();
+    let mut best: HashMap<(String, u32, u32, String, String), SimilarSymbol> = HashMap::new();
     for seed in &targets {
         codesage_protocol::work::checkpoint()?;
         let Some(tsig) = as_sig(&seed.fp) else {
@@ -109,7 +120,12 @@ pub(crate) fn find_similar_with_seeds(
         for ci in candidates {
             codesage_protocol::work::checkpoint()?;
             let c = &index.rows[ci];
-            if c.file_path == seed.file_path && c.line_start == seed.line_start {
+            if c.file_path == seed.file_path
+                && c.line_start == seed.line_start
+                && c.line_end == seed.line_end
+                && c.kind == seed.kind
+                && c.name == seed.name
+            {
                 continue;
             }
             let Some(csig) = as_sig(&c.fp) else {
@@ -120,7 +136,13 @@ pub(crate) fn find_similar_with_seeds(
                 continue;
             }
             let entry = best
-                .entry((c.file_path.clone(), c.line_start))
+                .entry((
+                    c.file_path.clone(),
+                    c.line_start,
+                    c.line_end,
+                    c.kind.clone(),
+                    c.name.clone(),
+                ))
                 .or_insert_with(|| SimilarSymbol {
                     name: c.name.clone(),
                     file_path: c.file_path.clone(),
@@ -143,6 +165,9 @@ pub(crate) fn find_similar_with_seeds(
             .total_cmp(&a.jaccard)
             .then_with(|| a.file_path.cmp(&b.file_path))
             .then_with(|| a.line_start.cmp(&b.line_start))
+            .then_with(|| a.line_end.cmp(&b.line_end))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.name.cmp(&b.name))
     });
     out.truncate(limit);
     Ok((

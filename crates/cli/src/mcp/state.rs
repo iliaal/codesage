@@ -99,10 +99,13 @@ fn watcher_start_wanted(config_watch: Option<bool>, semantic_query: bool) -> boo
     }
 }
 
-/// A pooled model paired with the artifact digest verified at load time.
+/// A pooled model paired with the artifact digest and verified-read metadata
+/// baseline captured at load time so on-disk replacements, `chmod 000`, or
+/// adjacent sidecars invalidate warm sessions.
 struct LoadedModel<T> {
     model: Arc<FairMutex<T>>,
     artifact_digest: Option<String>,
+    reuse_baseline: Option<codesage_embed::model::SessionReuseBaseline>,
 }
 
 impl<T> Clone for LoadedModel<T> {
@@ -110,6 +113,7 @@ impl<T> Clone for LoadedModel<T> {
         Self {
             model: Arc::clone(&self.model),
             artifact_digest: self.artifact_digest.clone(),
+            reuse_baseline: self.reuse_baseline.clone(),
         }
     }
 }
@@ -128,13 +132,21 @@ type ModelMap<T> = Mutex<HashMap<String, ModelEntry<T>>>;
 use crate::shared_model::{FairMutex, model_lock, run_encoded_plan_fairly};
 
 /// Hold the map lock only for lookup; load under the per-key lock to prevent duplicate sessions.
-fn get_or_load_slot_with_digest<T, F>(
+/// When a resident session carries a `reuse_baseline` that no longer matches
+/// disk (damaged, replaced, deleted, `chmod 000`, or adjacent `model.onnx_data`
+/// added — including mid-load damage after the verified read), drops the
+/// resident session first and reloads.
+fn get_or_load_slot_with_baseline<T, F>(
     map: &ModelMap<T>,
     key: String,
     load: F,
 ) -> Result<(Arc<FairMutex<T>>, Option<String>)>
 where
-    F: FnOnce() -> Result<(T, Option<String>)>,
+    F: FnOnce() -> Result<(
+        T,
+        Option<String>,
+        Option<codesage_embed::model::SessionReuseBaseline>,
+    )>,
 {
     let slot = {
         let mut guard = map.lock();
@@ -146,16 +158,40 @@ where
         entry.slot.clone()
     };
     let mut slot_guard = model_lock(&slot)?;
-    if let Some(loaded) = slot_guard.as_ref() {
+    if let Some(loaded) = slot_guard.as_ref()
+        && loaded
+            .reuse_baseline
+            .as_ref()
+            .is_none_or(codesage_embed::model::SessionReuseBaseline::still_matches)
+    {
         return Ok((Arc::clone(&loaded.model), loaded.artifact_digest.clone()));
     }
-    let (value, artifact_digest) = load()?;
+    // Drop any obsolete resident session before loading its replacement so
+    // GPU/RAM memory is released first.
+    *slot_guard = None;
+    let (value, artifact_digest, reuse_baseline) = load()?;
     let model = Arc::new(FairMutex::new(value));
     *slot_guard = Some(LoadedModel {
         model: Arc::clone(&model),
         artifact_digest: artifact_digest.clone(),
+        reuse_baseline,
     });
     Ok((model, artifact_digest))
+}
+
+#[cfg(test)]
+fn get_or_load_slot_with_digest<T, F>(
+    map: &ModelMap<T>,
+    key: String,
+    load: F,
+) -> Result<(Arc<FairMutex<T>>, Option<String>)>
+where
+    F: FnOnce() -> Result<(T, Option<String>)>,
+{
+    get_or_load_slot_with_baseline(map, key, || {
+        let (value, digest) = load()?;
+        Ok((value, digest, None))
+    })
 }
 
 #[cfg(test)]
@@ -166,16 +202,47 @@ where
     get_or_load_slot_with_digest(map, key, || Ok((load()?, None))).map(|(model, _)| model)
 }
 
-/// Authorization runs before the slot lookup, not merely inside the cold loader.
-fn get_or_load_authorized_slot_with_digest<T, I>(
+/// Authorization and resident-runtime health run before the slot lookup, not
+/// merely inside the cold loader, so a poisoned ONNX Runtime refuses warm
+/// pooled embedders and rerankers until process restart.
+fn get_or_load_authorized_slot_with_baseline_checked<T, I>(
+    map: &ModelMap<T>,
+    model: &str,
+    check_runtime: impl FnOnce() -> Result<()>,
+    identity: impl FnOnce() -> Result<(String, I)>,
+    load: impl FnOnce(
+        I,
+    ) -> Result<(
+        T,
+        Option<String>,
+        Option<codesage_embed::model::SessionReuseBaseline>,
+    )>,
+) -> Result<(Arc<FairMutex<T>>, Option<String>)> {
+    check_runtime()?;
+    let policy = codesage_embed::model::ModelAuthorization::current().pool_key(model)?;
+    let (id, context) = identity()?;
+    get_or_load_slot_with_baseline(map, format!("{policy}|{id}"), || load(context))
+}
+
+fn get_or_load_authorized_slot_with_baseline<T, I>(
     map: &ModelMap<T>,
     model: &str,
     identity: impl FnOnce() -> Result<(String, I)>,
-    load: impl FnOnce(I) -> Result<(T, Option<String>)>,
+    load: impl FnOnce(
+        I,
+    ) -> Result<(
+        T,
+        Option<String>,
+        Option<codesage_embed::model::SessionReuseBaseline>,
+    )>,
 ) -> Result<(Arc<FairMutex<T>>, Option<String>)> {
-    let policy = codesage_embed::model::ModelAuthorization::current().pool_key(model)?;
-    let (id, context) = identity()?;
-    get_or_load_slot_with_digest(map, format!("{policy}|{id}"), || load(context))
+    get_or_load_authorized_slot_with_baseline_checked(
+        map,
+        model,
+        codesage_embed::model::ensure_ort_runtime_unpoisoned,
+        identity,
+        load,
+    )
 }
 
 /// Authorization runs before the slot lookup, not merely inside the cold loader.
@@ -185,11 +252,11 @@ fn get_or_load_authorized_slot<T>(
     identity: impl FnOnce() -> Result<String>,
     load: impl FnOnce() -> Result<T>,
 ) -> Result<Arc<FairMutex<T>>> {
-    get_or_load_authorized_slot_with_digest(
+    get_or_load_authorized_slot_with_baseline(
         map,
         model,
         || Ok((identity()?, ())),
-        |()| Ok((load()?, None)),
+        |()| Ok((load()?, None, None)),
     )
     .map(|(model, _)| model)
 }
@@ -785,15 +852,24 @@ fn model_error(context: &str, error: anyhow::Error) -> anyhow::Error {
         .into()
 }
 
-/// Resolve the pool key and artifact digest over the model files a load would
-/// open, resolving them (downloading on a cache miss) as `Embedder::new` is
-/// about to.
+/// Resolve the pool key and expected artifact digest for `config`.
+/// Pinned allowlisted models derive their expected digest from canonical
+/// `ModelPin` hashes plus the ONNX Runtime library without touching cached
+/// weight files on disk, while warm reuse is validated against the
+/// `SessionReuseBaseline` captured during the verified read in `Embedder::new`.
 fn resolved_embedder_identity(config: &EmbeddingConfig) -> Result<(String, String)> {
     config.effective_batch_size()?;
     codesage_embed::config::validate_device(&config.device)?;
-    let artifacts = codesage_embed::model::resolve_model_artifacts(&config.model, &config.device)
-        .with_context(|| format!("resolving model files for {:?}", config.model))?;
-    let digest = codesage_embed::fingerprint::model_artifact_digest(&artifacts)?;
+    let digest = if let Some(pinned_digest) =
+        codesage_embed::model::pinned_model_artifact_digest(&config.model, &config.device)?
+    {
+        pinned_digest
+    } else {
+        let artifacts =
+            codesage_embed::model::resolve_model_artifacts(&config.model, &config.device)
+                .with_context(|| format!("resolving model files for {:?}", config.model))?;
+        codesage_embed::fingerprint::model_artifact_digest(&artifacts)?
+    };
     let key = embedder_pool_key(config, &digest)?;
     Ok((key, digest))
 }
@@ -929,6 +1005,9 @@ impl CodeSageServerState {
     /// have been idle at least `idle_after` since inference completed, returning
     /// transient indexing workspace without unloading the resident session.
     pub(crate) fn shrink_idle_arenas(&self, idle_after: Duration) -> usize {
+        if codesage_embed::model::ensure_ort_runtime_unpoisoned().is_err() {
+            return 0;
+        }
         shrink_idle_from_map_with(
             &self.embedders,
             idle_after,
@@ -1255,7 +1334,7 @@ impl CodeSageServer {
         config: &EmbeddingConfig,
     ) -> Result<(Arc<FairMutex<Embedder>>, String)> {
         let load = || -> Result<(Arc<FairMutex<Embedder>>, String)> {
-            let (model, digest) = get_or_load_authorized_slot_with_digest(
+            let (model, digest) = get_or_load_authorized_slot_with_baseline(
                 &self.state.embedders,
                 &config.model,
                 || resolved_embedder_identity(config),
@@ -1266,8 +1345,7 @@ impl CodeSageServer {
                             config.model, config.device
                         )
                     })?;
-                    let loaded_digest =
-                        codesage_embed::fingerprint::model_artifact_digest(embedder.artifacts())?;
+                    let loaded_digest = embedder.loaded_artifact_digest().to_string();
                     if embedder.execution_provider()
                         == codesage_embed::fingerprint::configured_execution_provider(
                             &config.device,
@@ -1280,7 +1358,8 @@ impl CodeSageServer {
                             config.model
                         );
                     }
-                    Ok((embedder, Some(loaded_digest)))
+                    let baseline = embedder.reuse_baseline();
+                    Ok((embedder, Some(loaded_digest), Some(baseline)))
                 },
             )?;
             let artifact_digest = digest.ok_or_else(|| {
@@ -2034,6 +2113,7 @@ mod tests {
         Arc::new(FairMutex::new(Some(LoadedModel {
             model: Arc::new(FairMutex::new(value)),
             artifact_digest: None,
+            reuse_baseline: None,
         })))
     }
 
@@ -2083,6 +2163,59 @@ mod tests {
             .insert("a".into(), loaded_entry(1, Duration::from_secs(10)));
         assert_eq!(evict_idle_from_map(&map, Duration::from_secs(900)), 0);
         assert_eq!(map.lock().len(), 1);
+    }
+
+    #[test]
+    fn warm_pooled_session_refuses_reuse_when_runtime_is_poisoned() {
+        let map: ModelMap<i32> = Mutex::new(HashMap::new());
+        let cfg = EmbeddingConfig::default();
+        let model = cfg.reranker.as_deref().unwrap_or(cfg.model.as_str());
+        let mut loads = 0usize;
+        let (first, _) = get_or_load_authorized_slot_with_baseline_checked(
+            &map,
+            model,
+            || Ok(()),
+            || Ok(("rr-key".to_string(), ())),
+            |()| {
+                loads += 1;
+                Ok((42, None, None))
+            },
+        )
+        .unwrap();
+        assert_eq!(*first.lock(), 42);
+        assert_eq!(loads, 1);
+
+        // Healthy runtime reuses the warm pooled session without reloading.
+        let (reused, _) = get_or_load_authorized_slot_with_baseline_checked(
+            &map,
+            model,
+            || Ok(()),
+            || Ok(("rr-key".to_string(), ())),
+            |()| {
+                loads += 1;
+                Ok((99, None, None))
+            },
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&first, &reused));
+        assert_eq!(loads, 1);
+
+        // Once the resident ONNX Runtime tracker is poisoned, even a warm
+        // cached slot must be refused until daemon restart.
+        let err = get_or_load_authorized_slot_with_baseline_checked(
+            &map,
+            model,
+            || anyhow::bail!("ONNX Runtime shared library failed resident verification; restart"),
+            || Ok(("rr-key".to_string(), ())),
+            |()| {
+                loads += 1;
+                Ok((100, None, None))
+            },
+        )
+        .err()
+        .expect("poisoned runtime must refuse warm pooled reranker/embedder reuse");
+        assert!(err.to_string().contains("restart"), "{err:#}");
+        assert_eq!(loads, 1);
     }
 
     #[test]
@@ -2775,6 +2908,189 @@ mod tests {
             "unknown device \"tpu\" in .codesage/config.toml: expected one of \"cpu\", \"gpu\", \"cuda\", \"coreml\"",
             "invalid device must fail with the exact validate_device message before artifact resolution"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_embedder_identity_skips_unreadable_pinned_cache_so_loader_can_repair() {
+        const CHILD: &str = "CODESAGE_TEST_PINNED_POOL_IDENTITY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let scratch = tempfile::tempdir().unwrap();
+            let hf_home = scratch.path().join("hf");
+            let fake_ort = scratch.path().join("libonnxruntime.so");
+            std::fs::write(&fake_ort, b"fake-ort-dylib").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mcp::state::tests::resolved_embedder_identity_skips_unreadable_pinned_cache_so_loader_can_repair",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HF_HOME", &hf_home)
+                .env("ORT_DYLIB_PATH", &fake_ort)
+                .env_remove("CODESAGE_ALLOW_ANY_MODEL")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+
+        let hf_home = PathBuf::from(std::env::var_os("HF_HOME").unwrap());
+        let snap = hf_home.join(
+            "hub/models--IA0x00--all-MiniLM-L6-v2-codesage/snapshots/292b973de823b96bb970cd40b233c8075427110d",
+        );
+        std::fs::create_dir_all(snap.join("onnx")).unwrap();
+        let bad_onnx = snap.join("onnx/model.onnx");
+        std::fs::write(snap.join("tokenizer.json"), b"bad-tok").unwrap();
+        std::fs::write(&bad_onnx, b"unreadable-onnx").unwrap();
+        std::fs::set_permissions(&bad_onnx, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let cfg = EmbeddingConfig {
+            model: "sentence-transformers/all-MiniLM-L6-v2".into(),
+            device: "cpu".into(),
+            ..EmbeddingConfig::default()
+        };
+        let (key, digest) = resolved_embedder_identity(&cfg)
+            .expect("pinned pool identity must not fail on unreadable cached weights");
+        let expected = codesage_embed::model::pinned_model_artifact_digest(&cfg.model, &cfg.device)
+            .unwrap()
+            .expect("pinned allowlisted model must yield canonical pinned digest");
+        assert_eq!(digest, expected);
+        assert!(
+            key.contains(&expected),
+            "pool key should embed pinned digest: {key}"
+        );
+
+        let snap_artifacts = || {
+            codesage_embed::model::cached_model_artifacts(&cfg.model, &cfg.device)
+                .expect("cached pinned artifacts must resolve")
+        };
+
+        // Exercise warm slot reuse + post-load invalidation when cached weights are
+        // replaced, made unreadable, or joined by an adjacent `onnx/model.onnx_data`
+        // (and when damage occurs mid-load after the verified-read baseline is captured).
+        let map: ModelMap<usize> = Mutex::new(HashMap::new());
+        let mut loads = 0usize;
+        let (m1, d1) = get_or_load_authorized_slot_with_baseline(
+            &map,
+            &cfg.model,
+            || resolved_embedder_identity(&cfg),
+            |expected_digest| {
+                loads += 1;
+                std::fs::set_permissions(&bad_onnx, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                std::fs::write(&bad_onnx, b"repaired-pinned-onnx").unwrap();
+                let baseline =
+                    codesage_embed::model::SessionReuseBaseline::from_artifacts(snap_artifacts());
+                Ok((loads, Some(expected_digest), Some(baseline)))
+            },
+        )
+        .unwrap();
+        assert_eq!(loads, 1);
+        assert_eq!(d1.as_deref(), Some(expected.as_str()));
+
+        // Untouched repaired cache hits the warm slot without reloading.
+        let (m2, _) = get_or_load_authorized_slot_with_baseline(
+            &map,
+            &cfg.model,
+            || resolved_embedder_identity(&cfg),
+            |_| panic!("untouched repaired cache must hit the warm slot"),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&m1, &m2));
+        assert_eq!(loads, 1);
+
+        // Adding adjacent `onnx/model.onnx_data` invalidates the warm slot.
+        let stray_sidecar = snap.join("onnx/model.onnx_data");
+        std::fs::write(&stray_sidecar, b"stray-sidecar").unwrap();
+        let (m_sidecar, _) = get_or_load_authorized_slot_with_baseline(
+            &map,
+            &cfg.model,
+            || resolved_embedder_identity(&cfg),
+            |expected_digest| {
+                loads += 1;
+                std::fs::remove_file(&stray_sidecar).unwrap();
+                let baseline =
+                    codesage_embed::model::SessionReuseBaseline::from_artifacts(snap_artifacts());
+                Ok((loads, Some(expected_digest), Some(baseline)))
+            },
+        )
+        .unwrap();
+        assert_eq!(loads, 2);
+        assert!(!Arc::ptr_eq(&m1, &m_sidecar));
+
+        // Mid-load damage after baseline capture but before loader return must NOT
+        // become the warm baseline: the next call must invalidate and reload.
+        let (m_mid, _) = get_or_load_authorized_slot_with_baseline(
+            &map,
+            &cfg.model,
+            || resolved_embedder_identity(&cfg),
+            |_| panic!("untouched post-sidecar cache must warm-hit"),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&m_sidecar, &m_mid));
+        std::fs::write(&bad_onnx, b"damaged-post-load-weights-longer").unwrap();
+        let (m3, _) = get_or_load_authorized_slot_with_baseline(
+            &map,
+            &cfg.model,
+            || resolved_embedder_identity(&cfg),
+            |expected_digest| {
+                loads += 1;
+                std::fs::write(&bad_onnx, b"verified-clean-bytes").unwrap();
+                let baseline =
+                    codesage_embed::model::SessionReuseBaseline::from_artifacts(snap_artifacts());
+                // Simulate cache damage occurring AFTER verified read, BEFORE loader returns.
+                std::fs::write(&bad_onnx, b"corrupted-during-commit-longer").unwrap();
+                Ok((loads, Some(expected_digest), Some(baseline)))
+            },
+        )
+        .unwrap();
+        assert_eq!(loads, 3);
+        assert!(!Arc::ptr_eq(&m_sidecar, &m3));
+
+        // Next call MUST see that the mid-load corruption differs from `baseline` and reload.
+        let (m4, _) = get_or_load_authorized_slot_with_baseline(
+            &map,
+            &cfg.model,
+            || resolved_embedder_identity(&cfg),
+            |expected_digest| {
+                loads += 1;
+                std::fs::write(&bad_onnx, b"repaired-after-midload-damage").unwrap();
+                let baseline =
+                    codesage_embed::model::SessionReuseBaseline::from_artifacts(snap_artifacts());
+                Ok((loads, Some(expected_digest), Some(baseline)))
+            },
+        )
+        .unwrap();
+        assert_eq!(loads, 4);
+        assert!(!Arc::ptr_eq(&m3, &m4));
+
+        // Making the cached file unreadable post-load (`chmod 000`) also invalidates.
+        std::fs::set_permissions(&bad_onnx, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res5 = get_or_load_authorized_slot_with_baseline(
+            &map,
+            &cfg.model,
+            || resolved_embedder_identity(&cfg),
+            |expected_digest| {
+                loads += 1;
+                std::fs::set_permissions(&bad_onnx, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                let baseline =
+                    codesage_embed::model::SessionReuseBaseline::from_artifacts(snap_artifacts());
+                Ok((loads, Some(expected_digest), Some(baseline)))
+            },
+        );
+        let _ = std::fs::set_permissions(&bad_onnx, std::fs::Permissions::from_mode(0o644));
+        let (m5, _) = res5.unwrap();
+        assert_eq!(loads, 5);
+        assert!(!Arc::ptr_eq(&m4, &m5));
     }
 
     #[test]
@@ -4156,16 +4472,26 @@ mod tests {
             "{err:#}"
         );
 
-        // `session_fingerprint` (used by `embed_texts` and MCP semantic queries) must derive
-        // from the pooled load-time digest and the session's actual execution provider rather
-        // than re-hashing live paths after an in-place replacement.
+        // Both `Embedder::fingerprint` and `session_fingerprint` must derive from
+        // the session's load-time verified digest and actual execution provider
+        // rather than re-hashing live paths after an in-place replacement, while a
+        // fresh disk fingerprint observes post-mutation digest B.
         let gpu_cfg = EmbeddingConfig {
             device: "gpu".into(),
             ..EmbeddingConfig::default()
         };
         let guard = cold_model.lock();
-        let live_path_fp = guard.fingerprint(&gpu_cfg).unwrap();
-        assert_eq!(live_path_fp.artifact_digest(), digest_b);
+        let embedder_fp = guard.fingerprint(&gpu_cfg).unwrap();
+        assert_eq!(
+            embedder_fp.artifact_digest(),
+            digest_a,
+            "Embedder::fingerprint must retain load-time digest A after on-disk replacement"
+        );
+        assert_eq!(
+            embedder_fp.execution_provider(),
+            "cpu",
+            "Embedder::fingerprint must attribute vectors to the resident execution provider"
+        );
         let attested_fp = session_fingerprint(&gpu_cfg, &guard, &cold_digest);
         assert_eq!(
             attested_fp.artifact_digest(),
@@ -4177,7 +4503,16 @@ mod tests {
             "cpu",
             "session_fingerprint must attribute vectors to the resident execution provider"
         );
-        assert_ne!(attested_fp.as_str(), live_path_fp.as_str());
+        assert_eq!(attested_fp.as_str(), embedder_fp.as_str());
+        let fresh_disk_fp =
+            SemanticFingerprint::for_artifacts(&gpu_cfg, guard.dim(), guard.artifacts()).unwrap();
+        assert_eq!(
+            fresh_disk_fp.artifact_digest(),
+            digest_b,
+            "fresh disk fingerprint must observe post-mutation digest B"
+        );
+        assert_ne!(attested_fp.as_str(), fresh_disk_fp.as_str());
+        assert_ne!(embedder_fp.as_str(), fresh_disk_fp.as_str());
     }
 
     #[cfg(unix)]
@@ -4205,10 +4540,11 @@ mod tests {
             .unwrap();
             Database::open(&canonical_project.join(".codesage/index.db")).unwrap();
 
+            const COMMIT_1: &str = "1111111111111111111111111111111111111111";
             let repo_dir = hf_home
                 .join("hub")
                 .join(format!("models--{}", MODEL.replace('/', "--")));
-            let snap = repo_dir.join("snapshots/rev-1");
+            let snap = repo_dir.join(format!("snapshots/{COMMIT_1}"));
             std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
             std::fs::create_dir_all(snap.join("onnx")).unwrap();
             std::fs::write(
@@ -4222,7 +4558,7 @@ mod tests {
             )
             .unwrap();
             std::fs::write(snap.join("onnx/model.onnx_data"), b"").unwrap();
-            std::fs::write(repo_dir.join("refs/main"), b"rev-1").unwrap();
+            std::fs::write(repo_dir.join("refs/main"), COMMIT_1).unwrap();
 
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([

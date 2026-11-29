@@ -38,12 +38,14 @@ impl Reranker {
     }
 
     pub fn score_pairs(&mut self, query: &str, documents: &[&str]) -> Result<Vec<f32>> {
+        crate::model::ensure_ort_runtime_unpoisoned()?;
         score_in_batches(documents, RERANK_BATCH, |batch| {
             self.score_batch(query, batch)
         })
     }
 
     fn score_batch(&mut self, query: &str, documents: &[&str]) -> Result<Vec<f32>> {
+        crate::model::ensure_ort_runtime_unpoisoned()?;
         let pair_refs: Vec<(&str, &str)> = documents.iter().map(|doc| (query, *doc)).collect();
 
         let encodings = self

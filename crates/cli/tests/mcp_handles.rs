@@ -505,3 +505,88 @@ fn semantic_search_detail_preserves_rows_and_full_source_recovery() {
     assert_eq!(compact_rows.len(), 5);
     assert!(compact_rows.iter().all(|row| row.get("content").is_none()));
 }
+
+#[test]
+fn list_dependencies_distinguishes_trailing_space_file_handles() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fixture(&root);
+    {
+        let db = Database::open(&root.join(".codesage/index.db")).unwrap();
+        let spaced_id = db
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "src/lib.rs ".to_string(),
+                language: codesage_protocol::Language::Rust,
+                content_hash: "spaced-hash".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        db.insert_references(
+            spaced_id,
+            &[codesage_protocol::Reference {
+                from_file: "src/lib.rs ".to_string(),
+                from_symbol: None,
+                from_line: None,
+                to_name: "spaced_only_dep".to_string(),
+                to: None,
+                kind: codesage_protocol::ReferenceKind::Import,
+                line: 1,
+                col: 0,
+                is_test: false,
+                lazy: false,
+                type_checking: false,
+                macro_mask: 0,
+            }],
+        )
+        .unwrap();
+    }
+    let mut server = Server::start(None);
+
+    let plain = server.call(
+        &root,
+        "list_dependencies",
+        json!({"target": "file:src/lib.rs"}),
+    );
+    assert_eq!(plain["file_path"], "src/lib.rs");
+    assert_eq!(plain["handle"], "file:src/lib.rs");
+    assert!(
+        plain["unresolved_imports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|imp| imp["target"] != "spaced_only_dep"),
+        "plain handle must answer for src/lib.rs: {plain}"
+    );
+
+    let spaced = server.call(
+        &root,
+        "list_dependencies",
+        json!({"target": "file:src/lib.rs "}),
+    );
+    assert_eq!(spaced["file_path"], "src/lib.rs ");
+    assert_eq!(spaced["handle"], "file:src/lib.rs ");
+    let spaced_unresolved: Vec<&str> = spaced["unresolved_imports"]
+        .as_array()
+        .expect("unresolved_imports array")
+        .iter()
+        .filter_map(|imp| imp["target"].as_str())
+        .collect();
+    assert_eq!(
+        spaced_unresolved,
+        vec!["spaced_only_dep"],
+        "trailing-space handle must answer for src/lib.rs : {spaced}"
+    );
+
+    // A working-tree-only bare file with a trailing space must NOT collapse to an indexed trimmed file.
+    std::fs::write(root.join("src/helper.rs "), "pub fn unindexed_space() {}\n").unwrap();
+    let wt_spaced = server.call(
+        &root,
+        "list_dependencies",
+        json!({"target": "src/helper.rs "}),
+    );
+    assert_eq!(wt_spaced["file_path"], "src/helper.rs ");
+    assert_eq!(
+        wt_spaced["found"], false,
+        "unindexed working-tree bare path with trailing space must not answer for indexed src/helper.rs: {wt_spaced}"
+    );
+}

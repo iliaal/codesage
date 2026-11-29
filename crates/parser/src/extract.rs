@@ -416,6 +416,7 @@ pub fn extract_symbols(
             signature,
             is_test,
             overloaded: false,
+            same_line_overload: false,
         };
         if seen_rows.insert(symbol_row_key(&symbol)) {
             symbols.push(symbol);

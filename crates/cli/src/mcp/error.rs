@@ -2,6 +2,7 @@
 //! human-readable cause chain, and a remedy that is a tool call or a shell
 //! command rather than prose.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use codesage_graph::TargetError;
@@ -152,14 +153,16 @@ impl Remedy {
             Self::ReplaceInput { input, value } => {
                 let mut merged = arguments.cloned().unwrap_or_default();
                 let mut replaced = false;
-                // The resolver reports the trimmed input; the argument that
-                // carried it may still have its padding.
-                let input = input.trim();
+                let is_handle = codesage_protocol::Handle::parse(&input).is_some();
+                let trimmed = input.trim();
                 for argument in merged.values_mut() {
-                    if argument
-                        .as_str()
-                        .is_some_and(|carried| carried == input || carried.trim() == input)
-                    {
+                    if argument.as_str().is_some_and(|carried| {
+                        if is_handle {
+                            carried == input
+                        } else {
+                            carried == input || carried.trim() == trimmed
+                        }
+                    }) {
                         *argument = json!(value);
                         replaced = true;
                     }
@@ -271,15 +274,17 @@ pub(crate) fn classify(error: &anyhow::Error) -> Classified {
         }
         if let Some(target) = cause.downcast_ref::<TargetError>() {
             return match target {
-                TargetError::Ambiguous {
-                    input, candidates, ..
-                } => Classified {
-                    code: ErrorCode::Ambiguous,
-                    remedy: candidates.first().map(|candidate| Remedy::ReplaceInput {
-                        input: input.clone(),
-                        value: candidate.handle.clone(),
-                    }),
-                },
+                TargetError::Ambiguous { input, .. } => {
+                    Classified {
+                        code: ErrorCode::Ambiguous,
+                        remedy: target.handles().into_iter().next().map(|value| {
+                            Remedy::ReplaceInput {
+                                input: input.clone(),
+                                value,
+                            }
+                        }),
+                    }
+                }
                 // Nearest candidates ride in the `candidates` block; none of
                 // them is a retry the agent should make blind.
                 TargetError::NotFound { .. } => Classified {
@@ -328,12 +333,17 @@ pub(crate) fn classify(error: &anyhow::Error) -> Classified {
                     code: ErrorCode::Incomplete,
                     remedy: None,
                 },
-                EditCheckRefusal::Ambiguous { lines, .. } => Classified {
-                    code: ErrorCode::Ambiguous,
-                    remedy: lines
-                        .first()
-                        .map(|line| Remedy::retry_with("line", json!(line))),
-                },
+                EditCheckRefusal::Ambiguous { lines, .. } => {
+                    let counts = line_counts(lines);
+                    Classified {
+                        code: ErrorCode::Ambiguous,
+                        remedy: lines
+                            .iter()
+                            .copied()
+                            .find(|line| counts.get(line).copied() == Some(1))
+                            .map(|line| Remedy::retry_with("line", json!(line))),
+                    }
+                }
             };
         }
         if let Some(rusqlite::Error::SqliteFailure(_, Some(message))) =
@@ -448,6 +458,14 @@ pub(crate) fn render_error(
     ])
 }
 
+fn line_counts(lines: &[usize]) -> HashMap<usize, usize> {
+    let mut counts = HashMap::with_capacity(lines.len());
+    for &line in lines {
+        *counts.entry(line).or_insert(0) += 1;
+    }
+    counts
+}
+
 /// Handles for every entity an ambiguous target named, or the nearest
 /// candidates a missing one left behind. Empty for every other failure.
 fn target_candidates(error: &anyhow::Error) -> Vec<String> {
@@ -459,7 +477,24 @@ fn target_candidates(error: &anyhow::Error) -> Vec<String> {
             error
                 .chain()
                 .find_map(|cause| match cause.downcast_ref::<EditCheckRefusal>() {
-                    Some(EditCheckRefusal::Ambiguous { handles, .. }) => Some(handles.clone()),
+                    Some(EditCheckRefusal::Ambiguous { lines, handles, .. }) => {
+                        let counts = line_counts(lines);
+                        Some(
+                            handles
+                                .iter()
+                                .filter(|handle| {
+                                    matches!(
+                                        codesage_protocol::Handle::parse(handle),
+                                        Some(codesage_protocol::Handle::Symbol { line, .. })
+                                            if line.is_none_or(|l| {
+                                                counts.get(&(l as usize)).copied().unwrap_or(0) <= 1
+                                            })
+                                    )
+                                })
+                                .cloned()
+                                .collect(),
+                        )
+                    }
                     _ => None,
                 })
         })
@@ -931,5 +966,230 @@ mod tests {
             busy_block["error"]["remedy"],
             json!({"tool": "search", "arguments": {}})
         );
+    }
+
+    #[test]
+    fn ambiguous_target_skips_unparseable_handles_in_candidates_and_remedy() {
+        let args: Map<String, Value> = serde_json::from_value(json!({
+            "project": "/repo",
+            "target": "dup"
+        }))
+        .unwrap();
+
+        let mixed = anyhow::Error::new(TargetError::Ambiguous {
+            input: "dup".into(),
+            candidates: vec![
+                candidate(""),
+                candidate("sym:../escape.rs#dup"),
+                candidate("sym:src/ok.rs#dup"),
+            ],
+            candidates_total: 3,
+            overloads: 0,
+        });
+        let mixed_classified = classify(&mixed);
+        assert_eq!(mixed_classified.code, ErrorCode::Ambiguous);
+        assert_eq!(
+            mixed_classified.remedy,
+            Some(Remedy::ReplaceInput {
+                input: "dup".into(),
+                value: "sym:src/ok.rs#dup".into(),
+            })
+        );
+        let mixed_block = block(&render_error("impact_analysis", Some(&args), &mixed));
+        assert_eq!(
+            mixed_block["error"]["candidates"],
+            json!(["sym:src/ok.rs#dup"])
+        );
+        assert_eq!(
+            mixed_block["error"]["remedy"],
+            json!({
+                "tool": "impact_analysis",
+                "arguments": {"project": "/repo", "target": "sym:src/ok.rs#dup"}
+            })
+        );
+
+        let all_unusable = anyhow::Error::new(TargetError::Ambiguous {
+            input: "dup".into(),
+            candidates: vec![candidate(""), candidate("sym:src/a\\b.rs#dup")],
+            candidates_total: 2,
+            overloads: 0,
+        });
+        let none_classified = classify(&all_unusable);
+        assert_eq!(none_classified.code, ErrorCode::Ambiguous);
+        assert_eq!(none_classified.remedy, None);
+        let none_block = block(&render_error("impact_analysis", Some(&args), &all_unusable));
+        assert_eq!(
+            none_block["error"].get("remedy"),
+            Some(&Value::Null),
+            "remedy key must be explicitly present as null: {none_block:?}"
+        );
+        assert!(
+            none_block["error"].get("candidates").is_none(),
+            "{none_block:?}"
+        );
+        assert_eq!(none_block["next"], json!([]));
+
+        // Duplicate `@line` handles (same-line overloads) cannot disambiguate and must
+        // be skipped in `candidates`, `next[]`, and `remedy`.
+        let dup_same_line = anyhow::Error::new(TargetError::Ambiguous {
+            input: "dup".into(),
+            candidates: vec![
+                candidate("sym:src/ok.rs#dup@1"),
+                candidate("sym:src/ok.rs#dup@1"),
+            ],
+            candidates_total: 2,
+            overloads: 2,
+        });
+        assert_eq!(classify(&dup_same_line).remedy, None);
+        let dup_block = block(&render_error(
+            "impact_analysis",
+            Some(&args),
+            &dup_same_line,
+        ));
+        assert_eq!(dup_block["error"].get("remedy"), Some(&Value::Null));
+        assert!(dup_block["error"].get("candidates").is_none());
+        assert_eq!(dup_block["next"], json!([]));
+
+        let dup_and_unique = anyhow::Error::new(TargetError::Ambiguous {
+            input: "dup".into(),
+            candidates: vec![
+                candidate("sym:src/ok.rs#dup@1"),
+                candidate("sym:src/ok.rs#dup@1"),
+                candidate("sym:src/ok.rs#dup@9"),
+            ],
+            candidates_total: 3,
+            overloads: 3,
+        });
+        assert_eq!(
+            classify(&dup_and_unique).remedy,
+            Some(Remedy::ReplaceInput {
+                input: "dup".into(),
+                value: "sym:src/ok.rs#dup@9".into(),
+            })
+        );
+        let dup_unique_block = block(&render_error(
+            "impact_analysis",
+            Some(&args),
+            &dup_and_unique,
+        ));
+        assert_eq!(
+            dup_unique_block["error"]["candidates"],
+            json!(["sym:src/ok.rs#dup@9"])
+        );
+    }
+
+    #[test]
+    fn edit_check_ambiguous_skips_unusable_handles_and_omits_remedy_when_none_remain() {
+        // Use the identical handle-eligible request for both negative and positive
+        // cases so next[]'s same-file filter cannot mask an erroneous follow-up.
+        let args: Map<String, Value> = serde_json::from_value(json!({
+            "project": "/repo",
+            "file_path": "src/ok.rs",
+            "target": "dup",
+            "replacement": "fn dup() {}"
+        }))
+        .unwrap();
+
+        // Invalid handles are omitted from `candidates` and `next[]`, while `remedy`
+        // still carries the first uniquely disambiguating declaration line.
+        let all_invalid = anyhow::Error::new(EditCheckRefusal::Ambiguous {
+            message: "ambiguous".into(),
+            lines: vec![10, 20],
+            handles: vec!["sym:src/a\\b.rs#dup@10".into(), "".into()],
+        });
+        let classified_invalid = classify(&all_invalid);
+        assert_eq!(classified_invalid.code, ErrorCode::Ambiguous);
+        assert_eq!(
+            classified_invalid.remedy,
+            Some(Remedy::retry_with("line", json!(10)))
+        );
+        let invalid_block = block(&render_error("edit_check", Some(&args), &all_invalid));
+        assert_eq!(
+            invalid_block["error"]["remedy"],
+            json!({
+                "tool": "edit_check",
+                "arguments": {
+                    "project": "/repo",
+                    "file_path": "src/ok.rs",
+                    "target": "dup",
+                    "replacement": "fn dup() {}",
+                    "line": 10
+                }
+            })
+        );
+        assert!(
+            invalid_block["error"].get("candidates").is_none(),
+            "{invalid_block:?}"
+        );
+        assert_eq!(invalid_block["next"], json!([]));
+
+        // When every matching declaration shares the same line, no `line` retry can
+        // disambiguate, so `remedy` stays `null` and same-line handles are filtered out
+        // of `candidates` and `next[]` even when syntactically parseable.
+        let same_line = anyhow::Error::new(EditCheckRefusal::Ambiguous {
+            message: "ambiguous".into(),
+            lines: vec![10, 10],
+            handles: vec!["sym:src/ok.rs#dup@10".into(), "sym:src/ok.rs#dup@10".into()],
+        });
+        let classified_same = classify(&same_line);
+        assert_eq!(classified_same.code, ErrorCode::Ambiguous);
+        assert_eq!(classified_same.remedy, None);
+        let same_block = block(&render_error("edit_check", Some(&args), &same_line));
+        assert_eq!(
+            same_block["error"].get("remedy"),
+            Some(&Value::Null),
+            "remedy key must be explicitly present as null when no line disambiguates: {same_block:?}"
+        );
+        assert!(same_block["error"].get("candidates").is_none());
+        assert_eq!(same_block["next"], json!([]));
+
+        // When earlier declarations share a line (10, 10) and a later one is unique (25),
+        // `remedy` picks the uniquely disambiguating line (25), while `candidates` and
+        // `next[]` keep only valid handles.
+        let mixed = anyhow::Error::new(EditCheckRefusal::Ambiguous {
+            message: "ambiguous".into(),
+            lines: vec![10, 10, 25],
+            handles: vec![
+                "sym:../escape.rs#dup@10".into(),
+                "sym:../escape.rs#dup@10".into(),
+                "sym:src/ok.rs#dup@25".into(),
+            ],
+        });
+        let classified_mixed = classify(&mixed);
+        assert_eq!(classified_mixed.code, ErrorCode::Ambiguous);
+        assert_eq!(
+            classified_mixed.remedy,
+            Some(Remedy::retry_with("line", json!(25)))
+        );
+        let mixed_block = block(&render_error("edit_check", Some(&args), &mixed));
+        assert_eq!(
+            mixed_block["error"]["candidates"],
+            json!(["sym:src/ok.rs#dup@25"])
+        );
+        assert_eq!(
+            mixed_block["error"]["remedy"],
+            json!({
+                "tool": "edit_check",
+                "arguments": {
+                    "project": "/repo",
+                    "file_path": "src/ok.rs",
+                    "target": "dup",
+                    "replacement": "fn dup() {}",
+                    "line": 25
+                }
+            })
+        );
+        let next_entries = mixed_block["next"].as_array().expect("next array");
+        assert_eq!(
+            next_entries.len(),
+            1,
+            "valid edit_check candidate must populate next[] as positive control: {mixed_block:?}"
+        );
+        assert_eq!(next_entries[0]["tool"], "edit_check");
+        assert_eq!(
+            next_entries[0]["arguments"]["target"],
+            "sym:src/ok.rs#dup@25"
+        );
+        assert_eq!(next_entries[0]["arguments"]["line"], 25);
     }
 }

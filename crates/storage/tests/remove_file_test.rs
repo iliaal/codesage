@@ -31,6 +31,7 @@ fn symbol(name: &str, file_path: &str) -> Symbol {
         is_test: false,
         signature: None,
         overloaded: false,
+        same_line_overload: false,
     }
 }
 

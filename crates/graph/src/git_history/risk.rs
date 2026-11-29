@@ -3064,6 +3064,7 @@ mod tests {
             is_test: false,
             signature: None,
             overloaded: false,
+            same_line_overload: false,
             name: name.to_string(),
             qualified_name: qualified.to_string(),
             kind: SymbolKind::Class,
@@ -3163,6 +3164,7 @@ mod tests {
             is_test: false,
             signature: None,
             overloaded: false,
+            same_line_overload: false,
         };
         let ids = |path: &str| db.file_id_for_path(path).unwrap().unwrap();
         db.insert_symbols(

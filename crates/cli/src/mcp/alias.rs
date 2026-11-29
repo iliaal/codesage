@@ -247,7 +247,7 @@ pub(super) fn rewrite(
             continue;
         };
         match arguments.get(*to) {
-            Some(existing) if existing.as_str().map(str::trim) != value.as_str().map(str::trim) => {
+            Some(existing) if existing != &value => {
                 return Err(McpError::new(
                     ErrorCode::Param,
                     format!(

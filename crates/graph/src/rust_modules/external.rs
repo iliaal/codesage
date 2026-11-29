@@ -1203,7 +1203,7 @@ impl ExternalCrates {
                     .is_some_and(|definitions| {
                         definitions
                             .iter()
-                            .any(|definition| definition.handle() == symbol.handle())
+                            .any(|definition| same_symbol(definition, symbol))
                     }),
         ))
     }
@@ -1811,9 +1811,17 @@ fn self_reexport(surface: &Surface, name: &str, reach: Reach) -> bool {
     })
 }
 
+pub(super) fn same_symbol(a: &Symbol, b: &Symbol) -> bool {
+    a.file_path == b.file_path
+        && a.qualified_name == b.qualified_name
+        && a.kind == b.kind
+        && a.line_start == b.line_start
+        && a.col_start == b.col_start
+}
+
 fn extend_unique(found: &mut Vec<Symbol>, symbols: Vec<Symbol>) {
     for symbol in symbols {
-        if !found.iter().any(|known| known.handle() == symbol.handle()) {
+        if !found.iter().any(|known| same_symbol(known, &symbol)) {
             found.push(symbol);
         }
     }

@@ -38,9 +38,12 @@ pub struct DescribeParams {
     pub sections: Option<Vec<String>>,
 }
 
-/// Entity-naming argument on the tools whose answer is about a symbol, a
-/// feature, or free text.
+/// Entity-naming argument on tools that take the full target grammar (`find_symbol`).
 const SYMBOL_TARGET_DESC: &str = "Preferred spelling of what to look up: a `sym:`/`file:` handle, an indexed path, `path:line`, a qualified or bare name, a `feat_` id, `route:METHOD path`, or `cmd:name`. Alias of `name` — pass one, or the same value in both.";
+
+/// Symbol-only entity-naming argument on tools that use `ResolveOptions::symbol()`
+/// (`find_references`, `find_similar`), which skip path and feature lookup.
+const SYMBOL_ONLY_TARGET_DESC: &str = "Symbol target in the shared target grammar: a `sym:` handle, a qualified symbol name, or a bare symbol name (path and feature lookups are skipped). Alias of `name` — pass one, or the same value in both.";
 
 /// Entity-naming argument on the tools whose answer is about one file.
 const FILE_TARGET_DESC: &str = "Preferred spelling of the file: a `file:`, `sym:`, or `chunk:` handle, an indexed path (a leading `./` is ignored), or `path:line`; a symbol target resolves to its file. Alias of `file_path` — pass one, or the same value in both. A spelling that matches no indexed path and no file in the working tree is E_NOT_FOUND with the nearest candidates, so a bare basename or a path spelled from a subdirectory gets told where the file is; a path the working tree holds is taken as written, so a file you just created reads as unindexed rather than as a miss.";
@@ -53,6 +56,21 @@ const FILE_TARGETS_DESC: &str = "Preferred spelling of the file set: each entry 
 /// Both spellings are accepted while the legacy one is deprecated. Equal
 /// values proceed; different ones are a parameter error naming both, because
 /// picking one would answer a question the caller did not ask.
+fn same_target_spelling(legacy_field: &str, a: &str, b: &str) -> bool {
+    if matches!(legacy_field, "file_path" | "file_paths")
+        || codesage_protocol::Handle::parse(a).is_some()
+        || codesage_protocol::Handle::parse(b).is_some()
+        || a.contains('/')
+        || b.contains('/')
+        || codesage_graph::resolver::split_path_line(a.trim_end()).is_some()
+        || codesage_graph::resolver::split_path_line(b.trim_end()).is_some()
+    {
+        a == b
+    } else {
+        a.trim() == b.trim()
+    }
+}
+
 pub(crate) fn one_target(
     tool: &str,
     legacy_field: &str,
@@ -60,7 +78,9 @@ pub(crate) fn one_target(
     target: Option<&str>,
 ) -> Result<String> {
     match (legacy, target) {
-        (Some(legacy_value), Some(target_value)) if legacy_value.trim() != target_value.trim() => {
+        (Some(legacy_value), Some(target_value))
+            if !same_target_spelling(legacy_field, legacy_value, target_value) =>
+        {
             Err(McpError::new(
                 ErrorCode::Param,
                 format!(
@@ -106,7 +126,10 @@ pub(crate) fn one_target_list(
 }
 
 fn same_list(a: &[String], b: &[String]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.trim() == y.trim())
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| same_target_spelling("file_paths", x, y))
 }
 
 /// Where two file lists stop agreeing, with both spellings: lengths alone say
@@ -120,7 +143,7 @@ fn list_conflict(
     let index = first
         .iter()
         .zip(second)
-        .position(|(a, b)| a.trim() != b.trim())
+        .position(|(a, b)| !same_target_spelling("file_paths", a, b))
         .unwrap_or_else(|| first.len().min(second.len()));
     let entry = |values: &[String]| match values.get(index) {
         Some(value) => format!("{value:?}"),
@@ -248,6 +271,31 @@ impl FindSymbolParams {
             self.target.as_deref(),
         )
     }
+
+    pub(crate) fn check_indexed_alias_conflict(
+        &self,
+        db: &codesage_storage::Database,
+    ) -> Result<()> {
+        if let (Some(legacy), Some(target)) = (self.name.as_deref(), self.target.as_deref())
+            && legacy != target
+        {
+            for raw in [legacy, target] {
+                if raw != raw.trim() {
+                    let exact = raw.strip_prefix("./").unwrap_or(raw);
+                    if db.file_id_for_path(exact)?.is_some() {
+                        return Err(McpError::new(
+                            ErrorCode::Param,
+                            format!(
+                                "find_symbol: `name` ({legacy:?}) and `target` ({target:?}) name different things; pass one of them"
+                            ),
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -259,7 +307,7 @@ pub struct FindReferencesParams {
         description = "Symbol name to find references for. The primary spelling here, since the target is a name by nature; `target` is an accepted alias."
     )]
     pub name: Option<String>,
-    #[schemars(description = SYMBOL_TARGET_DESC)]
+    #[schemars(description = SYMBOL_ONLY_TARGET_DESC)]
     pub target: Option<String>,
     #[schemars(
         description = "Filter by reference kind: import, include, call, macro_call, instantiation, inheritance, trait_use, type_hint, route_handler"
@@ -287,7 +335,7 @@ pub struct FindSimilarParams {
         description = "DEPRECATED, still accepted: pass `target`. Function/method name to find near-clones of."
     )]
     pub name: Option<String>,
-    #[schemars(description = SYMBOL_TARGET_DESC)]
+    #[schemars(description = SYMBOL_ONLY_TARGET_DESC)]
     pub target: Option<String>,
     #[schemars(
         description = "Minimum Jaccard similarity in [0, 1] (default 0.85). Out-of-range values are clamped, and the applied value is reported under `_meta.clamps`."
@@ -522,7 +570,7 @@ pub struct TracePathParams {
     #[schemars(description = PROJECT_ARG_DESC)]
     pub project: String,
     #[schemars(
-        description = "Origin symbol. Takes the shared target grammar: a `sym:` handle, an indexed path, `path:line`, or a qualified or bare name. There is no single `target` here — a chain needs both ends."
+        description = "Origin symbol. Takes the symbol-shaped arms of the shared target grammar: a `sym:` handle, or a qualified or bare symbol name (path and feature lookups are skipped). There is no single `target` here — a chain needs both ends."
     )]
     pub from: String,
     #[schemars(description = "Symbol the chain should reach, in the same grammar as `from`.")]
@@ -1330,6 +1378,56 @@ mod tests {
         .unwrap();
         assert_eq!(both.target_arg().unwrap(), " search ");
 
+        // Dotted symbol names (including names sharing a source extension such as
+        // `Client.go`) retain trimmed agreement when no distinct whitespace-named
+        // file exists in the index.
+        let db = codesage_storage::Database::open_in_memory().unwrap();
+        for (legacy_val, target_val) in
+            [("Client.send ", "Client.send"), ("Client.go ", "Client.go")]
+        {
+            let dotted: FindSymbolParams = serde_json::from_value(
+                json!({"project": "/p", "name": legacy_val, "target": target_val}),
+            )
+            .unwrap();
+            assert_eq!(dotted.target_arg().unwrap(), legacy_val);
+            dotted.check_indexed_alias_conflict(&db).unwrap();
+        }
+
+        // `path:line` spellings (including line 0 and whitespace-only paths) with differing
+        // whitespace conflict immediately, and root-level whitespace-named files conflict
+        // when indexed.
+        for (legacy_val, target_val) in [
+            (" lib.rs:1", "lib.rs:1"),
+            (" lib.rs:0", "lib.rs:0"),
+            (" :0", ":0"),
+        ] {
+            let path_line_conflict: FindSymbolParams = serde_json::from_value(
+                json!({"project": "/p", "name": legacy_val, "target": target_val}),
+            )
+            .unwrap();
+            assert!(
+                path_line_conflict.target_arg().is_err(),
+                "distinct path:line targets ({legacy_val:?} vs {target_val:?}) must conflict"
+            );
+        }
+        db.upsert_file(&codesage_protocol::FileInfo {
+            path: " lib.rs".to_string(),
+            language: Language::Rust,
+            content_hash: "h_spaced".to_string(),
+            is_test: false,
+        })
+        .unwrap();
+        let root_file_conflict: FindSymbolParams =
+            serde_json::from_value(json!({"project": "/p", "name": " lib.rs", "target": "lib.rs"}))
+                .unwrap();
+        assert_eq!(root_file_conflict.target_arg().unwrap(), " lib.rs");
+        assert!(
+            root_file_conflict
+                .check_indexed_alias_conflict(&db)
+                .is_err(),
+            "indexed whitespace-named root file must conflict with trimmed alias"
+        );
+
         // Both, different: naming two entities in one call is a param error
         // quoting both, never a silent pick.
         let conflict: FindSymbolParams = serde_json::from_value(
@@ -1363,7 +1461,7 @@ mod tests {
             json!({"project": "/p", "target": "src/a.rs"}),
             json!({"project": "/p", "file_path": "src/a.rs"}),
             json!({"project": "/p", "targets": ["src/a.rs"], "target": "src/a.rs"}),
-            json!({"project": "/p", "file_paths": ["src/a.rs"], "file_path": " src/a.rs "}),
+            json!({"project": "/p", "file_paths": ["src/a.rs"], "file_path": "src/a.rs"}),
         ] {
             assert_eq!(
                 risk(spelling.clone()).target_args().unwrap(),
@@ -1383,6 +1481,14 @@ mod tests {
             (
                 json!({"project": "/p", "file_paths": ["src/a.rs"], "targets": ["src/b.rs"]}),
                 ["`targets`", "`file_paths`"],
+            ),
+            (
+                json!({"project": "/p", "file_paths": ["src/a.rs"], "file_path": " src/a.rs "}),
+                ["`file_paths`", "`file_path`"],
+            ),
+            (
+                json!({"project": "/p", "file_path": "src/a.rs ", "target": "src/a.rs"}),
+                ["`file_path`", "`target`"],
             ),
         ] {
             let err = risk(conflict).target_args().unwrap_err().to_string();

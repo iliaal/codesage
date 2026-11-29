@@ -168,7 +168,7 @@ pub fn find_references_with_budget(
             }
         }
     }
-    let to_resolution = attach_handles(
+    let (to_resolution, resolved_targets) = attach_handles(
         db,
         &mut caches,
         &mut results,
@@ -177,14 +177,17 @@ pub fn find_references_with_budget(
         to_budget,
     )?;
     if !aliased.is_empty() {
-        let handles: HashSet<String> = definitions.iter().map(|s| s.handle().to_string()).collect();
+        let definition_ids: HashSet<SymbolIdentity> =
+            definitions.iter().map(symbol_identity).collect();
+        let mut resolved_iter = resolved_targets.into_iter();
         results.retain(|row| {
+            let resolved_id = resolved_iter.next().flatten();
             !aliased.contains(&(
                 row.from_file.clone(),
                 row.line,
                 row.col,
                 row.to_name.clone(),
-            )) || row.to.as_ref().is_some_and(|to| handles.contains(to))
+            )) || resolved_id.is_some_and(|id| definition_ids.contains(&id))
         });
     }
     let ambiguous = definition_count > 1;
@@ -254,12 +257,29 @@ pub fn find_references_with_budget(
     // definition, which every target-taking tool accepts.
     let note = match (ambiguous, note) {
         (true, Some(note)) => {
-            let handles: Vec<String> = definitions.iter().map(|s| s.handle().to_string()).collect();
-            let handles: Vec<&str> = handles.iter().map(String::as_str).collect();
-            Some(format!(
-                "{note} Scope to one with its handle: {}.",
-                sample_list(&handles, MAX_TARGET_CANDIDATES)
-            ))
+            let mut all_handles: Vec<String> = Vec::with_capacity(definitions.len());
+            for s in &definitions {
+                if let Some(h) = caches.unique_handle(s)? {
+                    all_handles.push(h);
+                }
+            }
+            let mut handle_counts: HashMap<&str, usize> = HashMap::with_capacity(all_handles.len());
+            for handle in &all_handles {
+                *handle_counts.entry(handle.as_str()).or_insert(0) += 1;
+            }
+            let handles: Vec<&str> = all_handles
+                .iter()
+                .filter(|h| handle_counts.get(h.as_str()).copied() == Some(1))
+                .map(String::as_str)
+                .collect();
+            if handles.is_empty() {
+                Some(note)
+            } else {
+                Some(format!(
+                    "{note} Scope to one with its handle: {}.",
+                    sample_list(&handles, MAX_TARGET_CANDIDATES)
+                ))
+            }
         }
         (_, note) => note,
     };
@@ -303,6 +323,23 @@ const TO_RESOLUTION_BUDGET: Duration = Duration::from_millis(750);
 /// stops after [`MAX_TO_RESOLUTION_PAIRS`] distinct pairs, and stops at
 /// `budget`; either stop is reported through [`ToResolution`] and rows after
 /// it carry no `to`.
+type SymbolIdentity = (String, String, SymbolKind, u32, u32);
+type ResolvedTargetEntry = (Option<String>, SymbolIdentity);
+
+fn symbol_identity(symbol: &Symbol) -> SymbolIdentity {
+    (
+        symbol.file_path.clone(),
+        symbol.qualified_name.clone(),
+        symbol.kind,
+        symbol.line_start,
+        symbol.col_start,
+    )
+}
+
+/// Populate `from_line` for overloaded callers and `to` for rows that resolve
+/// uniquely to one definition, returning both any resolution cap note and the
+/// per-row resolved internal symbol identity (which remains populated even
+/// when a legacy definition path cannot form a serialized `to` handle).
 fn attach_handles(
     db: &Database,
     caches: &mut EvidenceCaches<'_>,
@@ -310,16 +347,14 @@ fn attach_handles(
     definitions: &[Symbol],
     kind: Option<ReferenceKind>,
     budget: Duration,
-) -> Result<Option<ToResolution>> {
+) -> Result<(Option<ToResolution>, Vec<Option<SymbolIdentity>>)> {
+    let mut resolved_targets: Vec<Option<SymbolIdentity>> = vec![None; rows.len()];
     for row in rows.iter_mut() {
         codesage_protocol::work::checkpoint()?;
         let Some(caller) = row.from_symbol.as_deref() else {
             continue;
         };
-        let symbols = caches.symbols(&row.from_file)?;
-        row.from_line = enclosing_definition(&symbols, caller, row.line)
-            .filter(|s| s.overloaded)
-            .map(|s| s.line_start);
+        row.from_line = caches.caller_line(&row.from_file, caller, row.line, row.col)?;
     }
     let mut deadline = Instant::now() + budget;
     if let Some(work) = codesage_protocol::work::current().and_then(|w| w.deadline()) {
@@ -330,10 +365,13 @@ fn attach_handles(
         let (flags, screen_capped) = redirectable_rows(db, rows, kind)?;
         capped |= screen_capped;
         if !flags.contains(&true) {
-            return Ok(capped.then_some(ToResolution {
-                resolved_pairs: 0,
-                capped,
-            }));
+            return Ok((
+                capped.then_some(ToResolution {
+                    resolved_pairs: 0,
+                    capped,
+                }),
+                resolved_targets,
+            ));
         }
         flags
     } else {
@@ -344,7 +382,8 @@ fn attach_handles(
         [only] => Some(only),
         _ => None,
     };
-    let mut resolved: HashMap<(String, String, ReferenceKind), Option<String>> = HashMap::new();
+    let mut resolved: HashMap<(String, String, ReferenceKind), Option<ResolvedTargetEntry>> =
+        HashMap::new();
     let mut rust_calls = HashMap::new();
     let mut resolved_pairs = HashSet::new();
     let mut go_calls = crate::go_modules::GoCalls::with_deadline(deadline);
@@ -368,10 +407,15 @@ fn attach_handles(
             }
             let candidates =
                 crate::python_bindings::resolve_reference(db, row)?.unwrap_or_default();
-            row.to = match candidates.as_slice() {
-                [only] => Some(only.handle().to_string()),
-                _ => None,
-            };
+            match candidates.as_slice() {
+                [only] => {
+                    row.to = caches.unique_handle(only)?;
+                    resolved_targets[index] = Some(symbol_identity(only));
+                }
+                _ => {
+                    row.to = None;
+                }
+            }
             resolved_pairs.insert(pair);
             continue;
         }
@@ -406,7 +450,8 @@ fn attach_handles(
                     continue;
                 }
             }
-            row.to = Some(only.handle().to_string());
+            row.to = caches.unique_handle(only)?;
+            resolved_targets[index] = Some(symbol_identity(only));
             continue;
         }
         let pair = (row.from_file.clone(), row.to_name.clone());
@@ -449,7 +494,8 @@ fn attach_handles(
             if let Some(candidate) = only
                 && caches.has_evidence(from_file, &row.to_name, candidate)?
             {
-                row.to = Some(candidate.handle().to_string());
+                row.to = caches.unique_handle(candidate)?;
+                resolved_targets[index] = Some(symbol_identity(candidate));
             }
             capped |= modules.capped();
             continue;
@@ -458,18 +504,27 @@ fn attach_handles(
             let definitions = go_calls.resolve(db, row)?.into_targets();
             capped |= go_calls.capped();
             if let Some(definitions) = definitions {
-                let handle = match definitions.as_slice() {
-                    [only] => Some(only.handle().to_string()),
-                    _ => None,
-                };
-                row.to = handle;
+                match definitions.as_slice() {
+                    [only] => {
+                        row.to = caches.unique_handle(only)?;
+                        resolved_targets[index] = Some(symbol_identity(only));
+                    }
+                    _ => {
+                        row.to = None;
+                    }
+                }
                 resolved_pairs.insert(pair);
                 continue;
             }
         }
         let key = (row.from_file.clone(), row.to_name.clone(), row.kind);
         if let Some(cached) = resolved.get(&key) {
-            row.to = cached.clone();
+            if let Some((handle, id)) = cached {
+                row.to = handle.clone();
+                resolved_targets[index] = Some(id.clone());
+            } else {
+                row.to = None;
+            }
             continue;
         }
         let modules = if from_file.ends_with(".rs") {
@@ -488,15 +543,20 @@ fn attach_handles(
         go_calls.retain_fallback_targets(db, row, &mut candidates)?;
         capped |= go_calls.capped();
         capped |= modules.capped();
-        let handle = match candidates.as_slice() {
+        let resolved_entry = match candidates.as_slice() {
             [only] if caches.has_evidence(from_file, &row.to_name, only)? => {
-                Some(only.handle().to_string())
+                Some((caches.unique_handle(only)?, symbol_identity(only)))
             }
             _ => None,
         };
-        row.to = handle.clone();
+        if let Some((handle, id)) = &resolved_entry {
+            row.to = handle.clone();
+            resolved_targets[index] = Some(id.clone());
+        } else {
+            row.to = None;
+        }
         resolved_pairs.insert(pair);
-        resolved.insert(key, handle);
+        resolved.insert(key, resolved_entry);
     }
     let mut constructors = crate::construction::Constructors::default();
     let mut resolver = crate::impact::WalkCache::default();
@@ -531,25 +591,32 @@ fn attach_handles(
             {
                 continue;
             }
-            let handle = definition.handle().to_string();
-            if !added.insert((row.from_file.clone(), row.line, row.col, handle.clone())) {
+            let handle = caches.unique_handle(definition)?;
+            let dedup_key = handle.clone().unwrap_or_else(|| {
+                format!(
+                    "{}#{}@{}",
+                    definition.file_path, definition.qualified_name, definition.line_start
+                )
+            });
+            if !added.insert((row.from_file.clone(), row.line, row.col, dedup_key)) {
                 continue;
             }
             if let Some(caller) = row.from_symbol.as_deref() {
-                row.from_line =
-                    enclosing_definition(&caches.symbols(&row.from_file)?, caller, row.line)
-                        .filter(|s| s.overloaded)
-                        .map(|s| s.line_start);
+                row.from_line = caches.caller_line(&row.from_file, caller, row.line, row.col)?;
             }
-            row.to = Some(handle);
+            row.to = handle;
+            resolved_targets.push(Some(symbol_identity(definition)));
             rows.push(row);
         }
     }
     capped |= resolver.context_capped();
-    Ok(capped.then_some(ToResolution {
-        resolved_pairs: resolved_pairs.len(),
-        capped,
-    }))
+    Ok((
+        capped.then_some(ToResolution {
+            resolved_pairs: resolved_pairs.len(),
+            capped,
+        }),
+        resolved_targets,
+    ))
 }
 
 /// Caller files read per spelling head, and per query, to screen for a
@@ -671,6 +738,8 @@ fn spelling_names(spelling: &str, sym: &Symbol) -> bool {
 struct EvidenceCaches<'a> {
     db: &'a Database,
     symbols: HashMap<String, Arc<Vec<Symbol>>>,
+    caller_indexes: HashMap<String, crate::describe::FileCallerIndex>,
+    same_line_collisions: HashMap<String, HashSet<(String, u32)>>,
     imports: HashMap<String, Arc<Vec<String>>>,
     outgoing: HashMap<String, Arc<Vec<(String, ReferenceKind)>>>,
     modules: Option<Arc<crate::rust_modules::RustModules>>,
@@ -681,10 +750,77 @@ impl<'a> EvidenceCaches<'a> {
         Self {
             db,
             symbols: HashMap::new(),
+            caller_indexes: HashMap::new(),
+            same_line_collisions: HashMap::new(),
             imports: HashMap::new(),
             outgoing: HashMap::new(),
             modules: None,
         }
+    }
+
+    fn caller_line(
+        &mut self,
+        file: &str,
+        caller: &str,
+        line: u32,
+        col: u32,
+    ) -> Result<Option<u32>> {
+        if !self.caller_indexes.contains_key(file) {
+            let syms = self.symbols(file)?;
+            let idx = crate::describe::FileCallerIndex::from_symbols(&syms);
+            self.caller_indexes.insert(file.to_string(), idx);
+        }
+        let Some(idx) = self.caller_indexes.get(file) else {
+            return Ok(None);
+        };
+        Ok(idx.resolve(caller, line, col).and_then(|hit| {
+            if hit.same_line_collision || idx.qualified_name(&hit) != caller {
+                Some(Reference::AMBIGUOUS_FROM_LINE)
+            } else if hit.overloaded {
+                Some(hit.line_start)
+            } else {
+                None
+            }
+        }))
+    }
+
+    fn unique_handle(&mut self, sym: &Symbol) -> Result<Option<String>> {
+        let Some(handle) = sym.try_handle().map(|h| h.to_string()) else {
+            return Ok(None);
+        };
+        if !sym.overloaded {
+            return Ok(Some(handle));
+        }
+        if !self.same_line_collisions.contains_key(&sym.file_path) {
+            let syms = self.symbols(&sym.file_path)?;
+            let mut counts: HashMap<(String, u32), usize> = HashMap::new();
+            for s in syms.iter() {
+                if s.overloaded {
+                    let q = if s.qualified_name.is_empty() {
+                        s.name.clone()
+                    } else {
+                        s.qualified_name.clone()
+                    };
+                    *counts.entry((q, s.line_start)).or_insert(0) += 1;
+                }
+            }
+            let colliding: HashSet<(String, u32)> = counts
+                .into_iter()
+                .filter_map(|(key, count)| (count > 1).then_some(key))
+                .collect();
+            self.same_line_collisions
+                .insert(sym.file_path.clone(), colliding);
+        }
+        let q = if sym.qualified_name.is_empty() {
+            sym.name.clone()
+        } else {
+            sym.qualified_name.clone()
+        };
+        let collides = self
+            .same_line_collisions
+            .get(&sym.file_path)
+            .is_some_and(|set| set.contains(&(q, sym.line_start)));
+        Ok((!collides).then_some(handle))
     }
 
     fn modules(&mut self, db: &Database) -> Result<Arc<crate::rust_modules::RustModules>> {
@@ -864,14 +1000,6 @@ fn file_stem(path: &str) -> &str {
 
 /// The innermost definition named `caller` (as `from_symbol` stores it: the
 /// qualified name, or the bare name for older rows) whose range holds `line`.
-fn enclosing_definition<'a>(symbols: &'a [Symbol], caller: &str, line: u32) -> Option<&'a Symbol> {
-    symbols
-        .iter()
-        .filter(|s| s.qualified_name == caller || s.name == caller)
-        .filter(|s| s.line_start <= line && line <= s.line_end)
-        .max_by_key(|s| s.line_start)
-}
-
 fn distinct_sorted<'a>(items: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     let mut out: Vec<&str> = items.collect();
     out.sort_unstable();
@@ -1072,6 +1200,7 @@ mod tests {
             is_test: false,
             signature: None,
             overloaded: false,
+            same_line_overload: false,
         }
     }
 
@@ -1832,5 +1961,480 @@ mod tests {
         let items = ["a", "b", "c", "d", "e", "f", "g"];
         assert_eq!(sample_list(&items, 5), "a, b, c, d, e, +2 more");
         assert_eq!(sample_list(&items[..2], 5), "a, b");
+    }
+
+    #[test]
+    fn find_references_ambiguity_note_omits_unparseable_handles() {
+        let db = Database::open_in_memory().unwrap();
+        let bad1 = file(&db, "src/bad1\\legacy.rs");
+        let bad2 = file(&db, "src/bad2\\legacy.rs");
+        db.insert_symbols(bad1, &[symbol("dup", "src/bad1\\legacy.rs")])
+            .unwrap();
+        db.insert_symbols(bad2, &[symbol("dup", "src/bad2\\legacy.rs")])
+            .unwrap();
+
+        let all_bad = find_references(
+            &db,
+            &FindReferencesRequest {
+                symbol_name: "dup".to_string(),
+                kind: None,
+            },
+        )
+        .unwrap();
+        assert!(all_bad.ambiguous);
+        let note_all_bad = all_bad.note.as_deref().unwrap_or_default();
+        assert!(
+            !note_all_bad.contains("Scope to one with its handle"),
+            "ambiguity note must not recommend unparseable handles: {note_all_bad}"
+        );
+        assert!(!note_all_bad.contains("sym:src/bad1"), "{note_all_bad}");
+
+        let ok = file(&db, "src/ok.rs");
+        db.insert_symbols(ok, &[symbol("dup", "src/ok.rs")])
+            .unwrap();
+        let mixed = find_references(
+            &db,
+            &FindReferencesRequest {
+                symbol_name: "dup".to_string(),
+                kind: None,
+            },
+        )
+        .unwrap();
+        assert!(mixed.ambiguous);
+        let note_mixed = mixed.note.as_deref().unwrap_or_default();
+        assert!(
+            note_mixed.contains("Scope to one with its handle: sym:src/ok.rs#dup."),
+            "ambiguity note must list only usable handles: {note_mixed}"
+        );
+        assert!(!note_mixed.contains("sym:src/bad"), "{note_mixed}");
+    }
+
+    #[test]
+    fn find_references_retains_rust_alias_rows_for_legacy_targets_without_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".codesage")).unwrap();
+        std::fs::create_dir_all(root.join("caller/src")).unwrap();
+        std::fs::create_dir_all(root.join("bad\\crate/src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"caller\", \"bad\\\\crate\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("bad\\crate/Cargo.toml"),
+            "[package]\nname = \"legacy_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let legacy_src = "pub fn legacy_fn() {}\n";
+        std::fs::write(root.join("bad\\crate/src/lib.rs"), legacy_src).unwrap();
+        std::fs::write(
+            root.join("caller/Cargo.toml"),
+            "[package]\nname = \"caller\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlegacy_crate = { path = \"../bad\\\\crate\" }\n",
+        )
+        .unwrap();
+        let caller_src =
+            "use legacy_crate::legacy_fn as aliased_fn;\npub fn caller() {\n    aliased_fn();\n}\n";
+        std::fs::write(root.join("caller/src/lib.rs"), caller_src).unwrap();
+
+        let db = Database::open(&root.join(".codesage/index.db")).unwrap();
+        crate::full_index(root, &db, &[], false).unwrap();
+        let legacy_path = "bad\\crate/src/lib.rs";
+        let caller_path = "caller/src/lib.rs";
+        let legacy_id = db
+            .upsert_file(&FileInfo {
+                path: legacy_path.to_string(),
+                language: Language::Rust,
+                content_hash: codesage_parser::discover::content_hash(legacy_src.as_bytes()),
+                is_test: false,
+            })
+            .unwrap();
+        let mut legacy_sym = symbol("legacy_fn", legacy_path);
+        legacy_sym.visibility = Some(codesage_protocol::Visibility::Public);
+        db.insert_symbols(legacy_id, &[legacy_sym]).unwrap();
+
+        let out = find_references(
+            &db,
+            &FindReferencesRequest {
+                symbol_name: "legacy_fn".to_string(),
+                kind: None,
+            },
+        )
+        .unwrap();
+        let aliased_call = out
+            .results
+            .iter()
+            .find(|r| r.to_name == "aliased_fn" && r.kind == ReferenceKind::Call)
+            .unwrap_or_else(|| {
+                panic!(
+                    "resolved Rust alias row for legacy target must be retained; got results={:?}",
+                    out.results
+                )
+            });
+        assert_eq!(aliased_call.from_file, caller_path);
+        assert_eq!(
+            aliased_call.to, None,
+            "unparseable legacy target handle must be omitted from serialized `to`"
+        );
+    }
+
+    #[test]
+    fn find_references_ambiguity_note_omits_colliding_same_line_handles() {
+        let db = Database::open_in_memory().unwrap();
+        let file_id = file(&db, "src/overloads.cpp");
+        let make_ov = |name: &str, line: u32, col: u32| {
+            let mut s = symbol_at(name, "src/overloads.cpp", line, line);
+            s.col_start = col;
+            s.col_end = col + 10;
+            s.overloaded = true;
+            s
+        };
+        db.insert_symbols(
+            file_id,
+            &[
+                make_ov("same_line_fn", 1, 0),
+                make_ov("same_line_fn", 1, 20),
+                make_ov("mixed_fn", 2, 0),
+                make_ov("mixed_fn", 2, 20),
+                make_ov("mixed_fn", 8, 0),
+            ],
+        )
+        .unwrap();
+
+        let all_same = find_references(
+            &db,
+            &FindReferencesRequest {
+                symbol_name: "same_line_fn".to_string(),
+                kind: None,
+            },
+        )
+        .unwrap();
+        assert!(all_same.ambiguous);
+        let note = all_same.note.as_deref().unwrap_or_default();
+        assert!(
+            !note.contains("Scope to one with its handle"),
+            "ambiguity note must not advertise colliding same-line @1 handle: {note}"
+        );
+
+        let mixed = find_references(
+            &db,
+            &FindReferencesRequest {
+                symbol_name: "mixed_fn".to_string(),
+                kind: None,
+            },
+        )
+        .unwrap();
+        assert!(mixed.ambiguous);
+        let mixed_note = mixed.note.as_deref().unwrap_or_default();
+        assert!(
+            mixed_note.contains("sym:src/overloads.cpp#mixed_fn@8"),
+            "ambiguity note must retain unique @8 handle: {mixed_note}"
+        );
+        assert!(
+            !mixed_note.contains("mixed_fn@2"),
+            "ambiguity note must omit colliding @2 handle: {mixed_note}"
+        );
+
+        // Rust same-line function + macro pair: a normal call resolves only to the
+        // function, but `row.to` must omit the colliding `@1` handle.
+        let rust_file = file(&db, "src/fn_macro_pair.rs");
+        let mut fn_sym = symbol_at("pair_sym", "src/fn_macro_pair.rs", 1, 1);
+        fn_sym.kind = SymbolKind::Function;
+        fn_sym.col_start = 0;
+        fn_sym.col_end = 15;
+        fn_sym.overloaded = true;
+        let mut mac_sym = symbol_at("pair_sym", "src/fn_macro_pair.rs", 1, 1);
+        mac_sym.kind = SymbolKind::Macro;
+        mac_sym.col_start = 17;
+        mac_sym.col_end = 40;
+        mac_sym.overloaded = true;
+        db.insert_symbols(rust_file, &[fn_sym, mac_sym]).unwrap();
+        db.insert_references(
+            rust_file,
+            &[reference_at(
+                "pair_sym",
+                "src/fn_macro_pair.rs",
+                None,
+                4,
+                ReferenceKind::Call,
+            )],
+        )
+        .unwrap();
+        let pair_refs = find_references(
+            &db,
+            &FindReferencesRequest {
+                symbol_name: "pair_sym".to_string(),
+                kind: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(pair_refs.results.len(), 1);
+        assert_eq!(
+            pair_refs.results[0].to, None,
+            "colliding same-line fn/macro @1 handle must be omitted from find_references.to: {:?}",
+            pair_refs.results[0]
+        );
+
+        // Same-file shortcut (`mod dual; fn dual() { dual(); }`): `mod dual;` is excluded from
+        // `definitions` so `sole_definition` hits the same-file shortcut, yet `row.to` must
+        // still omit the colliding `#dual@1` handle.
+        let dual_file = file(&db, "src/dual_mod_fn.rs");
+        let mut mod_decl = symbol_at("dual", "src/dual_mod_fn.rs", 1, 1);
+        mod_decl.kind = SymbolKind::Module;
+        mod_decl.col_start = 0;
+        mod_decl.col_end = 9;
+        mod_decl.overloaded = true;
+        let mut dual_fn = symbol_at("dual", "src/dual_mod_fn.rs", 1, 1);
+        dual_fn.kind = SymbolKind::Function;
+        dual_fn.col_start = 10;
+        dual_fn.col_end = 30;
+        dual_fn.overloaded = true;
+        db.insert_symbols(dual_file, &[mod_decl, dual_fn]).unwrap();
+        db.insert_references(
+            dual_file,
+            &[Reference {
+                col: 21,
+                ..reference_at(
+                    "dual",
+                    "src/dual_mod_fn.rs",
+                    Some("dual"),
+                    1,
+                    ReferenceKind::Call,
+                )
+            }],
+        )
+        .unwrap();
+        let dual_refs = find_references(
+            &db,
+            &FindReferencesRequest {
+                symbol_name: "dual".to_string(),
+                kind: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(dual_refs.results.len(), 1);
+        assert_eq!(
+            dual_refs.results[0].to, None,
+            "same-file shortcut must omit colliding mod/fn @1 handle from `to`: {:?}",
+            dual_refs.results[0]
+        );
+        assert_eq!(
+            dual_refs.results[0].from_handle(),
+            None,
+            "colliding same-line caller handle must be omitted from `from`: {:?}",
+            dual_refs.results[0]
+        );
+        let wire = serde_json::to_value(&dual_refs.results[0]).unwrap();
+        assert!(
+            wire.get("from").is_none(),
+            "wire JSON must omit `from`: {wire}"
+        );
+        assert!(wire.get("to").is_none(), "wire JSON must omit `to`: {wire}");
+        assert_eq!(wire["from_symbol"], "dual");
+
+        // Nested same-line callers (`fn run() { fn run() { sink(); }sink(); }`) must omit
+        // the colliding `#run@1` handle from `from` for both calls.
+        let nested_file = file(&db, "src/nested_refs.rs");
+        let mut outer_run = symbol_at("run", "src/nested_refs.rs", 1, 1);
+        outer_run.col_start = 0;
+        outer_run.col_end = 41;
+        outer_run.overloaded = true;
+        let mut inner_run = symbol_at("run", "src/nested_refs.rs", 1, 1);
+        inner_run.col_start = 11;
+        inner_run.col_end = 33;
+        inner_run.overloaded = true;
+        let sink_fn = symbol_at("nested_ref_sink", "src/nested_refs.rs", 3, 5);
+        db.insert_symbols(nested_file, &[outer_run, inner_run, sink_fn])
+            .unwrap();
+        db.insert_references(
+            nested_file,
+            &[
+                Reference {
+                    col: 22,
+                    ..reference_at(
+                        "nested_ref_sink",
+                        "src/nested_refs.rs",
+                        Some("run"),
+                        1,
+                        ReferenceKind::Call,
+                    )
+                },
+                Reference {
+                    col: 33,
+                    ..reference_at(
+                        "nested_ref_sink",
+                        "src/nested_refs.rs",
+                        Some("run"),
+                        1,
+                        ReferenceKind::Call,
+                    )
+                },
+            ],
+        )
+        .unwrap();
+        let nested_refs = find_references(
+            &db,
+            &FindReferencesRequest {
+                symbol_name: "nested_ref_sink".to_string(),
+                kind: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(nested_refs.results.len(), 2);
+        for row in &nested_refs.results {
+            assert_eq!(
+                row.from_handle(),
+                None,
+                "colliding #run@1 must be omitted: {row:?}"
+            );
+            let row_json = serde_json::to_value(row).unwrap();
+            assert!(row_json.get("from").is_none(), "{row_json}");
+            assert_eq!(row_json["from_symbol"], "run");
+        }
+
+        // `find_symbol` must omit colliding same-line `@1` handles from BOTH
+        // `target.resolved[0]` AND `results[0]` when `mod solo; fn solo() {}`
+        // share line 1, across bare-name, `path:line`, and kind-filtered handle queries.
+        let solo_file = db
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "src/solo.rs".to_string(),
+                language: codesage_protocol::Language::Rust,
+                content_hash: "h_solo_find".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        let mut solo_mod = symbol("solo", "src/solo.rs");
+        solo_mod.kind = SymbolKind::Module;
+        solo_mod.line_start = 1;
+        solo_mod.line_end = 1;
+        solo_mod.col_start = 0;
+        solo_mod.col_end = 9;
+        let mut solo_fn = symbol("solo", "src/solo.rs");
+        solo_fn.kind = SymbolKind::Function;
+        solo_fn.line_start = 1;
+        solo_fn.line_end = 1;
+        solo_fn.col_start = 10;
+        solo_fn.col_end = 25;
+        db.insert_symbols(solo_file, &[solo_mod, solo_fn]).unwrap();
+        for (query, kind) in [
+            ("solo", None),
+            ("src/solo.rs:1", None),
+            ("sym:src/solo.rs#solo@1", Some(SymbolKind::Function)),
+        ] {
+            let found = find_symbol(
+                &db,
+                &FindSymbolRequest {
+                    name: query.to_string(),
+                    kind,
+                },
+            )
+            .unwrap();
+            assert_eq!(found.results.len(), 1, "{query} must return fn solo");
+            assert_eq!(found.results[0].kind, SymbolKind::Function);
+            assert_eq!(
+                found.results[0].try_handle(),
+                None,
+                "{query} result must suppress colliding @1 handle"
+            );
+            let json = serde_json::to_value(&found).unwrap();
+            assert!(
+                json["results"][0].get("handle").is_none(),
+                "{query} results[0] JSON must omit colliding handle: {json}"
+            );
+            assert!(
+                json["target"]["resolved"][0].get("handle").is_none(),
+                "{query} target.resolved[0] JSON must omit colliding handle: {json}"
+            );
+        }
+
+        // Bare-name lookup of a C frameless definition (`name = "flf_fn"`,
+        // `qualified_name = "zflf_flf_fn_0"`) must derive BOTH `overloaded` and
+        // `same_line_overload` from the full file so a sibling `struct zflf_flf_fn_0`
+        // (different `name`, same `qualified_name`) is never missed:
+        // - on different lines: emits disambiguating `@line` handle;
+        // - on the same line: omits the ambiguous handle from BOTH target and results.
+        let c_diff_file = db
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "src/c_diff.c".to_string(),
+                language: codesage_protocol::Language::C,
+                content_hash: "h_c_diff".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        let mut c_fn_diff = symbol("flf_diff", "src/c_diff.c");
+        c_fn_diff.qualified_name = "zflf_flf_diff_0".to_string();
+        c_fn_diff.kind = SymbolKind::Function;
+        c_fn_diff.line_start = 10;
+        c_fn_diff.line_end = 15;
+        let mut c_struct_diff = symbol("zflf_flf_diff_0", "src/c_diff.c");
+        c_struct_diff.qualified_name = "zflf_flf_diff_0".to_string();
+        c_struct_diff.kind = SymbolKind::Struct;
+        c_struct_diff.line_start = 2;
+        c_struct_diff.line_end = 4;
+        db.insert_symbols(c_diff_file, &[c_struct_diff, c_fn_diff])
+            .unwrap();
+
+        let diff_found = find_symbol(
+            &db,
+            &FindSymbolRequest {
+                name: "flf_diff".to_string(),
+                kind: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(diff_found.results.len(), 1);
+        assert!(diff_found.results[0].overloaded);
+        assert!(!diff_found.results[0].same_line_overload);
+        let diff_json = serde_json::to_value(&diff_found).unwrap();
+        assert_eq!(
+            diff_json["results"][0]["handle"],
+            "sym:src/c_diff.c#zflf_flf_diff_0@10"
+        );
+        assert_eq!(
+            diff_json["target"]["resolved"][0]["handle"],
+            "sym:src/c_diff.c#zflf_flf_diff_0@10"
+        );
+
+        let c_same_file = db
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "src/c_same.c".to_string(),
+                language: codesage_protocol::Language::C,
+                content_hash: "h_c_same".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        let mut c_fn_same = symbol("flf_same", "src/c_same.c");
+        c_fn_same.qualified_name = "zflf_flf_same_0".to_string();
+        c_fn_same.kind = SymbolKind::Function;
+        c_fn_same.line_start = 10;
+        c_fn_same.line_end = 10;
+        let mut c_struct_same = symbol("zflf_flf_same_0", "src/c_same.c");
+        c_struct_same.qualified_name = "zflf_flf_same_0".to_string();
+        c_struct_same.kind = SymbolKind::Struct;
+        c_struct_same.line_start = 10;
+        c_struct_same.line_end = 10;
+        db.insert_symbols(c_same_file, &[c_struct_same, c_fn_same])
+            .unwrap();
+
+        let same_found = find_symbol(
+            &db,
+            &FindSymbolRequest {
+                name: "flf_same".to_string(),
+                kind: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(same_found.results.len(), 1);
+        assert!(same_found.results[0].overloaded);
+        assert!(same_found.results[0].same_line_overload);
+        let same_json = serde_json::to_value(&same_found).unwrap();
+        assert!(
+            same_json["results"][0].get("handle").is_none(),
+            "same-line C frameless/struct collision must omit handle from results[0]: {same_json}"
+        );
+        assert!(
+            same_json["target"]["resolved"][0].get("handle").is_none(),
+            "same-line C frameless/struct collision must omit handle from target: {same_json}"
+        );
     }
 }

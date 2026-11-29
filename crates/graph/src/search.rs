@@ -2721,7 +2721,11 @@ pub(crate) fn annotate_with_symbols(db: &Database, results: &mut [SearchResult])
 
         let overlapping: Vec<SymbolSummary> = symbols
             .iter()
-            .filter(|s| s.line_start <= result.end_line && s.line_end >= result.start_line)
+            .filter(|s| {
+                s.line_start <= s.line_end
+                    && s.line_start <= result.end_line
+                    && s.line_end >= result.start_line
+            })
             .map(|s| SymbolSummary {
                 name: s.name.clone(),
                 qualified_name: s.qualified_name.clone(),

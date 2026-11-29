@@ -221,7 +221,23 @@ pub(crate) fn cmd_overview(json: bool) -> Result<()> {
     if !overview.hot_symbols.is_empty() {
         println!("Hot product symbols (name-based reference sites):");
         for row in &overview.hot_symbols {
-            println!("  {}  {}", row.fan_in, row.handle);
+            if !row.handle.is_empty() {
+                println!("  {}  {}", row.fan_in, row.handle);
+            } else if let (Some(name), Some(path), Some(line)) =
+                (&row.name, &row.file_path, row.line_start)
+            {
+                if let Some(col) = row.col_start {
+                    println!("  {}  {} ({}:{}:{})", row.fan_in, name, path, line, col);
+                } else {
+                    println!("  {}  {} ({}:{})", row.fan_in, name, path, line);
+                }
+            } else {
+                println!(
+                    "  {}  {}",
+                    row.fan_in,
+                    row.name.as_deref().unwrap_or("<symbol>")
+                );
+            }
         }
     }
     if !overview.recovery.is_empty() {

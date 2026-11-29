@@ -1601,7 +1601,7 @@ fn collect_sibling_symbols(
                 continue;
             }
             out.push(SiblingSymbol {
-                handle: s.handle().to_string(),
+                handle: s.try_handle().map(|h| h.to_string()).unwrap_or_default(),
                 name: s.name,
                 kind: s.kind,
                 line: s.line_start,
@@ -3021,6 +3021,7 @@ mod tests {
                 is_test: false,
                 signature: None,
                 overloaded: false,
+                same_line_overload: false,
             })
             .collect();
         db.insert_symbols(repo, &syms).unwrap();

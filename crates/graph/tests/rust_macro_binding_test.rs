@@ -1,5 +1,6 @@
 use codesage_graph::{
-    DescribeOptions, describe, find_references, full_index, impact_analysis, trace_call_path,
+    DescribeOptions, ResolveOptions, TargetError, describe, find_references, full_index,
+    impact_analysis, resolve_target, trace_call_path,
 };
 use codesage_protocol::{
     CallPathRequest, DescribeDetail, FindReferencesRequest, ImpactRequest, ImpactTarget,
@@ -194,24 +195,43 @@ fn qualified_macro_ignores_an_exact_spelling_method_in_another_module() {
 
 #[test]
 fn qualified_same_line_macro_and_function_are_separate_namespace_candidates() {
-    for (calls, kinds) in [
+    for (calls, aliased_fns, kinds) in [
         (
             "crate::dual!(); crate::dual();",
+            "pub fn run_alias_macro() { alias!(); }\npub fn run_alias_fn() { alias(); }",
             [ReferenceKind::MacroCall, ReferenceKind::Call],
         ),
         (
             "crate::dual(); crate::dual!();",
+            "pub fn run_alias_fn() { alias(); }\npub fn run_alias_macro() { alias!(); }",
             [ReferenceKind::Call, ReferenceKind::MacroCall],
         ),
     ] {
+        // Same-line definitions share `sym:src/lib.rs#dual@1`, so `row.to` must
+        // omit the colliding handle (which cannot disambiguate either target),
+        // while internal namespace resolution still binds both `MacroCall` and
+        // `Call` in either order (verified by retaining aliased calls from
+        // `src/aliased.rs`, which `find_references` keeps only when
+        // `attach_handles` uniquely resolves each call's internal target
+        // identity).
         let caller = format!("pub fn run() {{ {calls} }}\n");
+        let aliased_src = format!("use crate::dual as alias;\n{aliased_fns}\n");
         let (_root, db) = project(&[
             (
                 "src/lib.rs",
-                "#[macro_export] macro_rules! dual { () => {} } pub fn dual() {}\npub mod caller;\n",
+                "#[macro_export] macro_rules! dual { () => {} } pub fn dual() {}\npub mod caller;\npub mod aliased;\n",
             ),
             ("src/caller.rs", &caller),
+            ("src/aliased.rs", &aliased_src),
         ]);
+        let collision =
+            resolve_target(&db, "sym:src/lib.rs#dual@1", ResolveOptions::default()).unwrap();
+        let collision_err = TargetError::of(&collision).expect("same-line @1 must be ambiguous");
+        assert!(
+            collision_err.handles().is_empty(),
+            "colliding @1 handle must not be offered for retry: {collision_err}"
+        );
+
         let report = find_references(
             &db,
             &FindReferencesRequest {
@@ -221,20 +241,32 @@ fn qualified_same_line_macro_and_function_are_separate_namespace_candidates() {
         )
         .unwrap();
         assert_eq!(report.definition_count, 2);
-        assert_eq!(report.results.len(), 2);
+        let direct: Vec<_> = report
+            .results
+            .iter()
+            .filter(|row| {
+                matches!(row.kind, ReferenceKind::Call | ReferenceKind::MacroCall)
+                    && row.to_name.ends_with("dual")
+            })
+            .collect();
+        let aliased: Vec<_> = report
+            .results
+            .iter()
+            .filter(|row| row.to_name == "alias")
+            .collect();
         assert_eq!(
-            report
-                .results
-                .iter()
-                .map(|row| row.kind)
-                .collect::<Vec<_>>(),
-            kinds
+            direct.iter().map(|row| row.kind).collect::<Vec<_>>(),
+            kinds,
+            "{report:?}"
+        );
+        assert_eq!(
+            aliased.iter().map(|row| row.kind).collect::<Vec<_>>(),
+            kinds,
+            "same-line macro and function aliases must both resolve in separate namespaces: {report:?}"
         );
         assert!(
-            report
-                .results
-                .iter()
-                .all(|row| row.to.as_deref() == Some("sym:src/lib.rs#dual@1"))
+            report.results.iter().all(|row| row.to.is_none()),
+            "colliding same-line @1 handle must be omitted from row.to: {report:?}"
         );
         for kind in kinds {
             let filtered = find_references(
@@ -245,12 +277,38 @@ fn qualified_same_line_macro_and_function_are_separate_namespace_candidates() {
                 },
             )
             .unwrap();
-            assert_eq!(filtered.results.len(), 1);
-            assert_eq!(filtered.results[0].kind, kind);
-            assert_eq!(
-                filtered.results[0].to.as_deref(),
-                Some("sym:src/lib.rs#dual@1")
-            );
+            assert_eq!(filtered.results.len(), 2, "{filtered:?}");
+            assert!(filtered.results.iter().all(|row| row.kind == kind));
+            assert!(filtered.results.iter().all(|row| row.to.is_none()));
+        }
+
+        // When the macro and function sit on distinct lines, qualified calls in
+        // either order still resolve to their distinct `@line` handles.
+        let distinct_caller = format!("pub fn run() {{ {calls} }}\n");
+        let (_root2, db2) = project(&[
+            (
+                "src/lib.rs",
+                "#[macro_export] macro_rules! dual { () => {} }\npub fn dual() {}\npub mod caller;\n",
+            ),
+            ("src/caller.rs", &distinct_caller),
+        ]);
+        let distinct = find_references(
+            &db2,
+            &FindReferencesRequest {
+                symbol_name: "dual".into(),
+                kind: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(distinct.definition_count, 2);
+        assert_eq!(distinct.results.len(), 2);
+        for row in &distinct.results {
+            let expected = if row.kind == ReferenceKind::MacroCall {
+                "sym:src/lib.rs#dual@1"
+            } else {
+                "sym:src/lib.rs#dual@2"
+            };
+            assert_eq!(row.to.as_deref(), Some(expected), "{row:?}");
         }
     }
 }

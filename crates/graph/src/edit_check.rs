@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 #[cfg(unix)]
 use std::io::Read;
 use std::path::{Component, Path};
@@ -248,8 +249,8 @@ fn declaration_name(qualified: &str) -> &str {
 
 /// `sym:<file>#<name>@<line>` for one declaration at HEAD. Minted from the
 /// pinned source, independent of any optional signature cache.
-fn declaration_handle(file: &str, symbol: &str, line: usize) -> String {
-    Handle::symbol(file, symbol, u32::try_from(line).ok()).to_string()
+fn declaration_handle(file: &str, symbol: &str, line: usize) -> Option<String> {
+    Handle::try_symbol(file, symbol, u32::try_from(line).ok()).map(|h| h.to_string())
 }
 
 #[cfg(unix)]
@@ -472,21 +473,43 @@ fn check_source_cached(
         }
         several => {
             let lines: Vec<usize> = several.iter().map(|n| n.start_position().row + 1).collect();
-            let handles: Vec<String> = lines
+            let mut line_counts: HashMap<usize, usize> = HashMap::with_capacity(lines.len());
+            for &line in &lines {
+                *line_counts.entry(line).or_insert(0) += 1;
+            }
+            let unique_lines: Vec<usize> = lines
                 .iter()
-                .map(|line| declaration_handle(file, symbol, *line))
+                .copied()
+                .filter(|line| line_counts.get(line).copied() == Some(1))
                 .collect();
-            return Err(EditCheckRefusal::Ambiguous {
-                message: format!(
-                    "expected one declaration named '{symbol}' at HEAD; found {} starting at lines {} (supply `line` or one of {} to disambiguate)",
+            let handles: Vec<String> = unique_lines
+                .iter()
+                .filter_map(|line| declaration_handle(file, symbol, *line))
+                .collect();
+            let line_list = lines
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let message = if unique_lines.is_empty() {
+                format!(
+                    "expected one declaration named '{symbol}' at HEAD; found {} starting at lines {line_list} (declarations share a line and cannot be disambiguated by `line` alone)",
+                    lines.len()
+                )
+            } else if handles.is_empty() {
+                format!(
+                    "expected one declaration named '{symbol}' at HEAD; found {} starting at lines {line_list} (supply `line` to disambiguate)",
+                    lines.len()
+                )
+            } else {
+                format!(
+                    "expected one declaration named '{symbol}' at HEAD; found {} starting at lines {line_list} (supply `line` or one of {} to disambiguate)",
                     lines.len(),
-                    lines
-                        .iter()
-                        .map(usize::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", "),
                     handles.join(", ")
-                ),
+                )
+            };
+            return Err(EditCheckRefusal::Ambiguous {
+                message,
                 lines,
                 handles,
             }
@@ -735,4 +758,98 @@ fn rust_callers(
         }
     }
     (result, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambiguous_refusal_omits_unparseable_handles_from_payload_and_message() {
+        let source = "fn dup() {}\nfn dup(x: i32) {}\n";
+        let err = check_source_cached(
+            source,
+            Language::Rust,
+            "src/a\\b.rs",
+            "dup",
+            None,
+            "fn dup(x: i32, y: i32) {}",
+            &[],
+        )
+        .expect_err("duplicate declaration must be refused as ambiguous");
+        let refusal = err
+            .downcast_ref::<EditCheckRefusal>()
+            .expect("expected EditCheckRefusal");
+        match refusal {
+            EditCheckRefusal::Ambiguous {
+                message,
+                lines,
+                handles,
+            } => {
+                assert_eq!(lines, &vec![1, 2]);
+                assert!(
+                    handles.is_empty(),
+                    "unsupported path must not emit unparseable handles: {handles:?}"
+                );
+                assert!(
+                    !message.contains("sym:"),
+                    "readable message must not list invalid handles: {message}"
+                );
+                assert!(
+                    message.contains("supply `line` to disambiguate"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Ambiguous refusal, got {other:?}"),
+        }
+
+        // Declarations sharing a single line cannot be disambiguated by `line` alone, so
+        // `handles` must omit non-disambiguating handles even for valid file paths.
+        let same_line_err = check_source_cached(
+            "fn dup() {} fn dup(x: i32) {}\n",
+            Language::Rust,
+            "src/ok.rs",
+            "dup",
+            None,
+            "fn dup(x: i32, y: i32) {}",
+            &[],
+        )
+        .expect_err("same-line duplicate declarations must be refused as ambiguous");
+        match same_line_err
+            .downcast_ref::<EditCheckRefusal>()
+            .expect("expected EditCheckRefusal")
+        {
+            EditCheckRefusal::Ambiguous { lines, handles, .. } => {
+                assert_eq!(lines, &vec![1, 1]);
+                assert!(
+                    handles.is_empty(),
+                    "same-line declarations must not emit non-disambiguating handles: {handles:?}"
+                );
+            }
+            other => panic!("expected Ambiguous refusal, got {other:?}"),
+        }
+
+        // Mixed same-line (line 1) and unique-line (line 2) declarations emit only the
+        // uniquely disambiguating `@2` handle.
+        let mixed_line_err = check_source_cached(
+            "fn dup() {} fn dup(x: i32) {}\nfn dup(x: i32, y: i32) {}\n",
+            Language::Rust,
+            "src/ok.rs",
+            "dup",
+            None,
+            "fn dup(x: i32, y: i32, z: i32) {}",
+            &[],
+        )
+        .expect_err("mixed duplicate declarations must be refused as ambiguous");
+        match mixed_line_err
+            .downcast_ref::<EditCheckRefusal>()
+            .expect("expected EditCheckRefusal")
+        {
+            EditCheckRefusal::Ambiguous { lines, handles, .. } => {
+                assert_eq!(lines, &vec![1, 1, 2]);
+                assert_eq!(handles, &vec!["sym:src/ok.rs#dup@2".to_string()]);
+            }
+            other => panic!("expected Ambiguous refusal, got {other:?}"),
+        }
+    }
 }

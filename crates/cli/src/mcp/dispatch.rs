@@ -161,11 +161,15 @@ fn bundle_is_structural(arguments: &Map<String, Value>) -> bool {
     arguments
         .get("target")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(|target| {
-            target.starts_with("route:")
-                || target.starts_with("cmd:")
-                || Handle::parse(target).is_some()
+        .is_some_and(|raw| {
+            // Parse handles before trimming to match `codesage_graph::resolve_symbols`,
+            // so padded non-handles such as `" file:src/lib.rs"` cannot enter the
+            // interactive lane and then fall through to semantic search.
+            if Handle::parse(raw).is_some() {
+                return true;
+            }
+            let trimmed = raw.trim();
+            trimmed.starts_with("route:") || trimmed.starts_with("cmd:")
         })
 }
 
@@ -236,24 +240,37 @@ fn resolve_file(root: &Path, db: &Database, input: &str, nearest: bool) -> anyho
     use codesage_graph::{ResolveOptions, TargetError, resolve_target};
     use codesage_protocol::{Handle, TargetKind};
 
+    // Parse handles before trimming so paths with trailing spaces (e.g.
+    // `file:src/lib.rs `) remain distinct from `file:src/lib.rs`.
+    let is_handle = Handle::parse(input).is_some();
     let trimmed = input.trim();
+    let display_input = if is_handle { input } else { trimmed };
     let unsupported = |kind| {
         Err(TargetError::Unsupported {
-            input: trimmed.to_string(),
+            input: display_input.to_string(),
             kind,
             accepted: FILE_TARGET_KINDS,
         }
         .into())
     };
-    for (prefix, kind) in [("route:", TargetKind::Route), ("cmd:", TargetKind::Command)] {
-        if trimmed.starts_with(prefix) {
-            return unsupported(kind);
+    if !is_handle {
+        for (prefix, kind) in [("route:", TargetKind::Route), ("cmd:", TargetKind::Command)] {
+            if trimmed.starts_with(prefix) {
+                return unsupported(kind);
+            }
+        }
+        // Check an exact untrimmed path before `resolve_target` can fall back to
+        // its trimmed spelling, so a working-tree-only `src/lib.rs ` is never
+        // mistaken for an indexed `src/lib.rs`.
+        if input != trimmed
+            && let Some(path) = working_tree_file(root, db, input)?
+        {
+            return Ok(path);
         }
     }
-    let is_handle = Handle::parse(trimmed).is_some();
     let resolution = resolve_target(
         db,
-        trimmed,
+        input,
         ResolveOptions::file().with_nearest(nearest || is_handle),
     )?;
     match resolution.kind {
@@ -262,6 +279,12 @@ fn resolve_file(root: &Path, db: &Database, input: &str, nearest: bool) -> anyho
         // all the resolver looked for, so the input stands as written unless
         // only its spelling (`src/./x.rs`, `src//x.rs`) kept it from matching.
         TargetKind::Text => {
+            if !is_handle
+                && input != trimmed
+                && let Some(path) = working_tree_file(root, db, input)?
+            {
+                return Ok(path);
+            }
             return Ok(working_tree_file(root, db, trimmed)?.unwrap_or_else(|| trimmed.to_string()));
         }
         kind => return unsupported(kind),
@@ -278,20 +301,37 @@ fn resolve_file(root: &Path, db: &Database, input: &str, nearest: bool) -> anyho
     {
         return Ok(first.to_string());
     }
+    // Same-line overloads in one file omit colliding `@line` handles from
+    // `resolution.resolved`, but a `sym:` handle that matched them still names
+    // that one file unambiguously.
+    if resolution.kind == TargetKind::Symbol
+        && !resolution.guessed()
+        && resolution.candidates_total > 0
+        && let Some(Handle::Symbol { path, .. }) = Handle::parse(input)
+    {
+        return Ok(path);
+    }
     // A path the index does not hold but the working tree does is a file the
     // caller just wrote, not a misspelling of an indexed one: `src/lib.rs` in
     // a new crate suffix-matches every other crate's, and answering with
     // those leads would name the wrong files. Pass it through so the tool
     // reports it unindexed (`unscored`, `unindexed_files`) as it did before
     // the grammar gained the scan.
-    if let Some(path) = working_tree_file(root, db, trimmed)? {
-        return Ok(path);
+    if !is_handle {
+        if input != trimmed
+            && let Some(path) = working_tree_file(root, db, input)?
+        {
+            return Ok(path);
+        }
+        if let Some(path) = working_tree_file(root, db, trimmed)? {
+            return Ok(path);
+        }
     }
     match TargetError::of(&resolution) {
         Some(error) => Err(error.into()),
         // A resolution with no refusal and no path has no file to report.
         None => Err(TargetError::NotFound {
-            input: trimmed.to_string(),
+            input: display_input.to_string(),
             nearest: Vec::new(),
         }
         .into()),
@@ -2349,6 +2389,153 @@ mod tests {
         assert_eq!(
             result.content[0].as_text().unwrap().text,
             "Existing freshness warning"
+        );
+    }
+
+    #[test]
+    fn resolve_file_distinguishes_trailing_space_file_handles_and_rejects_handle_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        for (path, hash) in [("src/lib.rs", "h1"), ("src/lib.rs ", "h2")] {
+            db.upsert_file(&codesage_protocol::FileInfo {
+                path: path.to_string(),
+                language: codesage_protocol::Language::Rust,
+                content_hash: hash.to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            resolve_file_target(dir.path(), &db, "file:src/lib.rs").unwrap(),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            resolve_file_target(dir.path(), &db, "file:src/lib.rs ").unwrap(),
+            "src/lib.rs "
+        );
+        assert_eq!(
+            resolve_file_targets(
+                dir.path(),
+                &db,
+                &[
+                    "file:src/lib.rs".to_string(),
+                    "file:src/lib.rs ".to_string()
+                ]
+            )
+            .unwrap(),
+            vec!["src/lib.rs".to_string(), "src/lib.rs ".to_string()]
+        );
+        let conflict = super::super::params::one_target(
+            "list_dependencies",
+            "file_path",
+            Some("file:src/lib.rs "),
+            Some("file:src/lib.rs"),
+        );
+        assert!(
+            conflict.is_err(),
+            "trailing-space handle must conflict with trimmed handle in dual-field params"
+        );
+        let bare_conflict = super::super::params::one_target(
+            "list_dependencies",
+            "file_path",
+            Some("src/lib.rs "),
+            Some("src/lib.rs"),
+        );
+        assert!(
+            bare_conflict.is_err(),
+            "trailing-space bare path must conflict with trimmed path in dual-field params"
+        );
+
+        // Working-tree-only bare file with trailing space must NOT collapse onto an indexed trimmed path.
+        db.upsert_file(&codesage_protocol::FileInfo {
+            path: "src/wt.rs".to_string(),
+            language: codesage_protocol::Language::Rust,
+            content_hash: "h3".to_string(),
+            is_test: false,
+        })
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/wt.rs "), "fn unindexed() {}\n").unwrap();
+        assert_eq!(
+            resolve_file_target(dir.path(), &db, "src/wt.rs ").unwrap(),
+            "src/wt.rs ",
+            "unindexed working-tree file with trailing space must win over indexed trimmed file"
+        );
+
+        // Leading-space path:line must resolve the exact indexed leading-space file before trimmed fallback.
+        for (path, hash) in [("lib.rs", "h4"), (" lib.rs", "h5")] {
+            db.upsert_file(&codesage_protocol::FileInfo {
+                path: path.to_string(),
+                language: codesage_protocol::Language::Rust,
+                content_hash: hash.to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            resolve_file_target(dir.path(), &db, " lib.rs:1").unwrap(),
+            " lib.rs",
+            "leading-space path:line must resolve indexed ' lib.rs' before trimmed 'lib.rs'"
+        );
+
+        // Same-line overloads in one file still resolve to that file when addressed
+        // via their `sym:path#name@line` handle at file grain (e.g. `list_dependencies`).
+        let ov_id = db
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "src/overloads.cpp".to_string(),
+                language: codesage_protocol::Language::Cpp,
+                content_hash: "h6".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        let make_ov = |col_start: u32| codesage_protocol::Symbol {
+            name: "dup".to_string(),
+            qualified_name: "dup".to_string(),
+            kind: codesage_protocol::SymbolKind::Function,
+            file_path: "src/overloads.cpp".to_string(),
+            line_start: 1,
+            line_end: 1,
+            col_start,
+            col_end: col_start + 10,
+            signature: None,
+            is_test: false,
+            visibility: None,
+            overloaded: true,
+            same_line_overload: false,
+            rationale: Vec::new(),
+        };
+        db.insert_symbols(ov_id, &[make_ov(0), make_ov(20)])
+            .unwrap();
+        assert_eq!(
+            resolve_file_target(dir.path(), &db, "sym:src/overloads.cpp#dup@1").unwrap(),
+            "src/overloads.cpp",
+            "same-line overloads in one file must still resolve to that file for file-grained tools"
+        );
+    }
+
+    #[test]
+    fn bundle_work_class_matches_untrimmed_handle_parsing() {
+        let map_with = |target: &str| {
+            let mut m = serde_json::Map::new();
+            m.insert("target".to_string(), json!(target));
+            m
+        };
+        assert_eq!(
+            class_for("bundle", &map_with("file:src/lib.rs")),
+            WorkClass::Interactive
+        );
+        assert_eq!(
+            class_for("bundle", &map_with("file:src/lib.rs ")),
+            WorkClass::Interactive
+        );
+        assert_eq!(
+            class_for("bundle", &map_with(" file:src/lib.rs")),
+            WorkClass::Native,
+            "leading-space string is not parsed as a handle by resolve_symbols and must stay on the native lane"
+        );
+        assert_eq!(
+            class_for("bundle", &map_with(" route:GET /health")),
+            WorkClass::Interactive
         );
     }
 }

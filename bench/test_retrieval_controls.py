@@ -302,24 +302,36 @@ class RetrievalControlsTest(unittest.TestCase):
                              [home_cache / p.relative_to(self.root) for p in
                               (snapshot / "tokenizer.json", snapshot / "onnx/model_cuda_fp16.onnx")])
 
-    def test_reranker_cache_reference_selects_snapshot_and_malformed_or_absent_reference_refuses(self):
+    def test_reranker_cache_pin_resolves_snapshot_directly_and_verifies_hashes(self):
         config, source, snapshot, reference = self.reranker_cache_fixture()
         config.write_text('[embedding]\nreranker = "test/reranker"\ndevice = "cpu"\n')
-        selected = snapshot.with_name("b" * 40)
-        shutil.copytree(snapshot, selected)
-        reference.write_text(selected.name)
+        other = snapshot.with_name("b" * 40)
+        shutil.copytree(snapshot, other)
+        # Exact canonical commit pin resolves directly under snapshots/<commit> even when
+        # refs/<commit> points elsewhere, is malformed, or is absent (matching the runtime loader).
         with patch.dict(os.environ, {"HF_HOME": str(self.root)}, clear=True):
+            for ref_value in (other.name, "", "../outside", "/tmp/outside", snapshot.name + "\n"):
+                reference.write_text(ref_value)
+                with self.subTest(ref_value=ref_value):
+                    self.assertEqual(reranker_artifacts.cached_reranker_artifacts(self.root, source),
+                                     [snapshot / "tokenizer.json", snapshot / "onnx/model.onnx"])
+            reference.unlink()
             self.assertEqual(reranker_artifacts.cached_reranker_artifacts(self.root, source),
-                             [selected / "tokenizer.json", selected / "onnx/model.onnx"])
-            (selected / "tokenizer.json").write_bytes(b"changed")
+                             [snapshot / "tokenizer.json", snapshot / "onnx/model.onnx"])
+            (snapshot / "tokenizer.json").write_bytes(b"changed")
             with self.assertRaisesRegex(controls.InvalidRun, "hash differs"):
                 reranker_artifacts.cached_reranker_artifacts(self.root, source)
-            for invalid in ("", "../outside", "/tmp/outside", selected.name + "\n"):
-                reference.write_text(invalid)
-                with self.subTest(invalid=invalid), self.assertRaisesRegex(controls.InvalidRun, "revision pointer"):
-                    reranker_artifacts.cached_reranker_artifacts(self.root, source)
-            reference.unlink()
+            (snapshot / "tokenizer.json").unlink()
             with self.assertRaises(FileNotFoundError):
+                reranker_artifacts.cached_reranker_artifacts(self.root, source)
+
+    def test_reranker_rejects_dangling_undeclared_sidecar_symlink(self):
+        config, source, snapshot, _ = self.reranker_cache_fixture()
+        config.write_text('[embedding]\nreranker = "test/reranker"\ndevice = "cpu"\n')
+        dangling = snapshot / "onnx/model.onnx_data"
+        dangling.symlink_to(snapshot / "onnx/missing-blob-target")
+        with patch.dict(os.environ, {"HF_HOME": str(self.root)}, clear=True):
+            with self.assertRaisesRegex(controls.InvalidRun, "undeclared reranker ONNX sidecar"):
                 reranker_artifacts.cached_reranker_artifacts(self.root, source)
 
     def test_rg_25_byte_page_ignores_ambient_max_count_configuration(self):

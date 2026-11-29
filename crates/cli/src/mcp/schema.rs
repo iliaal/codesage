@@ -491,6 +491,18 @@ mod tests {
                 "`trace_call_path.{end}` must state the target grammar: {described}"
             );
         }
+        for (tool, arg) in [
+            ("find_references", "target"),
+            ("find_similar", "target"),
+            ("trace_call_path", "from"),
+        ] {
+            let schema = input(tool);
+            let described = schema["properties"][arg]["description"].as_str().unwrap();
+            assert!(
+                !described.contains("path:line") && !described.contains("indexed path"),
+                "`{tool}.{arg}` skips path resolution and must not advertise path targets: {described}"
+            );
+        }
         // Spellings retired by the consolidation are accepted for one release
         // (`crate::mcp::alias` and the params tests prove it) but no longer
         // advertised: plan section 10 removes them from the surface.
@@ -983,28 +995,6 @@ mod tests {
             let item = node.get("items").cloned().unwrap_or(node);
             resolve(root, &item).clone()
         };
-        let requires = |row: &serde_json::Value, key: &str, what: &str| {
-            assert!(
-                row["properties"].get(key).is_some(),
-                "{what}: row schema must declare `{key}`: {row}"
-            );
-            assert!(
-                row["required"]
-                    .as_array()
-                    .is_some_and(|r| r.iter().any(|k| k == key)),
-                "{what}: `{key}` is always on the wire and must be required: {row}"
-            );
-        };
-
-        let find_symbol = schema("find_symbol");
-        let symbol_row = items(&find_symbol, &["results"]);
-        requires(&symbol_row, "handle", "find_symbol");
-        assert_eq!(symbol_row["properties"]["handle"]["type"], json!("string"));
-        assert!(
-            symbol_row["properties"].get("overloaded").is_none(),
-            "the overload marker is internal: {symbol_row}"
-        );
-
         let declares_optional = |row: &serde_json::Value, key: &str, what: &str| {
             assert_eq!(
                 row["properties"][key]["type"],
@@ -1018,6 +1008,19 @@ mod tests {
                 "{what}: `{key}` is omitted when unknown and must not be required: {row}"
             );
         };
+
+        let find_symbol = schema("find_symbol");
+        let symbol_row = items(&find_symbol, &["results"]);
+        declares_optional(&symbol_row, "handle", "find_symbol");
+        assert!(
+            symbol_row["properties"].get("overloaded").is_none(),
+            "the overload marker is internal: {symbol_row}"
+        );
+        assert!(
+            symbol_row["properties"].get("same_line_overload").is_none(),
+            "the same-line overload marker is internal: {symbol_row}"
+        );
+
         let find_references = schema("find_references");
         let reference_row = items(&find_references, &["results"]);
         declares_optional(&reference_row, "from", "find_references");
@@ -1044,23 +1047,23 @@ mod tests {
         );
 
         let search = schema("search");
-        requires(&items(&search, &["results"]), "handle", "search");
+        declares_optional(&items(&search, &["results"]), "handle", "search");
         let bundle = schema("bundle");
-        requires(&items(&bundle, &["primary"]), "handle", "bundle primary");
-        requires(
+        declares_optional(&items(&bundle, &["primary"]), "handle", "bundle primary");
+        declares_optional(
             &items(&bundle, &["symbol_definitions"]),
             "handle",
             "bundle symbol_definitions",
         );
 
         let trace = schema("trace_call_path");
-        requires(
+        declares_optional(
             &items(&trace, &["steps"]),
             "handle",
             "trace_call_path steps",
         );
         let impact = schema("impact_analysis");
-        requires(
+        declares_optional(
             &items(&impact, &["sibling_symbols"]),
             "handle",
             "impact_analysis sibling_symbols",
@@ -1096,7 +1099,7 @@ mod tests {
         );
         let risk = schema("assess_risk");
         let risk_file = items(&risk, &["files"]);
-        requires(&risk_file, "handle", "assess_risk files");
+        declares_optional(&risk_file, "handle", "assess_risk files");
         let top_coupled = resolve(&risk, &risk_file["properties"]["top_coupled"]).clone();
         let top_coupled = top_coupled.get("items").cloned().unwrap_or(top_coupled);
         declares(resolve(&risk, &top_coupled), "assess_risk top_coupled");

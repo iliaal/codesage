@@ -2175,6 +2175,7 @@ mod tests {
             is_test: false,
             signature: None,
             overloaded: false,
+            same_line_overload: false,
         }
     }
 
@@ -2193,6 +2194,7 @@ mod tests {
             is_test: false,
             signature: None,
             overloaded: false,
+            same_line_overload: false,
         }
     }
 

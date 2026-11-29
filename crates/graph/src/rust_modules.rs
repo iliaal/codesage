@@ -237,7 +237,7 @@ impl RustModules {
         if let Some(resolved) = self.external_definitions(db, caller, spelling)? {
             return Ok(resolved
                 .iter()
-                .any(|symbol| symbol.handle() == target.handle()));
+                .any(|symbol| external::same_symbol(symbol, target)));
         }
         if self.same_crate(caller, &target.file_path) != Some(true) {
             return Ok(false);

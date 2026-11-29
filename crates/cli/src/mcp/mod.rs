@@ -534,7 +534,10 @@ impl CodeSageServer {
                         name,
                         kind: params.kind,
                     };
-                    s.with_project_db(&params.project, |db| find_symbol(db, &req))
+                    s.with_project_db(&params.project, |db| {
+                        params.check_indexed_alias_conflict(db)?;
+                        find_symbol(db, &req)
+                    })
                 }),
                 "find_symbol",
             )
@@ -1492,6 +1495,7 @@ mod tests {
                 is_test: false,
                 signature: None,
                 overloaded: false,
+                same_line_overload: false,
             }],
         )
         .unwrap();

@@ -368,6 +368,11 @@ fn find_nearest_git_marker(cwd: &Path) -> GitMarkerCheck {
     GitMarkerCheck::NoneFound
 }
 
+#[cfg(test)]
+pub(crate) fn has_ancestor_git_marker(cwd: &Path) -> bool {
+    !matches!(find_nearest_git_marker(cwd), GitMarkerCheck::NoneFound)
+}
+
 /// Decode one pathname emitted by `git rev-parse`, stripping only the single
 /// trailing newline while preserving spaces and non-UTF-8 bytes.
 fn git_path_from_stdout(cwd: &Path, mut bytes: Vec<u8>) -> Option<PathBuf> {

@@ -37,6 +37,7 @@ pub trait TextEmbedder {
 fn verify_session_fingerprint(
     expected: &SemanticFingerprint,
     actual_provider: &str,
+    actual_digest: &str,
     actual_artifacts: &ModelArtifacts,
 ) -> Result<()> {
     ensure!(
@@ -46,7 +47,6 @@ fn verify_session_fingerprint(
          provider that actually runs, or make the configured one available",
         expected.execution_provider()
     );
-    let actual_digest = codesage_embed::fingerprint::model_artifact_digest(actual_artifacts)?;
     ensure!(
         expected.artifact_digest() == actual_digest,
         "the embedding session loaded artifacts with digest {actual_digest} ({}) but this \
@@ -61,7 +61,12 @@ impl TextEmbedder for Embedder {
     /// CPU fallback must never be attested as the configured CUDA provider,
     /// and a session must never attest an artifact digest for another graph.
     fn bind_fingerprint(&mut self, expected: &SemanticFingerprint) -> Result<()> {
-        verify_session_fingerprint(expected, self.execution_provider(), self.artifacts())
+        verify_session_fingerprint(
+            expected,
+            self.execution_provider(),
+            self.loaded_artifact_digest(),
+            self.artifacts(),
+        )
     }
 
     fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
@@ -1309,10 +1314,13 @@ mod tests {
             .unwrap()
             .with_execution_provider("cpu");
 
-        verify_session_fingerprint(&portable_cpu_fp, "cpu", &portable).unwrap();
-        let err = verify_session_fingerprint(&cuda_graph_rebound_cpu, "cpu", &portable)
-            .unwrap_err()
-            .to_string();
+        let portable_digest =
+            codesage_embed::fingerprint::model_artifact_digest(&portable).unwrap();
+        verify_session_fingerprint(&portable_cpu_fp, "cpu", &portable_digest, &portable).unwrap();
+        let err =
+            verify_session_fingerprint(&cuda_graph_rebound_cpu, "cpu", &portable_digest, &portable)
+                .unwrap_err()
+                .to_string();
         assert!(
             err.contains("loaded artifacts with digest") && err.contains("codesage index --full"),
             "mismatched graph digest on the same provider must be rejected with repair: {err}"
@@ -2458,5 +2466,39 @@ mod tests {
         assert_eq!(chunks[0].content, "fn new() {}");
         assert_eq!(stats.files_processed, 1);
         assert_eq!(stats.chunks_created, 1);
+    }
+
+    #[test]
+    fn verify_session_fingerprint_uses_supplied_load_time_digest_not_live_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok = dir.path().join("tokenizer.json");
+        let onnx = dir.path().join("model.onnx");
+        std::fs::write(&tok, b"tok-v1").unwrap();
+        std::fs::write(&onnx, b"onnx-v1").unwrap();
+        let artifacts = ModelArtifacts {
+            tokenizer: tok,
+            onnx: onnx.clone(),
+            onnx_data: None,
+            ort_runtime: None,
+        };
+        let cfg = EmbeddingConfig {
+            model: "test-org/load-time-digest".into(),
+            device: "cpu".into(),
+            ..EmbeddingConfig::default()
+        };
+        let digest_a = codesage_embed::fingerprint::model_artifact_digest(&artifacts).unwrap();
+        std::fs::write(&onnx, b"onnx-v2-mutated-on-disk").unwrap();
+        let digest_b = codesage_embed::fingerprint::model_artifact_digest(&artifacts).unwrap();
+        assert_ne!(digest_a, digest_b);
+
+        let expected_b = SemanticFingerprint::with_artifact_digest(&cfg, 4, &digest_b)
+            .with_execution_provider("cpu");
+        let err = verify_session_fingerprint(&expected_b, "cpu", &digest_a, &artifacts)
+            .expect_err("must reject when load-time digest A differs from expected digest B");
+        assert!(err.to_string().contains(&digest_a), "{err:#}");
+
+        let expected_a = SemanticFingerprint::with_artifact_digest(&cfg, 4, &digest_a)
+            .with_execution_provider("cpu");
+        verify_session_fingerprint(&expected_a, "cpu", &digest_a, &artifacts).unwrap();
     }
 }

@@ -322,22 +322,43 @@ pub(crate) fn is_unparseable_handle_opt(handle: &Option<String>) -> bool {
 }
 
 /// Flag every definition that shares its `(file_path, qualified_name)` with
-/// another one in `symbols`, so its handle carries `@line_start`. Exact only
-/// when `symbols` holds every definition of each name it contains for each
-/// file it contains, which is what the storage read paths return.
+/// another one in `symbols`, so its handle carries `@line_start`, and flag
+/// definitions that also share `line_start` as `same_line_overload` so
+/// [`Symbol::try_handle`] and JSON serialization omit the ambiguous `@line_start`
+/// handle. Exact only when `symbols` holds every definition of each name it
+/// contains for each file it contains, which is what the storage read paths
+/// return.
 pub fn mark_overloads(symbols: &mut [Symbol]) {
     let mut counts: HashMap<(&str, &str), usize> = HashMap::with_capacity(symbols.len());
+    let mut line_counts: HashMap<(&str, &str, u32), usize> = HashMap::with_capacity(symbols.len());
     for s in symbols.iter() {
-        *counts
-            .entry((s.file_path.as_str(), s.qualified_name.as_str()))
+        let qualified = if s.qualified_name.is_empty() {
+            s.name.as_str()
+        } else {
+            s.qualified_name.as_str()
+        };
+        *counts.entry((s.file_path.as_str(), qualified)).or_insert(0) += 1;
+        *line_counts
+            .entry((s.file_path.as_str(), qualified, s.line_start))
             .or_insert(0) += 1;
     }
-    let overloaded: Vec<bool> = symbols
+    let flags: Vec<(bool, bool)> = symbols
         .iter()
-        .map(|s| counts[&(s.file_path.as_str(), s.qualified_name.as_str())] > 1)
+        .map(|s| {
+            let qualified = if s.qualified_name.is_empty() {
+                s.name.as_str()
+            } else {
+                s.qualified_name.as_str()
+            };
+            (
+                counts[&(s.file_path.as_str(), qualified)] > 1,
+                line_counts[&(s.file_path.as_str(), qualified, s.line_start)] > 1,
+            )
+        })
         .collect();
-    for (s, flag) in symbols.iter_mut().zip(overloaded) {
-        s.overloaded = flag;
+    for (s, (overloaded, same_line_overload)) in symbols.iter_mut().zip(flags) {
+        s.overloaded = overloaded;
+        s.same_line_overload = same_line_overload;
     }
 }
 
@@ -495,6 +516,7 @@ mod tests {
             is_test: false,
             signature: None,
             overloaded: false,
+            same_line_overload: false,
         }
     }
 
@@ -519,6 +541,33 @@ mod tests {
                 "sym:b.cpp#Foo::run",
             ]
         );
+        assert!(symbols.iter().all(|s| !s.same_line_overload));
+
+        // Two definitions sharing `(file_path, qualified_name, line_start)` get
+        // `same_line_overload = true` so `try_handle()` and JSON serialization
+        // omit the non-disambiguating `@line_start` handle.
+        let mut same_line = vec![
+            symbol("a.rs", "solo", 1),
+            symbol("a.rs", "solo", 1),
+            symbol("a.rs", "solo", 9),
+        ];
+        mark_overloads(&mut same_line);
+        assert!(same_line[0].overloaded && same_line[0].same_line_overload);
+        assert!(same_line[1].overloaded && same_line[1].same_line_overload);
+        assert!(same_line[2].overloaded && !same_line[2].same_line_overload);
+        assert_eq!(same_line[0].try_handle(), None);
+        assert_eq!(same_line[1].try_handle(), None);
+        assert_eq!(
+            same_line[2].try_handle().map(|h| h.to_string()),
+            Some("sym:a.rs#solo@9".to_string())
+        );
+        let serialized_colliding = serde_json::to_value(&same_line[0]).unwrap();
+        assert!(
+            serialized_colliding.get("handle").is_none(),
+            "{serialized_colliding}"
+        );
+        let serialized_unique = serde_json::to_value(&same_line[2]).unwrap();
+        assert_eq!(serialized_unique["handle"], "sym:a.rs#solo@9");
     }
 
     #[test]

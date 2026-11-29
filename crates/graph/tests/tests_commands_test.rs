@@ -10,8 +10,8 @@ use codesage_graph::{
     ReachabilityOptions, build_review_rehearsal, full_index, recommend_tests_with_reachability,
 };
 use codesage_protocol::{
-    FeatureConfidence, FeatureFileRef, FeatureFileRole, FeatureKind, FeatureRecord, Language,
-    TestCommand, TestRecommendations,
+    FeatureConfidence, FeatureFileRef, FeatureFileRole, FeatureKind, FeatureRecord, FileInfo,
+    Language, TestCommand, TestRecommendations,
 };
 use codesage_storage::Database;
 
@@ -1224,16 +1224,16 @@ fn dotted_dirs_and_unloadable_paths_follow_each_runner() {
         (
             vitest,
             plain.clone(),
-            r"app/a\b/x",
+            "app/a?b/x",
             "npx vitest run src/a.test.js",
-            r"no command emitted for app/a\b/x.test.js: vitest loads test files through Vite",
+            "no command emitted for app/a?b/x.test.js: vitest loads test files through Vite",
         ),
         (
             r#"{"name":"app","scripts":{"test":"bun test"}}"#,
             body("bun:test"),
-            r"app/a\b/x",
+            "app/a?b/x",
             "bun test ./src/a.test.js",
-            r"no command emitted for app/a\b/x.test.js: `bun test` cuts a file argument at `?`",
+            "no command emitted for app/a?b/x.test.js: `bun test` cuts a file argument at `?`",
         ),
     ];
     let mut wrong = Vec::new();
@@ -1246,6 +1246,47 @@ fn dotted_dirs_and_unloadable_paths_follow_each_runner() {
         }
         if !note.is_empty() && !r.notes.iter().any(|n| n.starts_with(note)) {
             wrong.push(format!("{stem}: notes {:?}", r.notes));
+        }
+    }
+    // Discovery skips paths containing `\` because they cannot form valid
+    // handles, but a legacy index row with `\` must still trigger the runner's
+    // unspellable-path note rather than emitting a broken command.
+    #[cfg(unix)]
+    for (manifest, test_body, expected, note) in [
+        (
+            vitest,
+            plain.clone(),
+            "npx vitest run src/a.test.js",
+            r"no command emitted for app/a\b/x.test.js: vitest loads test files through Vite",
+        ),
+        (
+            r#"{"name":"app","scripts":{"test":"bun test"}}"#,
+            body("bun:test"),
+            "bun test ./src/a.test.js",
+            r"no command emitted for app/a\b/x.test.js: `bun test` cuts a file argument at `?`",
+        ),
+    ] {
+        let stem = r"app/a\b/x";
+        let dir = route_fixture(manifest, &test_body, &[stem, "src/a"]);
+        let db = indexed(dir.path());
+        for (path, is_test) in [
+            (format!("{stem}.js"), false),
+            (format!("{stem}.test.js"), true),
+        ] {
+            db.upsert_file(&FileInfo {
+                path,
+                language: Language::JavaScript,
+                content_hash: "legacy".to_string(),
+                is_test,
+            })
+            .unwrap();
+        }
+        let r = recs(dir.path(), &db, &[&format!("{stem}.js"), "src/a.js"]);
+        if commands(&r) != vec![expected] {
+            wrong.push(format!("{stem} (legacy): commands {:?}", commands(&r)));
+        }
+        if !r.notes.iter().any(|n| n.starts_with(note)) {
+            wrong.push(format!("{stem} (legacy): notes {:?}", r.notes));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

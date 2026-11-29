@@ -23,11 +23,12 @@ fn command(cache: &Path) -> Command {
 }
 
 fn provision_model(cache: &Path) {
+    const FIXTURE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     let repo = cache.join("hub/models--codesage-test--fingerprint");
-    let snapshot = repo.join("snapshots/fixture");
+    let snapshot = repo.join(format!("snapshots/{FIXTURE_COMMIT}"));
     std::fs::create_dir_all(snapshot.join("onnx")).unwrap();
     std::fs::create_dir_all(repo.join("refs")).unwrap();
-    std::fs::write(repo.join("refs/main"), "fixture").unwrap();
+    std::fs::write(repo.join("refs/main"), FIXTURE_COMMIT).unwrap();
     let hex = include_str!("fixtures/fingerprint-model.hex").trim();
     let model: Vec<u8> = (0..hex.len())
         .step_by(2)

@@ -2405,6 +2405,7 @@ A column anchor crates/cli/src/main.rs:12:7 is fine.
             is_test: false,
             signature: None,
             overloaded: false,
+            same_line_overload: false,
         }
     }
 

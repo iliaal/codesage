@@ -72,19 +72,29 @@ def cached_reranker_artifacts(project: Path, pin_source: Path | None = None) -> 
     if not cache_root.is_absolute():
         cache_root = project / cache_root
     repository = cache_root / "hub" / ("models--" + pin["repo"].replace("/", "--"))
-    reference = repository / "refs" / pin["revision"]
-    commit = reference.read_text()
-    if not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise InvalidRun(f"invalid reranker cache revision pointer: {reference}")
-    snapshot = repository / "snapshots" / commit
+    # Canonical ModelPins carry exact 40-char commit hashes; resolve directly
+    # under `snapshots/<commit>` (matching HfClient::get and the cache-only
+    # probe) so missing or stale `refs/<commit>` entries cannot divert or abort
+    # automatic pinning.
+    snapshot = repository / "snapshots" / pin["revision"]
     graph, graph_hash = "onnx/model.onnx", pin["onnx"]
     if embedding.get("device", "cpu").strip().lower() in ("gpu", "cuda") and pin["cuda_file"]:
         graph, graph_hash = pin["cuda_file"], pin["cuda_hash"]
     artifacts = [("tokenizer.json", pin["tokenizer"]), (graph, graph_hash)]
     if pin["sidecar"]:
         artifacts.append(("onnx/model.onnx_data", pin["sidecar"]))
-    elif (snapshot / graph).with_name("model.onnx_data").exists():
-        raise InvalidRun("undeclared reranker ONNX sidecar exists; automatic pinning refused")
+    else:
+        sidecar = (snapshot / graph).with_name("model.onnx_data")
+        try:
+            sidecar.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise InvalidRun(
+                f"cannot verify absence of undeclared reranker ONNX sidecar {sidecar}: {exc}"
+            ) from exc
+        else:
+            raise InvalidRun("undeclared reranker ONNX sidecar exists; automatic pinning refused")
     paths = []
     for name, expected in artifacts:
         if Path(name).is_absolute() or ".." in Path(name).parts:

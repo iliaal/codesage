@@ -2024,35 +2024,53 @@ mod tests {
     #[test]
     fn non_git_and_unborn_head_stay_silent_while_git_failures_and_timeouts_disclose() {
         // (a) Genuine non-git directory stays silent when no ancestor holds .git.
-        let nongit = tempfile::tempdir().unwrap();
-        let probe = Command::new("git")
+        // Try standard temp roots in order so a stray `.git` on `/tmp` (such as
+        // a bubblewrap synthetic mount target) falls back to a clean mount like
+        // `/dev/shm` instead of silently skipping this assertion.
+        let mut candidate_roots = vec![std::env::temp_dir()];
+        #[cfg(target_os = "linux")]
+        {
+            candidate_roots.push(PathBuf::from("/dev/shm"));
+            if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+                candidate_roots.push(PathBuf::from(runtime_dir));
+            }
+        }
+        #[cfg(unix)]
+        candidate_roots.push(PathBuf::from("/var/tmp"));
+
+        let nongit = candidate_roots
+            .into_iter()
+            .filter(|dir| dir.is_dir() && !crate::drift::has_ancestor_git_marker(dir))
+            .find_map(|dir| tempfile::tempdir_in(dir).ok())
+            .expect(
+                "test requires a writable temp directory without an ancestor .git marker \
+                 (checked temp_dir, /dev/shm, XDG_RUNTIME_DIR, /var/tmp)",
+            );
+        let probe = crate::git::git_command(nongit.path())
             .args(["rev-parse", "--git-dir"])
-            .current_dir(nongit.path())
             .env("LC_ALL", "C")
             .output()
             .unwrap();
-        if probe.status.code() == Some(128)
-            && String::from_utf8_lossy(&probe.stderr)
-                .to_ascii_lowercase()
-                .contains("not a git repository")
-        {
-            write(nongit.path(), "lib.py", "def other():\n    return 2\n");
-            let index = nongit.path().join("index.sqlite");
-            reindex(nongit.path(), &index);
-            let db = Database::open_read_only(&index).unwrap();
-            let outcome = check(nongit.path(), &db, &["lib.py".to_string()]).unwrap();
-            assert!(outcome.objection.is_none());
-            assert!(
-                outcome.notes.is_empty(),
-                "non-git dir must not emit a note: {:?}",
-                outcome.notes
-            );
-        } else {
-            assert!(
-                std::env::var_os("CI").is_none(),
-                "precondition missing under CI: tempdir lies inside a Git repository"
-            );
-        }
+        assert!(
+            probe.status.code() == Some(128)
+                && String::from_utf8_lossy(&probe.stderr)
+                    .to_ascii_lowercase()
+                    .contains("not a git repository"),
+            "expected non-git directory at {}: {:?}",
+            nongit.path().display(),
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        write(nongit.path(), "lib.py", "def other():\n    return 2\n");
+        let index = nongit.path().join("index.sqlite");
+        reindex(nongit.path(), &index);
+        let db = Database::open_read_only(&index).unwrap();
+        let outcome = check(nongit.path(), &db, &["lib.py".to_string()]).unwrap();
+        assert!(outcome.objection.is_none());
+        assert!(
+            outcome.notes.is_empty(),
+            "non-git dir must not emit a note: {:?}",
+            outcome.notes
+        );
 
         // (b) Genuine unborn HEAD (fresh `git init` and orphan branch) stays silent.
         let unborn = tempfile::tempdir().unwrap();

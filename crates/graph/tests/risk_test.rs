@@ -1468,6 +1468,7 @@ fn top_symbols_rank_by_line_count_and_ref_count() {
         is_test: false,
         signature: None,
         overloaded: false,
+        same_line_overload: false,
     };
 
     // big: 100 lines, no callers → score = ln(101) + 0 = ~4.62
@@ -1577,6 +1578,7 @@ fn top_symbols_populates_on_known_hot_file_and_caps_at_five() {
             is_test: false,
             signature: None,
             overloaded: false,
+            same_line_overload: false,
         });
     }
     db.insert_symbols(hot_id, &syms).unwrap();
@@ -1714,6 +1716,7 @@ mod resolution_fixture {
             is_test,
             signature: None,
             overloaded: false,
+            same_line_overload: false,
         }
     }
 

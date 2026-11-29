@@ -180,6 +180,13 @@ pub struct Symbol {
     /// [`handle::mark_overloads`] at the storage read boundary; never stored.
     #[serde(skip)]
     pub overloaded: bool,
+    /// True when another definition in `file_path` shares both `qualified_name`
+    /// and `line_start`, so even `@line_start` is ambiguous on retry. Set by
+    /// [`handle::mark_overloads`] and storage lookups, and preserved when
+    /// deserializing a wire payload whose `handle` was omitted or invalid so
+    /// round-tripping never fabricates a suppressed handle; never stored.
+    #[serde(skip)]
+    pub same_line_overload: bool,
 }
 
 /// Estimated heap bytes of `symbols`, including the vector's own slots, for
@@ -248,8 +255,12 @@ impl Symbol {
     }
 
     /// Validated counterpart to [`Symbol::handle`]; `None` when `file_path`
-    /// fails [`Handle::is_valid_path`] or the effective symbol name is empty.
+    /// fails [`Handle::is_valid_path`], the effective symbol name is empty, or
+    /// `same_line_overload` marks an ambiguous `@line_start` handle.
     pub fn try_handle(&self) -> Option<Handle> {
+        if self.same_line_overload {
+            return None;
+        }
         let qualified = if self.qualified_name.is_empty() {
             &self.name
         } else {
@@ -269,7 +280,7 @@ fn declare_symbol_handle(schema: &mut schemars::Schema) {
         "handle",
         "`sym:<file_path>#<qualified_name>`; `@<line_start>` is appended only when several \
          definitions in the file share the qualified name. Omitted when the path or symbol \
-         cannot form a valid handle.",
+         cannot form a unique valid handle.",
     );
 }
 
@@ -408,11 +419,28 @@ impl<'de> Deserialize<'de> for Symbol {
             handle: Option<String>,
         }
         let w = Wire::deserialize(deserializer)?;
-        let overloaded = w.handle.as_deref().is_some_and(|h| {
-            matches!(Handle::parse(h), Some(Handle::Symbol { line: Some(_), .. }))
+        let qualified_name = w.qualified_name.unwrap_or_else(|| w.name.clone());
+        let effective_qualified = if qualified_name.is_empty() {
+            w.name.as_str()
+        } else {
+            qualified_name.as_str()
+        };
+        let matching_handle = w.handle.as_deref().and_then(Handle::parse).filter(|h| {
+            matches!(
+                h,
+                Handle::Symbol {
+                    path,
+                    qualified,
+                    line,
+                } if path == &w.file_path
+                    && qualified == effective_qualified
+                    && line.is_none_or(|l| l == w.line_start)
+            )
         });
+        let overloaded = matches!(matching_handle, Some(Handle::Symbol { line: Some(_), .. }));
+        let same_line_overload = matching_handle.is_none();
         Ok(Symbol {
-            qualified_name: w.qualified_name.unwrap_or_else(|| w.name.clone()),
+            qualified_name,
             name: w.name,
             kind: w.kind,
             file_path: w.file_path,
@@ -425,6 +453,7 @@ impl<'de> Deserialize<'de> for Symbol {
             signature: w.signature,
             is_test: w.is_test,
             overloaded,
+            same_line_overload,
         })
     }
 }
@@ -595,8 +624,9 @@ str_enum!(ReferenceKind {
 
 /// Wire format is the manual `Serialize` impl below: it adds `from`, the
 /// handle computed from `from_file` + `from_symbol`, next to the stored
-/// fields; the derived `Deserialize` ignores it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+/// fields; the custom `Deserialize` restores `from_line` and handle omission
+/// from `from`.
+#[derive(Debug, Clone, PartialEq, Eq, schemars::JsonSchema)]
 #[schemars(transform = declare_reference_handles)]
 pub struct Reference {
     pub from_file: String,
@@ -658,10 +688,20 @@ pub struct Reference {
 }
 
 impl Reference {
+    /// Sentinel value for [`Self::from_line`] indicating that the enclosing
+    /// caller shares its `(file, qualified_name, line_start)` with another
+    /// definition, so [`Self::from_handle`] must return `None` rather than emit
+    /// an ambiguous `@line` handle (source lines are 1-based).
+    pub const AMBIGUOUS_FROM_LINE: u32 = 0;
+
     /// `sym:<from_file>#<from_symbol>`, the enclosing symbol; `None` at file
-    /// scope or when the path/symbol cannot form a valid handle. Carries
-    /// `@<line_start>` when `from_line` is set.
+    /// scope, when the path/symbol cannot form a valid handle, or when
+    /// `from_line` marks a same-line overload collision. Carries `@<line_start>`
+    /// when `from_line` is set to a 1-based line.
     pub fn from_handle(&self) -> Option<Handle> {
+        if self.from_line == Some(Self::AMBIGUOUS_FROM_LINE) {
+            return None;
+        }
         self.from_symbol
             .as_deref()
             .and_then(|q| Handle::try_symbol(self.from_file.as_str(), q, self.from_line))
@@ -697,6 +737,64 @@ impl Serialize for Reference {
             s.serialize_field("is_test", &self.is_test)?;
         }
         s.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Reference {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            from_file: String,
+            from_symbol: Option<String>,
+            from: Option<String>,
+            to_name: String,
+            kind: ReferenceKind,
+            line: u32,
+            #[serde(default)]
+            lazy: bool,
+            #[serde(default)]
+            is_test: bool,
+            #[serde(default)]
+            to: Option<String>,
+        }
+        let w = Wire::deserialize(deserializer)?;
+        let from_line = if let Some(from_symbol) = w.from_symbol.as_deref() {
+            match w.from.as_deref().and_then(Handle::parse) {
+                Some(Handle::Symbol {
+                    path,
+                    qualified,
+                    line: Some(line),
+                }) if path == w.from_file
+                    && qualified == from_symbol
+                    && line != Self::AMBIGUOUS_FROM_LINE
+                    && line <= w.line =>
+                {
+                    Some(line)
+                }
+                Some(Handle::Symbol {
+                    path,
+                    qualified,
+                    line: None,
+                }) if path == w.from_file && qualified == from_symbol => None,
+                _ => Some(Self::AMBIGUOUS_FROM_LINE),
+            }
+        } else {
+            None
+        };
+        Ok(Reference {
+            from_file: w.from_file,
+            from_symbol: w.from_symbol,
+            to_name: w.to_name,
+            kind: w.kind,
+            line: w.line,
+            col: 0,
+            lazy: w.lazy,
+            type_checking: false,
+            is_test: w.is_test,
+            to: w.to,
+            from_line,
+            macro_mask: 0,
+        })
     }
 }
 
@@ -3047,6 +3145,18 @@ pub struct OverviewHotSymbol {
         skip_serializing_if = "crate::handle::is_unparseable_handle_str"
     )]
     pub handle: String,
+    /// Symbol name; emitted when `handle` is omitted so the ranked row remains identifiable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Repository-relative file path; emitted when `handle` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    /// 1-based start line; emitted when `handle` is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_start: Option<u32>,
+    /// 0-based start column; emitted when `handle` is omitted to distinguish same-line definitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col_start: Option<u32>,
     pub fan_in: u32,
     /// Name-based reference sites can conflate definitions and omit dynamic uses.
     pub counts_floor: bool,
@@ -3978,6 +4088,7 @@ mod tests {
             is_test: false,
             signature: None,
             overloaded: false,
+            same_line_overload: false,
         }
     }
 
@@ -4070,7 +4181,29 @@ mod tests {
         );
         let back: Symbol = serde_json::from_str(&json).unwrap();
         assert!(back.overloaded);
+        assert!(!back.same_line_overload);
         assert_eq!(back.handle().to_string(), "sym:src/db.rs#Database::open@10");
+
+        // A handleless same-line overload must remain handleless across a wire
+        // round trip rather than fabricating a bare `sym:` handle.
+        let mut colliding = symbol_fixture("Database::open");
+        colliding.overloaded = true;
+        colliding.same_line_overload = true;
+        let wire = serde_json::to_string(&colliding).unwrap();
+        assert!(!wire.contains("\"handle\""), "{wire}");
+        let round_tripped: Symbol = serde_json::from_str(&wire).unwrap();
+        assert!(round_tripped.same_line_overload);
+        assert_eq!(round_tripped.try_handle(), None);
+        let reserialized = serde_json::to_string(&round_tripped).unwrap();
+        assert!(!reserialized.contains("\"handle\""), "{reserialized}");
+
+        // A mismatched `handle` (wrong path, name, or line) must not fabricate
+        // a bare or `@line` handle for the declared symbol.
+        let mut mismatched: serde_json::Value = serde_json::to_value(&sym).unwrap();
+        mismatched["handle"] = serde_json::json!("sym:src/other.rs#Other::open@99");
+        let decoded_mismatch: Symbol = serde_json::from_value(mismatched).unwrap();
+        assert!(decoded_mismatch.same_line_overload);
+        assert_eq!(decoded_mismatch.try_handle(), None);
     }
 
     #[test]
@@ -4159,10 +4292,61 @@ mod tests {
         assert_eq!(json["to"], "sym:src/db.rs#Database::open");
         let back: Reference = serde_json::from_value(json).unwrap();
         assert_eq!(back.to.as_deref(), Some("sym:src/db.rs#Database::open"));
+        assert_eq!(back.from_line, Some(10));
+        assert_eq!(
+            back.from_handle().map(|h| h.to_string()).as_deref(),
+            Some("sym:src/a.rs#a::run@10")
+        );
+
+        // Same-line overload suppression (`AMBIGUOUS_FROM_LINE`) must survive
+        // deserialization so re-serializing does not fabricate a bare `from`.
+        r.from_line = Some(Reference::AMBIGUOUS_FROM_LINE);
+        let suppressed_json = serde_json::to_value(&r).unwrap();
+        assert!(suppressed_json.get("from").is_none(), "{suppressed_json}");
+        let round_tripped: Reference = serde_json::from_value(suppressed_json).unwrap();
+        assert_eq!(
+            round_tripped.from_line,
+            Some(Reference::AMBIGUOUS_FROM_LINE)
+        );
+        assert_eq!(round_tripped.from_handle(), None);
+        let reserialized = serde_json::to_value(&round_tripped).unwrap();
+        assert!(reserialized.get("from").is_none(), "{reserialized}");
+
+        // A `from` handle whose path, symbol, or line disagrees with the
+        // declared caller or reference position must not attach its line or
+        // clear suppression.
+        for bogus in [
+            "sym:src/other.rs#a::run@10",
+            "sym:src/a.rs#other::run@10",
+            "sym:src/other.rs#a::run",
+            "sym:src/a.rs#a::run@99",
+            "sym:src/a.rs#a::run@0",
+        ] {
+            let mut mismatched = serde_json::to_value(&r).unwrap();
+            mismatched["from"] = serde_json::json!(bogus);
+            let decoded: Reference = serde_json::from_value(mismatched).unwrap();
+            assert_eq!(
+                decoded.from_line,
+                Some(Reference::AMBIGUOUS_FROM_LINE),
+                "{bogus}"
+            );
+            assert_eq!(decoded.from_handle(), None, "{bogus}");
+            assert!(
+                serde_json::to_value(&decoded)
+                    .unwrap()
+                    .get("from")
+                    .is_none(),
+                "{bogus}"
+            );
+        }
 
         r.from_symbol = None;
+        r.from_line = None;
         let json: serde_json::Value = serde_json::to_value(&r).unwrap();
         assert!(json.get("from").is_none(), "{json}");
+        let file_scope: Reference = serde_json::from_value(json).unwrap();
+        assert_eq!(file_scope.from_line, None);
+        assert_eq!(file_scope.from_handle(), None);
     }
 
     #[test]
@@ -4329,6 +4513,10 @@ mod tests {
 
             let hot = OverviewHotSymbol {
                 handle: bad.to_string(),
+                name: Some("foo".to_string()),
+                file_path: Some("src/a.rs".to_string()),
+                line_start: Some(1),
+                col_start: Some(4),
                 fan_in: 3,
                 counts_floor: true,
             };
@@ -4337,6 +4525,10 @@ mod tests {
                 hot_json.get("handle").is_none(),
                 "OverviewHotSymbol must omit invalid handle {bad:?}: {hot_json}"
             );
+            assert_eq!(hot_json["name"], "foo");
+            assert_eq!(hot_json["file_path"], "src/a.rs");
+            assert_eq!(hot_json["line_start"], 1);
+            assert_eq!(hot_json["col_start"], 4);
 
             let card = DescribeCard {
                 handle: bad.to_string(),
@@ -4372,11 +4564,17 @@ mod tests {
 
         let valid_hot = serde_json::to_value(OverviewHotSymbol {
             handle: "sym:src/a.rs#foo".to_string(),
+            name: None,
+            file_path: None,
+            line_start: None,
+            col_start: None,
             fan_in: 3,
             counts_floor: true,
         })
         .unwrap();
         assert_eq!(valid_hot["handle"], "sym:src/a.rs#foo");
+        assert!(valid_hot.get("name").is_none());
+        assert!(valid_hot.get("col_start").is_none());
 
         // Schemas for types that can omit `handle` must declare `handle` as optional string.
         for (name, schema) in [

@@ -278,20 +278,249 @@ pub fn configured_execution_provider(device: &str) -> &'static str {
     }
 }
 
-/// One digest over every artifact's bytes, label-prefixed and in the fixed
-/// [`ModelArtifacts::labelled_files`] order, so a sidecar appearing or a file
-/// swapping roles changes the result as much as a byte edit does.
-pub fn model_artifact_digest(artifacts: &ModelArtifacts) -> Result<String> {
+fn combine_labelled_digests(entries: &[(&str, &str)]) -> String {
     let mut hasher = Sha256::new();
-    for (label, path) in artifacts.labelled_files() {
-        let digest = cached_file_digest(path)
-            .with_context(|| format!("digesting model {label} at {}", path.display()))?;
+    for (label, digest) in entries {
         hasher.update(label.as_bytes());
         hasher.update(b"=");
         hasher.update(digest.as_bytes());
         hasher.update(b"\n");
     }
-    Ok(hex::encode(hasher.finalize()))
+    hex::encode(hasher.finalize())
+}
+
+pub(crate) fn combine_artifact_digests(
+    tokenizer: &str,
+    onnx: &str,
+    onnx_data: Option<&str>,
+    ort_runtime: Option<&str>,
+) -> String {
+    let mut refs: Vec<(&str, &str)> = vec![("tokenizer", tokenizer), ("onnx", onnx)];
+    if let Some(digest) = onnx_data {
+        refs.push(("onnx_data", digest));
+    }
+    if let Some(digest) = ort_runtime {
+        refs.push(("ort_runtime", digest));
+    }
+    combine_labelled_digests(&refs)
+}
+
+/// One digest over every artifact's bytes, label-prefixed and in the fixed
+/// [`ModelArtifacts::labelled_files`] order, so a sidecar appearing or a file
+/// swapping roles changes the result as much as a byte edit does.
+pub fn model_artifact_digest(artifacts: &ModelArtifacts) -> Result<String> {
+    let mut entries = Vec::new();
+    for (label, path) in artifacts.labelled_files() {
+        let digest = cached_file_digest(path)
+            .with_context(|| format!("digesting model {label} at {}", path.display()))?;
+        entries.push((label, digest));
+    }
+    let refs: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(label, digest)| (*label, digest.as_str()))
+        .collect();
+    Ok(combine_labelled_digests(&refs))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FreshArtifactDigests {
+    pub(crate) tokenizer: String,
+    pub(crate) onnx: String,
+    pub(crate) onnx_data: Option<String>,
+    pub(crate) combined: String,
+}
+
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileSnapshotMeta {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(not(unix))]
+    modified: Option<SystemTime>,
+}
+
+impl FileSnapshotMeta {
+    pub(crate) fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self == other
+        }
+        #[cfg(not(unix))]
+        {
+            self.len == other.len
+                && matches!((self.modified, other.modified), (Some(a), Some(b)) if a == b)
+        }
+    }
+}
+
+fn same_file_snapshot(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    FileSnapshotMeta::from_metadata(a).matches(&FileSnapshotMeta::from_metadata(b))
+}
+
+fn cache_fresh_digest(
+    path: &Path,
+    pre_fd: &std::fs::Metadata,
+    post_fd: &std::fs::Metadata,
+    post_path: Option<&std::fs::Metadata>,
+    hex: &str,
+) {
+    let stable = same_file_snapshot(pre_fd, post_fd)
+        && post_path.is_some_and(|pm| same_file_snapshot(post_fd, pm));
+    let mut cache = digest_cache().lock().unwrap_or_else(|e| e.into_inner());
+    match (stable, post_fd.modified().ok()) {
+        (true, Some(post_mod)) => {
+            cache.insert(
+                path.to_path_buf(),
+                CachedDigest {
+                    len: post_fd.len(),
+                    modified: post_mod,
+                    hex: hex.to_string(),
+                },
+            );
+        }
+        _ => {
+            cache.remove(path);
+        }
+    }
+}
+
+/// Canonical path and open-fd metadata captured from a stable verified read.
+pub(crate) type VerifiedFileMeta = (PathBuf, std::fs::Metadata);
+
+/// Read a file directly from disk into memory, compute its SHA-256 hex digest
+/// in one pass without reusing the `(path, size, mtime)` cache, and capture
+/// `(canonical_path, metadata)` when the open file descriptor and pathname
+/// remained stable across the read (or `None` on mid-read drift so warm-reuse
+/// callers never record a drifted baseline).
+pub(crate) fn read_fresh_file_bytes_with_meta(
+    path: &Path,
+) -> Result<(Vec<u8>, String, Option<VerifiedFileMeta>)> {
+    let mut file = std::fs::File::open(path)?;
+    let pre_fd = file.metadata()?;
+    *read_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(path.to_path_buf())
+        .or_insert(0) += 1;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let hex = sha256_bytes(&bytes);
+    let post_fd = file.metadata()?;
+    let post_path = std::fs::metadata(path).ok();
+    cache_fresh_digest(path, &pre_fd, &post_fd, post_path.as_ref(), &hex);
+    let stable = same_file_snapshot(&pre_fd, &post_fd)
+        && post_path
+            .as_ref()
+            .is_some_and(|pm| same_file_snapshot(&post_fd, pm));
+    let verified_meta = if stable {
+        std::fs::canonicalize(path)
+            .ok()
+            .filter(|canon| {
+                std::fs::metadata(canon)
+                    .ok()
+                    .is_some_and(|cm| same_file_snapshot(&post_fd, &cm))
+            })
+            .map(|canon| (canon, post_fd))
+    } else {
+        None
+    };
+    Ok((bytes, hex, verified_meta))
+}
+
+/// Hex SHA-256 read directly from disk without reusing the `(path, size, mtime)`
+/// cache, so same-size preserved-mtime replacements cannot pass verification.
+pub(crate) fn fresh_file_digest(path: &Path) -> Result<String> {
+    fresh_file_digest_with_file_meta(path).map(|(hex, _)| hex)
+}
+
+/// Stream-hash `path` and inspect its metadata from the exact same open file
+/// descriptor without consulting the `(path, size, mtime)` cache, then re-stat
+/// `path` and verify identity, size, mtime, and ctime stayed unchanged across
+/// the hash before returning or caching.
+pub(crate) fn fresh_file_digest_with_file_meta(path: &Path) -> Result<(String, std::fs::Metadata)> {
+    let mut file = std::fs::File::open(path)?;
+    let pre_fd = file.metadata()?;
+    *read_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(path.to_path_buf())
+        .or_insert(0) += 1;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_read = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total_read += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    let hex = hex::encode(hasher.finalize());
+    let post_fd = file.metadata()?;
+    let post_path = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            digest_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(path);
+            return Err(err)
+                .with_context(|| format!("re-statting {} after hashing", path.display()));
+        }
+    };
+    if total_read != pre_fd.len()
+        || !same_file_snapshot(&pre_fd, &post_fd)
+        || !same_file_snapshot(&post_fd, &post_path)
+    {
+        digest_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path);
+        anyhow::bail!(
+            "file {} changed identity, size, mtime, or ctime while hashing",
+            path.display()
+        );
+    }
+    cache_fresh_digest(path, &pre_fd, &post_fd, Some(&post_path), &hex);
+    Ok((hex, post_fd))
 }
 
 struct CachedDigest {
@@ -340,8 +569,11 @@ pub fn artifact_read_count(path: &Path) -> u64 {
 }
 
 /// Hex SHA-256 cached by path, size, and mtime for the process lifetime.
-/// Same-size, same-mtime rewrites are an accepted blind spot. Pin verification
-/// shares this cache so fingerprinting does not reread large model artifacts.
+/// Same-size, same-mtime rewrites are an accepted blind spot for non-security
+/// callers such as fingerprint recomputation; pin verification and session
+/// loading bypass this cache via [`read_fresh_file_bytes`] and
+/// [`fresh_file_digest_with_file_meta`], refreshing it only when the file
+/// snapshot stays unchanged across the read.
 pub fn cached_file_digest(path: &Path) -> Result<String> {
     let meta = std::fs::metadata(path)?;
     let len = meta.len();
@@ -836,5 +1068,40 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn same_file_snapshot_detects_in_place_size_mtime_and_ctime_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("runtime.so");
+        std::fs::write(&path, b"AAAAAAAA").unwrap();
+        let meta_initial = std::fs::metadata(&path).unwrap();
+        assert!(same_file_snapshot(&meta_initial, &meta_initial));
+
+        // Same-inode size change must fail snapshot equality.
+        std::fs::write(&path, b"AAAAAAAAAAAA").unwrap();
+        let meta_resized = std::fs::metadata(&path).unwrap();
+        assert!(!same_file_snapshot(&meta_initial, &meta_resized));
+
+        // Same-inode same-size write with restored mtime still advances ctime on Unix.
+        #[cfg(unix)]
+        {
+            let orig_mtime = meta_initial.modified().unwrap();
+            std::fs::write(&path, b"BBBBBBBB").unwrap();
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_modified(orig_mtime)
+                .unwrap();
+            let meta_preserved_mtime = std::fs::metadata(&path).unwrap();
+            assert_eq!(meta_initial.len(), meta_preserved_mtime.len());
+            assert_eq!(
+                meta_initial.modified().unwrap(),
+                meta_preserved_mtime.modified().unwrap()
+            );
+            assert!(
+                !same_file_snapshot(&meta_initial, &meta_preserved_mtime),
+                "same-inode preserved-mtime write must fail ctime snapshot check"
+            );
+        }
     }
 }

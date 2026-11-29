@@ -1149,6 +1149,7 @@ fn sample_symbol() -> codesage_protocol::Symbol {
         is_test: false,
         signature: None,
         overloaded: false,
+        same_line_overload: false,
     }
 }
 

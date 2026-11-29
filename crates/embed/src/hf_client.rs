@@ -431,10 +431,74 @@ impl HfClient {
 
     pub(crate) fn get(&self, repo: &Repo, filename: &str, deadline: Instant) -> Result<PathBuf> {
         let cache_repo = self.cache.repo(repo.clone());
-        if let Some(path) = cache_repo.get(filename) {
-            return Ok(path);
+        // When the caller requested an exact full commit hash, resolve directly
+        // under `snapshots/<commit>` rather than consulting `refs/<commit>`, so
+        // a stale or poisoned `refs/<A> -> <B>` pointer cannot redirect exact
+        // commit lookups to a different snapshot.
+        if validate_commit_hash(repo.revision()).is_ok() {
+            let mut pointer_path = cache_repo.pointer_path(repo.revision());
+            pointer_path.push(filename);
+            if pointer_path.exists() {
+                return Ok(pointer_path);
+            }
+            return self.download(repo, filename, deadline);
+        }
+        let ref_path = self
+            .cache
+            .path()
+            .join(repo.folder_name())
+            .join("refs")
+            .join(repo.revision());
+        match std::fs::read_to_string(&ref_path) {
+            Ok(commit_hash) => {
+                validate_commit_hash(&commit_hash).with_context(|| {
+                    format!(
+                        "cached HuggingFace ref {} contains invalid commit hash {commit_hash:?}",
+                        ref_path.display()
+                    )
+                })?;
+                let mut pointer_path = cache_repo.pointer_path(&commit_hash);
+                pointer_path.push(filename);
+                if pointer_path.exists() {
+                    return Ok(pointer_path);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("reading cached HuggingFace ref {}", ref_path.display())
+                });
+            }
         }
         self.download(repo, filename, deadline)
+    }
+
+    /// Resolve `filename` from one exact snapshot `commit_hash` without re-reading
+    /// floating `refs/main`. Checks `snapshots/<commit_hash>/<filename>` directly
+    /// first so locally cached unpinned snapshots (which only write `refs/main`,
+    /// not `refs/<commit_hash>`) remain usable offline, and downloads pinned to
+    /// `commit_hash` on a cache miss.
+    pub(crate) fn get_at_commit(
+        &self,
+        repo_id: &str,
+        commit_hash: &str,
+        filename: &str,
+        deadline: Instant,
+    ) -> Result<PathBuf> {
+        validate_commit_hash(commit_hash)
+            .with_context(|| format!("invalid snapshot commit hash {commit_hash:?}"))?;
+        let pinned_repo = Repo::with_revision(
+            repo_id.to_string(),
+            hf_hub::RepoType::Model,
+            commit_hash.to_string(),
+        );
+        let cache_repo = self.cache.repo(pinned_repo.clone());
+        let mut pointer_path = cache_repo.pointer_path(commit_hash);
+        pointer_path.push(filename);
+        if pointer_path.exists() {
+            return Ok(pointer_path);
+        }
+        self.download(&pinned_repo, filename, deadline)
     }
 
     pub(crate) fn download(
@@ -445,6 +509,17 @@ impl HfClient {
     ) -> Result<PathBuf> {
         let probe_url = self.resolve_url(repo, filename);
         let metadata = self.fetch_metadata(&probe_url, deadline)?;
+        // When the caller requested an exact full commit hash, verify the server's
+        // reported commit BEFORE staging blobs or publishing snapshots/refs so a
+        // mismatched response cannot pollute `snapshots/<B>` or `refs/<A> -> <B>`.
+        if validate_commit_hash(repo.revision()).is_ok() {
+            ensure!(
+                metadata.commit_hash == repo.revision(),
+                "HuggingFace returned commit {} for {filename} while exact commit {} was requested",
+                metadata.commit_hash,
+                repo.revision()
+            );
+        }
         // Bind the transfer to the exact immutable commit observed during the
         // metadata probe so floating refs cannot swap representations mid-resume.
         let pinned_url = self.resolve_commit_url(repo, &metadata.commit_hash, filename);
@@ -533,7 +608,13 @@ impl HfClient {
         let _ = remaining_timeout(deadline)?;
         symlink_or_rename(&final_blob_path, &pointer_path)?;
         let _ = remaining_timeout(deadline)?;
-        cache_repo.create_ref(&metadata.commit_hash)?;
+        let ref_path = self
+            .cache
+            .path()
+            .join(repo.folder_name())
+            .join("refs")
+            .join(repo.revision());
+        write_ref_atomically(&ref_path, &metadata.commit_hash)?;
 
         ensure!(
             pointer_path.exists(),
@@ -2607,11 +2688,64 @@ pub(crate) fn validate_etag(etag: &str) -> Result<()> {
     Ok(())
 }
 
-/// Strictly validate a Hugging Face Git commit hash (7..=64 ASCII hex chars).
+/// Publish a cached Hugging Face ref atomically via sibling temp file + rename
+/// so concurrent readers never observe an empty truncated ref file.
+fn write_ref_atomically(ref_path: &Path, commit_hash: &str) -> Result<()> {
+    static NEXT_REF_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let trimmed = commit_hash.trim();
+    validate_commit_hash(trimmed)?;
+    if let Some(parent) = ref_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating HuggingFace refs dir {}", parent.display()))?;
+    }
+    let parent = ref_path.parent().unwrap_or(Path::new("."));
+    let pid = std::process::id();
+    let (mut tmp, tmp_path) = loop {
+        let seq = NEXT_REF_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(".ref.tmp.{pid}.{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (file, candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("creating temporary ref file {}", candidate.display())
+                });
+            }
+        }
+    };
+    let write_res = (|| -> Result<()> {
+        tmp.write_all(trimmed.as_bytes())
+            .with_context(|| format!("writing temporary ref file {}", tmp_path.display()))?;
+        tmp.flush()
+            .with_context(|| format!("flushing temporary ref file {}", tmp_path.display()))?;
+        drop(tmp);
+        std::fs::rename(&tmp_path, ref_path).with_context(|| {
+            format!(
+                "atomically publishing HuggingFace ref {} -> {}",
+                tmp_path.display(),
+                ref_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+/// Strictly validate a full Hugging Face Git commit hash (40-char SHA-1 or
+/// 64-char SHA-256 ASCII hex). Abbreviated hashes are rejected because Hub
+/// `/resolve/<commit>/<file>` endpoints require full hashes and return full
+/// `x-repo-commit` values.
 pub(crate) fn validate_commit_hash(commit_hash: &str) -> Result<()> {
     ensure!(
-        (7..=64).contains(&commit_hash.len()) && commit_hash.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Header x-repo-commit is not a valid hex commit hash: {commit_hash:?}"
+        matches!(commit_hash.len(), 40 | 64) && commit_hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Header x-repo-commit is not a valid 40- or 64-character hex commit hash: {commit_hash:?}"
     );
     Ok(())
 }
@@ -2914,11 +3048,14 @@ mod tests {
             );
         }
 
-        assert!(validate_commit_hash("abcdef1").is_ok());
         assert!(validate_commit_hash(VALID_COMMIT).is_ok());
+        assert!(validate_commit_hash(&"a".repeat(64)).is_ok());
         for bad in [
             "",
             "abc123",
+            "abcdef1",
+            &"a".repeat(39),
+            &"a".repeat(41),
             "commit0042",
             "../01234567",
             "01234567.lock",
@@ -5355,5 +5492,205 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         let _ = release_tx.send(());
         let _ = srv_redir.join();
+    }
+
+    #[test]
+    fn get_at_commit_uses_cached_snapshot_offline_without_commit_ref_and_rejects_bad_commits() {
+        const COMMIT_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const COMMIT_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let dir = tempfile::tempdir().unwrap();
+        let hub_root = dir.path().join("hub");
+        let repo_id = "test-org/commit-pinned";
+        let repo_dir = hub_root.join(format!("models--{}", repo_id.replace('/', "--")));
+        let snap_a = repo_dir.join(format!("snapshots/{COMMIT_A}"));
+        std::fs::create_dir_all(snap_a.join("onnx")).unwrap();
+        std::fs::write(snap_a.join("onnx/model.onnx"), b"graph-a").unwrap();
+        // Deliberately write refs/main -> COMMIT_B (and NO refs/<COMMIT_A>) to prove get_at_commit
+        // resolves snapshots/<COMMIT_A> directly offline without re-reading refs/main.
+        std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
+        std::fs::write(repo_dir.join("refs/main"), COMMIT_B).unwrap();
+
+        let client =
+            HfClient::with_parts(Cache::new(hub_root), "http://127.0.0.1:1".into(), None).unwrap();
+        let path = client
+            .get_at_commit(
+                repo_id,
+                COMMIT_A,
+                "onnx/model.onnx",
+                Instant::now() + Duration::from_secs(2),
+            )
+            .expect("cached snapshot commit must resolve offline without refs/<commit>");
+        assert_eq!(path, snap_a.join("onnx/model.onnx"));
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "rev-a",
+            "fixture",
+            "123456",
+            "a/b",
+            "a\\b",
+            "aaaaaaa\n",
+        ] {
+            let err = client
+                .get_at_commit(
+                    repo_id,
+                    bad,
+                    "onnx/model.onnx",
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .expect_err("invalid commit hash must be rejected");
+            assert!(
+                err.to_string().contains("invalid snapshot commit hash"),
+                "bad={bad:?}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn get_rejects_malformed_cached_refs_before_path_normalization_or_network() {
+        const VALID_HEX: &str = "abcdef0123456789abcdef0123456789abcdef01";
+        let dir = tempfile::tempdir().unwrap();
+        let hub_root = dir.path().join("hub");
+        let repo_id = "test-org/malformed-cached-ref";
+        let repo_dir = hub_root.join(format!("models--{}", repo_id.replace('/', "--")));
+        let snap_dir = repo_dir.join(format!("snapshots/{VALID_HEX}"));
+        std::fs::create_dir_all(snap_dir.join("onnx")).unwrap();
+        std::fs::write(snap_dir.join("tokenizer.json"), b"tok").unwrap();
+        std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
+
+        let client =
+            HfClient::with_parts(Cache::new(hub_root), "http://127.0.0.1:1".into(), None).unwrap();
+        let repo = Repo::model(repo_id.to_string());
+
+        // Malformed and abbreviated cached refs — including trailing `/` which PathBuf::push
+        // would strip and 7-char short hashes the Hub rejects on partial-cache fetch —
+        // must fail closed before constructing a snapshot path or contacting the network.
+        for bad_ref in [
+            format!("{VALID_HEX}/"),
+            format!("./{VALID_HEX}"),
+            format!("{VALID_HEX}\n"),
+            "abcdef0".to_string(),
+            "rev-a".to_string(),
+            "nested/sub".to_string(),
+            "123456".to_string(),
+        ] {
+            std::fs::write(repo_dir.join("refs/main"), &bad_ref).unwrap();
+            let err = client
+                .get(
+                    &repo,
+                    "tokenizer.json",
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .expect_err("malformed cached ref must fail closed");
+            assert!(
+                err.to_string().contains("invalid commit hash"),
+                "bad_ref={bad_ref:?}: {err:#}"
+            );
+        }
+
+        // Atomic ref publication writes exact trimmed full hex commit and leaves no temp file.
+        let ref_file = repo_dir.join("refs/main");
+        write_ref_atomically(&ref_file, &format!(" {VALID_HEX}\n")).unwrap();
+        assert_eq!(std::fs::read_to_string(&ref_file).unwrap(), VALID_HEX);
+        let leftovers: Vec<_> = std::fs::read_dir(repo_dir.join("refs"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".ref.tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "temp ref files leaked: {leftovers:?}");
+        let ok_path = client
+            .get(
+                &repo,
+                "tokenizer.json",
+                Instant::now() + Duration::from_secs(2),
+            )
+            .expect("valid hex cached ref must resolve offline");
+        assert_eq!(ok_path, snap_dir.join("tokenizer.json"));
+    }
+
+    #[test]
+    fn get_at_commit_rejects_mismatched_server_commit_before_publishing_cache_entries() {
+        const COMMIT_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const COMMIT_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let repo_id = "org/exact-commit-mismatch";
+        let payload = b"unexpected-commit-bytes";
+        let payload_sha = hex::encode(Sha256::digest(payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 content-length: {}\r\n\
+                 etag: \"{payload_sha}\"\r\n\
+                 x-repo-commit: {COMMIT_B}\r\n\
+                 connection: close\r\n\r\n",
+                payload.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub_root = dir.path().join("hub");
+        let client =
+            HfClient::with_parts(Cache::new(hub_root.clone()), format!("http://{addr}"), None)
+                .unwrap();
+        let err = client
+            .get_at_commit(
+                repo_id,
+                COMMIT_A,
+                "onnx/model.onnx",
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect_err("get_at_commit must fail when server returns a different commit");
+        server.join().unwrap();
+        assert!(
+            err.to_string().contains(COMMIT_B) && err.to_string().contains(COMMIT_A),
+            "error must name both commits: {err:#}"
+        );
+        let repo_dir = hub_root.join(Repo::model(repo_id.to_string()).folder_name());
+        assert!(
+            !repo_dir.join("snapshots").join(COMMIT_B).exists(),
+            "mismatched commit snapshot must not be published"
+        );
+        assert!(
+            !repo_dir.join("refs").join(COMMIT_A).exists(),
+            "mismatched ref pointer must not be published"
+        );
+
+        // Even if `refs/COMMIT_A` is pre-populated pointing at `COMMIT_B`, exact-commit
+        // `HfClient::get()` must ignore `refs/COMMIT_A` and resolve `snapshots/COMMIT_A`.
+        let snap_a = repo_dir.join("snapshots").join(COMMIT_A);
+        let snap_b = repo_dir.join("snapshots").join(COMMIT_B);
+        std::fs::create_dir_all(&snap_a).unwrap();
+        std::fs::create_dir_all(&snap_b).unwrap();
+        std::fs::write(snap_a.join("tokenizer.json"), b"tok-a").unwrap();
+        std::fs::write(snap_b.join("tokenizer.json"), b"tok-b").unwrap();
+        std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
+        std::fs::write(repo_dir.join("refs").join(COMMIT_A), COMMIT_B).unwrap();
+        let exact_repo = Repo::with_revision(
+            repo_id.to_string(),
+            hf_hub::RepoType::Model,
+            COMMIT_A.to_string(),
+        );
+        let offline_client =
+            HfClient::with_parts(Cache::new(hub_root), "http://127.0.0.1:1".into(), None).unwrap();
+        let resolved = offline_client
+            .get(
+                &exact_repo,
+                "tokenizer.json",
+                Instant::now() + Duration::from_secs(2),
+            )
+            .expect("exact commit lookup must resolve directly under snapshots/COMMIT_A");
+        assert_eq!(
+            resolved,
+            snap_a.join("tokenizer.json"),
+            "poisoned refs/COMMIT_A -> COMMIT_B must never redirect exact commit lookup to snapshots/COMMIT_B"
+        );
     }
 }

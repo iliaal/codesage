@@ -271,7 +271,7 @@ fn reconstruct(
 
 fn step_of(s: &Symbol, call_line: Option<u32>) -> CallPathStep {
     CallPathStep {
-        handle: s.handle().to_string(),
+        handle: s.try_handle().map(|h| h.to_string()).unwrap_or_default(),
         name: s.name.clone(),
         qualified_name: s.qualified_name.clone(),
         file_path: s.file_path.clone(),
@@ -321,6 +321,7 @@ mod tests {
                 is_test: false,
                 signature: None,
                 overloaded: false,
+                same_line_overload: false,
             }],
         )
         .unwrap();

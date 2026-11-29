@@ -21,8 +21,20 @@ use wait_timeout::ChildExt;
 use crate::config::{EmbeddingConfig, MAX_SEQ_LENGTH, PoolingStrategy, wants_coreml, wants_cuda};
 
 #[cfg(not(target_vendor = "apple"))]
-static ORT_DYLIB: LazyLock<Option<PathBuf>> =
-    LazyLock::new(|| ort_dylib_path_from_env().or_else(discover_ort_dylib));
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SelectedOrtDylib {
+    Path(PathBuf),
+    UnlocatedBareSoname(PathBuf),
+    Unset,
+}
+
+#[cfg(not(target_vendor = "apple"))]
+static ORT_DYLIB: LazyLock<SelectedOrtDylib> = LazyLock::new(|| match ort_dylib_path_from_env() {
+    SelectedOrtDylib::Unset => {
+        discover_ort_dylib().map_or(SelectedOrtDylib::Unset, SelectedOrtDylib::Path)
+    }
+    selected => selected,
+});
 #[cfg(feature = "cuda")]
 static CUDA_PRELOAD: Once = Once::new();
 /// Fallback preload set, used only when the ONNX Runtime CUDA provider next to
@@ -305,6 +317,7 @@ fn hf_api_from_cache_opt(cache: Option<hf_hub::Cache>) -> Result<crate::hf_clien
     crate::hf_client::HfClient::from_cache(cache)
 }
 
+#[cfg(test)]
 fn hf_api() -> Result<crate::hf_client::HfClient> {
     hf_api_from_cache_opt(hf_cache_from_env())
 }
@@ -322,16 +335,45 @@ fn hf_get_model_file(
     revision: Option<&str>,
     artifact: &'static str,
 ) -> Result<PathBuf> {
+    hf_get_model_file_in_cache(hf_cache_from_env(), model, revision, artifact)
+}
+
+fn hf_get_model_file_in_cache(
+    cache: Option<hf_hub::Cache>,
+    model: &str,
+    revision: Option<&str>,
+    artifact: &'static str,
+) -> Result<PathBuf> {
     let model = model.to_string();
     let revision = revision.map(str::to_string);
     hf_with_deadline_timeout(
         &format!("downloading {artifact}"),
         hf_download_timeout(),
         move |deadline| {
-            let client = hf_api()?;
+            let client = hf_api_from_cache_opt(cache)?;
             let repo = hf_repo(model, revision);
             client
                 .get(&repo, artifact, deadline)
+                .with_context(|| format!("failed to download {artifact}"))
+        },
+    )
+}
+
+fn hf_get_model_file_at_commit_in_cache(
+    cache: Option<hf_hub::Cache>,
+    model: &str,
+    commit: &str,
+    artifact: &'static str,
+) -> Result<PathBuf> {
+    let model = model.to_string();
+    let commit = commit.to_string();
+    hf_with_deadline_timeout(
+        &format!("downloading {artifact}"),
+        hf_download_timeout(),
+        move |deadline| {
+            let client = hf_api_from_cache_opt(cache)?;
+            client
+                .get_at_commit(&model, &commit, artifact, deadline)
                 .with_context(|| format!("failed to download {artifact}"))
         },
     )
@@ -363,14 +405,18 @@ fn hf_get_model_file_with(
 /// according to the hub's file list for that revision (`Repo::api_url`
 /// embeds `revision/<rev>`, so the answer is for the pinned snapshot, not
 /// `main`). One metadata request; does not download anything.
-fn hf_sidecar_listed(model: &str, revision: Option<&str>) -> Result<bool> {
+fn hf_sidecar_listed_in_cache(
+    cache: Option<hf_hub::Cache>,
+    model: &str,
+    revision: Option<&str>,
+) -> Result<bool> {
     let model = model.to_string();
     let revision = revision.map(str::to_string);
     hf_with_deadline_timeout(
         &format!("listing the files of {model}"),
         hf_download_timeout(),
         move |deadline| {
-            let client = hf_api()?;
+            let client = hf_api_from_cache_opt(cache)?;
             let repo = hf_repo(model.clone(), revision);
             let info = client
                 .repo_info(&repo, deadline)
@@ -381,6 +427,11 @@ fn hf_sidecar_listed(model: &str, revision: Option<&str>) -> Result<bool> {
                 .any(|sibling| sibling.rfilename == ONNX_DATA_ARTIFACT))
         },
     )
+}
+
+#[cfg(test)]
+fn hf_sidecar_listed(model: &str, revision: Option<&str>) -> Result<bool> {
+    hf_sidecar_listed_in_cache(hf_cache_from_env(), model, revision)
 }
 
 #[cfg(test)]
@@ -492,18 +543,23 @@ fn validate_site_packages_dir(line: &str) -> Option<PathBuf> {
 /// Require mapped CUDA runtime and math libraries after session creation.
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 pub(crate) fn require_cuda_libs_mapped() -> anyhow::Result<()> {
-    let maps = std::fs::read_to_string("/proc/self/maps")
+    let maps = std::fs::read("/proc/self/maps")
         .context("reading /proc/self/maps to verify CUDA libraries are loaded")?;
     verify_cuda_libs_mapped(&maps)
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-fn verify_cuda_libs_mapped(maps: &str) -> anyhow::Result<()> {
-    let has_libcuda = maps.contains("libcuda.so");
-    let has_cudart = maps.contains("libcudart.so");
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn verify_cuda_libs_mapped(maps: &[u8]) -> anyhow::Result<()> {
+    let has_libcuda = bytes_contain(maps, b"libcuda.so");
+    let has_cudart = bytes_contain(maps, b"libcudart.so");
     // Either cuDNN or cuBLAS is enough evidence the CUDA EP is functional;
     // they get pulled in by the first GPU op, not at session-create time.
-    let has_dnn_or_blas = maps.contains("libcudnn") || maps.contains("libcublas");
+    let has_dnn_or_blas = bytes_contain(maps, b"libcudnn") || bytes_contain(maps, b"libcublas");
 
     if !has_libcuda || !has_cudart {
         anyhow::bail!(
@@ -649,12 +705,61 @@ fn discover_ort_dylib() -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(target_vendor = "apple"))]
+fn path_has_separator(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().contains(&b'/')
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().contains(['/', '\\'])
+    }
+}
+
+/// Resolve `ORT_DYLIB_PATH` while preserving the distinction between explicit
+/// relative paths (`./libort.so`, `sub/libort.so`) and bare sonames (`libort.so`).
+/// Matches `ort::load_dynamic::load_library`'s executable-directory precedence first;
+/// on an executable-directory miss, only paths containing a separator resolve against
+/// the working directory so a bare soname can never load a library from a repo checkout.
+#[cfg(not(target_vendor = "apple"))]
+fn resolve_ort_dylib_path(
+    raw: PathBuf,
+    exe_dir: Option<&Path>,
+    cwd: impl FnOnce() -> Option<PathBuf>,
+) -> SelectedOrtDylib {
+    if raw.is_absolute() {
+        return SelectedOrtDylib::Path(raw);
+    }
+    if let Some(dir) = exe_dir {
+        let exe_relative = dir.join(&raw);
+        if exe_relative.exists() {
+            return SelectedOrtDylib::Path(exe_relative);
+        }
+    }
+    if path_has_separator(&raw) {
+        return SelectedOrtDylib::Path(match cwd() {
+            Some(dir) => dir.join(&raw),
+            None => raw,
+        });
+    }
+    SelectedOrtDylib::UnlocatedBareSoname(raw)
+}
+
 /// Treat an empty ORT_DYLIB_PATH as unset so discovery and fingerprints agree.
 #[cfg(not(target_vendor = "apple"))]
-fn ort_dylib_path_from_env() -> Option<PathBuf> {
-    std::env::var_os("ORT_DYLIB_PATH")
+fn ort_dylib_path_from_env() -> SelectedOrtDylib {
+    let Some(raw) = std::env::var_os("ORT_DYLIB_PATH")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
+    else {
+        return SelectedOrtDylib::Unset;
+    };
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    resolve_ort_dylib_path(raw, exe_dir.as_deref(), || std::env::current_dir().ok())
 }
 
 /// Select one runtime path for both fingerprinting and session loading. Keep it
@@ -662,26 +767,1294 @@ fn ort_dylib_path_from_env() -> Option<PathBuf> {
 /// threads may be reading the native environment.
 #[cfg(not(target_vendor = "apple"))]
 fn selected_ort_dylib() -> Option<&'static Path> {
-    ORT_DYLIB.as_deref()
+    match &*ORT_DYLIB {
+        SelectedOrtDylib::Path(path) => Some(path.as_path()),
+        SelectedOrtDylib::UnlocatedBareSoname(_) | SelectedOrtDylib::Unset => None,
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn bare_soname_error(soname: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "ORT_DYLIB_PATH {} is a bare soname not found beside the executable; \
+         set ORT_DYLIB_PATH to an absolute path or an explicit relative path \
+         (for example ./...) so CodeSage can verify and fingerprint the exact \
+         ONNX Runtime shared library without searching the working directory \
+         or dynamic linker path",
+        soname.display()
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileDevIno {
+    major: u64,
+    minor: u64,
+    ino: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn dev_ino_from_metadata(meta: &std::fs::Metadata) -> FileDevIno {
+    use std::os::unix::fs::MetadataExt;
+    let dev = meta.dev();
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    FileDevIno {
+        major,
+        minor,
+        ino: meta.ino(),
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OrtFileObservation {
+    digest: String,
+    snapshot: crate::fingerprint::FileSnapshotMeta,
+    reuse_part: Option<String>,
+    #[cfg(target_os = "linux")]
+    dev_ino: FileDevIno,
+}
+
+#[cfg(not(target_vendor = "apple"))]
+impl OrtFileObservation {
+    fn matches(&self, other: &Self) -> bool {
+        let same_inode = {
+            #[cfg(target_os = "linux")]
+            {
+                self.dev_ino == other.dev_ino
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                true
+            }
+        };
+        same_inode && self.digest == other.digest && self.snapshot.matches(&other.snapshot)
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn observe_ort_file(path: &Path) -> Result<OrtFileObservation> {
+    let (digest, meta) = crate::fingerprint::fresh_file_digest_with_file_meta(path)
+        .with_context(|| format!("reading ONNX Runtime shared library {}", path.display()))?;
+    let snapshot = crate::fingerprint::FileSnapshotMeta::from_metadata(&meta);
+    let reuse_part = std::fs::canonicalize(path)
+        .ok()
+        .filter(|canon| {
+            std::fs::metadata(canon).ok().is_some_and(|cm| {
+                crate::fingerprint::FileSnapshotMeta::from_metadata(&cm).matches(&snapshot)
+            })
+        })
+        .and_then(|canon| format_artifact_reuse_part("ort_runtime", &canon, &meta));
+    Ok(OrtFileObservation {
+        digest,
+        snapshot,
+        reuse_part,
+        #[cfg(target_os = "linux")]
+        dev_ino: dev_ino_from_metadata(&meta),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn next_ascii_token(mut rest: &[u8]) -> Option<(&[u8], &[u8])> {
+    while let Some((&first, tail)) = rest.split_first() {
+        if first.is_ascii_whitespace() {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let end = rest
+        .iter()
+        .position(u8::is_ascii_whitespace)
+        .unwrap_or(rest.len());
+    Some((&rest[..end], &rest[end..]))
+}
+
+/// Escape a pathname the way Linux `seq_file_path(m, file, "\n")` formats
+/// `/proc/self/maps` pathnames: only `\n` is rendered as `\012`; backslashes
+/// and trailing spaces stay literal.
+#[cfg(target_os = "linux")]
+fn procfs_escape_maps_path(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    for &b in raw {
+        if b == b'\n' {
+            out.extend_from_slice(b"\\012");
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn parse_maps_line_fields(raw_line: &[u8]) -> Option<(usize, usize, FileDevIno, &[u8])> {
+    let (range, rest) = next_ascii_token(raw_line)?;
+    let range_str = std::str::from_utf8(range).ok()?;
+    let (lo_hex, hi_hex) = range_str.split_once('-')?;
+    let lo = usize::from_str_radix(lo_hex, 16).ok()?;
+    let hi = usize::from_str_radix(hi_hex, 16).ok()?;
+    let (_perms, rest) = next_ascii_token(rest)?;
+    let (_offset, rest) = next_ascii_token(rest)?;
+    let (dev_bytes, rest) = next_ascii_token(rest)?;
+    let (ino_bytes, mut tail) = next_ascii_token(rest)?;
+    let dev_str = std::str::from_utf8(dev_bytes).ok()?;
+    let ino_str = std::str::from_utf8(ino_bytes).ok()?;
+    let (maj_hex, min_hex) = dev_str.split_once(':')?;
+    let major = u64::from_str_radix(maj_hex, 16).ok()?;
+    let minor = u64::from_str_radix(min_hex, 16).ok()?;
+    let ino: u64 = ino_str.parse().ok()?;
+    // Strip only the column-padding spaces between inode and pathname; preserve
+    // any meaningful trailing whitespace in the mapped filename itself.
+    while let Some((&b, next)) = tail.split_first() {
+        if b == b' ' || b == b'\t' {
+            tail = next;
+        } else {
+            break;
+        }
+    }
+    Some((lo, hi, FileDevIno { major, minor, ino }, tail))
+}
+
+#[cfg(target_os = "linux")]
+fn expected_maps_path_bytes(expected_path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let canonical = std::fs::canonicalize(expected_path).ok();
+    procfs_escape_maps_path(
+        canonical
+            .as_deref()
+            .unwrap_or(expected_path)
+            .as_os_str()
+            .as_bytes(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn verify_no_conflicting_preloaded_inode(
+    maps: &[u8],
+    expected: FileDevIno,
+    expected_path: &Path,
+) -> Result<()> {
+    let expected_procfs = expected_maps_path_bytes(expected_path);
+    let mut expected_deleted_procfs = Vec::with_capacity(expected_procfs.len() + 10);
+    expected_deleted_procfs.extend_from_slice(&expected_procfs);
+    expected_deleted_procfs.extend_from_slice(b" (deleted)");
+    // A distinct live sibling literally named `<expected> (deleted)` renders the
+    // same pathname bytes in `/proc/self/maps` as an unlinked mapping of
+    // `<expected>`. Only treat a matching different-inode row as an unlinked old
+    // runtime when no live sibling with that exact `(dev, ino)` exists on disk.
+    let live_deleted_sibling_dev_ino = {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let canonical = std::fs::canonicalize(expected_path).ok();
+        let base = canonical.as_deref().unwrap_or(expected_path);
+        let mut raw = base.as_os_str().as_bytes().to_vec();
+        raw.extend_from_slice(b" (deleted)");
+        std::fs::metadata(PathBuf::from(std::ffi::OsString::from_vec(raw)))
+            .ok()
+            .map(|m| dev_ino_from_metadata(&m))
+    };
+    for raw_line in maps.split(|&b| b == b'\n') {
+        let Some((_, _, dev_ino, tail)) = parse_maps_line_fields(raw_line) else {
+            continue;
+        };
+        let mapped_display = String::from_utf8_lossy(tail);
+        if dev_ino != expected {
+            if tail == expected_procfs.as_slice() {
+                anyhow::bail!(
+                    "configured ONNX Runtime path {} is already mapped in /proc/self/maps from \
+                     a different inode ({}, mapping {mapped_display:?}); restart the process or \
+                     daemon before loading new sessions",
+                    expected_path.display(),
+                    dev_ino.ino
+                );
+            }
+            if tail == expected_deleted_procfs.as_slice()
+                && live_deleted_sibling_dev_ino != Some(dev_ino)
+            {
+                anyhow::bail!(
+                    "configured ONNX Runtime path {} is already mapped in /proc/self/maps from \
+                     a different inode ({}, mapping {mapped_display:?}); restart the process or \
+                     daemon before loading new sessions",
+                    expected_path.display(),
+                    dev_ino.ino
+                );
+            }
+            continue;
+        }
+        if tail == expected_procfs.as_slice() {
+            anyhow::bail!(
+                "ONNX Runtime shared library {} (inode {}) is already mapped in /proc/self/maps \
+                 before initialization ({mapped_display:?}); restart the process or daemon before \
+                 loading new sessions",
+                expected_path.display(),
+                expected.ino
+            );
+        }
+        if tail.ends_with(b" (deleted)") {
+            anyhow::bail!(
+                "inode {} for {} is already mapped as unlinked ({mapped_display:?}) in \
+                 /proc/self/maps; restart the process or daemon before loading new sessions",
+                expected.ino,
+                expected_path.display()
+            );
+        }
+        anyhow::bail!(
+            "inode {} for {} is already mapped in /proc/self/maps under another pathname \
+             ({mapped_display:?}); restart the process or daemon before loading new sessions",
+            expected.ino,
+            expected_path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_mapped_addr_matches_inode(
+    maps: &[u8],
+    addr: usize,
+    expected: FileDevIno,
+    expected_path: &Path,
+    resident_mapped_path: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    for raw_line in maps.split(|&b| b == b'\n') {
+        let Some((range, rest)) = next_ascii_token(raw_line) else {
+            continue;
+        };
+        let Ok(range_str) = std::str::from_utf8(range) else {
+            continue;
+        };
+        let Some((lo_hex, hi_hex)) = range_str.split_once('-') else {
+            continue;
+        };
+        let (Ok(lo), Ok(hi)) = (
+            usize::from_str_radix(lo_hex, 16),
+            usize::from_str_radix(hi_hex, 16),
+        ) else {
+            continue;
+        };
+        if addr < lo || addr >= hi {
+            continue;
+        }
+        let Some((_perms, rest)) = next_ascii_token(rest) else {
+            anyhow::bail!("malformed /proc/self/maps line for resident ONNX Runtime");
+        };
+        let Some((_offset, rest)) = next_ascii_token(rest) else {
+            anyhow::bail!("malformed /proc/self/maps line for resident ONNX Runtime");
+        };
+        let Some((dev_bytes, rest)) = next_ascii_token(rest) else {
+            anyhow::bail!("malformed /proc/self/maps line for resident ONNX Runtime");
+        };
+        let Some((ino_bytes, mut tail)) = next_ascii_token(rest) else {
+            anyhow::bail!("malformed /proc/self/maps line for resident ONNX Runtime");
+        };
+        let dev_str =
+            std::str::from_utf8(dev_bytes).context("non-UTF-8 device entry in /proc/self/maps")?;
+        let ino_str =
+            std::str::from_utf8(ino_bytes).context("non-UTF-8 inode entry in /proc/self/maps")?;
+        let Some((maj_hex, min_hex)) = dev_str.split_once(':') else {
+            anyhow::bail!("malformed device entry {dev_str:?} in /proc/self/maps");
+        };
+        let major = u64::from_str_radix(maj_hex, 16)
+            .with_context(|| format!("parsing /proc/self/maps major device {maj_hex:?}"))?;
+        let minor = u64::from_str_radix(min_hex, 16)
+            .with_context(|| format!("parsing /proc/self/maps minor device {min_hex:?}"))?;
+        let ino: u64 = ino_str
+            .parse()
+            .with_context(|| format!("parsing /proc/self/maps inode {ino_str:?}"))?;
+        // Strip only column-padding spaces before the pathname; never trim trailing
+        // spaces that belong to the mapped filename.
+        while let Some((&b, next)) = tail.split_first() {
+            if b == b' ' || b == b'\t' {
+                tail = next;
+            } else {
+                break;
+            }
+        }
+        let mapped_display = String::from_utf8_lossy(tail);
+        ensure!(
+            major == expected.major && minor == expected.minor && ino == expected.ino,
+            "resident ONNX Runtime in this process is mapped from {mapped_display:?} \
+             (dev {major:x}:{minor:x}, ino {ino}), not {} (dev {:x}:{:x}, ino {}); \
+             another ONNX Runtime library was already resident or replaced on disk; \
+             restart the process or daemon before loading new sessions",
+            expected_path.display(),
+            expected.major,
+            expected.minor,
+            expected.ino
+        );
+        if let Some(recorded_path) = resident_mapped_path {
+            if tail != recorded_path {
+                if tail.ends_with(b" (deleted)") {
+                    anyhow::bail!(
+                        "resident ONNX Runtime mapping ({mapped_display}) was unlinked on disk \
+                         (expected resident pathname {} for {}); restart the process or daemon \
+                         before loading new sessions",
+                        String::from_utf8_lossy(recorded_path),
+                        expected_path.display()
+                    );
+                }
+                anyhow::bail!(
+                    "resident ONNX Runtime mapping ({mapped_display}) changed pathname from {} \
+                     while {} was expected; restart the process or daemon before loading new sessions",
+                    String::from_utf8_lossy(recorded_path),
+                    expected_path.display()
+                );
+            }
+        } else {
+            let expected_procfs = expected_maps_path_bytes(expected_path);
+            if tail != expected_procfs.as_slice() {
+                if tail.ends_with(b" (deleted)") {
+                    anyhow::bail!(
+                        "resident ONNX Runtime mapping ({mapped_display}) was unlinked on disk \
+                         while {} was expected; restart the process or daemon before loading new sessions",
+                        expected_path.display()
+                    );
+                }
+                anyhow::bail!(
+                    "resident ONNX Runtime in this process is mapped from {mapped_display:?}, \
+                     not {}; another ONNX Runtime library or alias was already resident; \
+                     restart the process or daemon before loading new sessions",
+                    expected_path.display()
+                );
+            }
+        }
+        return Ok(tail.to_vec());
+    }
+    anyhow::bail!(
+        "could not locate resident ONNX Runtime API pointer {addr:#x} in /proc/self/maps \
+         to verify {}",
+        expected_path.display()
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn verify_resident_ort_mapping(
+    path: &Path,
+    expected: FileDevIno,
+    resident_mapped_path: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let maps = std::fs::read("/proc/self/maps")
+        .context("reading /proc/self/maps to verify resident ONNX Runtime library")?;
+    let api_addr = ort::api() as *const ort::sys::OrtApi as usize;
+    verify_mapped_addr_matches_inode(&maps, api_addr, expected, path, resident_mapped_path)
+}
+
+#[cfg(target_os = "linux")]
+fn reject_preloaded_conflicting_inode(path: &Path, expected: FileDevIno) -> Result<()> {
+    let maps = std::fs::read("/proc/self/maps")
+        .context("reading /proc/self/maps before initializing ONNX Runtime library")?;
+    verify_no_conflicting_preloaded_inode(&maps, expected, path)
+}
+
+#[cfg(not(target_vendor = "apple"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResidentOrtState {
+    Unloaded,
+    Loaded {
+        path: PathBuf,
+        digest: String,
+        snapshot: crate::fingerprint::FileSnapshotMeta,
+        #[cfg(target_os = "linux")]
+        dev_ino: FileDevIno,
+        #[cfg(target_os = "linux")]
+        mapped_path: Vec<u8>,
+    },
+    Poisoned {
+        path: PathBuf,
+        reason: String,
+    },
+}
+
+#[cfg(not(target_vendor = "apple"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct ResidentOrtTracker {
+    state: ResidentOrtState,
+}
+
+#[cfg(not(target_vendor = "apple"))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl ResidentOrtTracker {
+    const fn new() -> Self {
+        Self {
+            state: ResidentOrtState::Unloaded,
+        }
+    }
+
+    fn ensure_unpoisoned(&self) -> Result<()> {
+        if let ResidentOrtState::Poisoned {
+            path: poisoned_path,
+            reason,
+        } = &self.state
+        {
+            anyhow::bail!(
+                "ONNX Runtime shared library {} failed resident verification \
+                 ({reason}); restart the process or daemon before running inference or loading sessions",
+                poisoned_path.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn poison_and_bail(&mut self, path: PathBuf, err: anyhow::Error) -> Result<String> {
+        let reason = format!("{err:#}");
+        self.state = ResidentOrtState::Poisoned {
+            path: path.clone(),
+            reason: reason.clone(),
+        };
+        anyhow::bail!(
+            "ONNX Runtime shared library {} failed resident verification \
+             ({reason}); restart the process or daemon before loading new sessions",
+            path.display()
+        )
+    }
+
+    fn init_or_verify(
+        &mut self,
+        path: &Path,
+        load: impl FnOnce(&Path) -> Result<()>,
+        #[cfg(target_os = "linux")] verify_resident: impl FnOnce(
+            &Path,
+            FileDevIno,
+            Option<&[u8]>,
+        ) -> Result<Vec<u8>>,
+        #[cfg(not(target_os = "linux"))] verify_resident: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<String> {
+        match &self.state {
+            ResidentOrtState::Poisoned {
+                path: poisoned_path,
+                reason,
+            } => {
+                anyhow::bail!(
+                    "ONNX Runtime shared library {} failed resident verification \
+                     ({reason}); restart the process or daemon before loading new sessions",
+                    poisoned_path.display()
+                );
+            }
+            ResidentOrtState::Loaded {
+                path: resident_path,
+                digest: resident_digest,
+                snapshot: resident_snapshot,
+                #[cfg(target_os = "linux")]
+                dev_ino,
+                #[cfg(target_os = "linux")]
+                mapped_path,
+            } => {
+                let resident_path = resident_path.clone();
+                let resident_digest = resident_digest.clone();
+                let resident_snapshot = *resident_snapshot;
+                #[cfg(target_os = "linux")]
+                let resident_dev_ino = *dev_ino;
+                #[cfg(target_os = "linux")]
+                let resident_mapped_path = mapped_path.clone();
+                let check: Result<()> = (|| {
+                    let current = observe_ort_file(path)?;
+                    #[cfg(target_os = "linux")]
+                    ensure!(
+                        current.dev_ino == resident_dev_ino,
+                        "ONNX Runtime shared library at {} changed inode on disk since this \
+                         process initialized {} (resident ino {}, current ino {})",
+                        path.display(),
+                        resident_path.display(),
+                        resident_dev_ino.ino,
+                        current.dev_ino.ino
+                    );
+                    ensure!(
+                        path == resident_path && current.digest == resident_digest,
+                        "ONNX Runtime shared library at {} changed on disk since this process \
+                         initialized {} (resident sha256 {resident_digest}, current sha256 {})",
+                        path.display(),
+                        resident_path.display(),
+                        current.digest
+                    );
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ =
+                            verify_resident(path, resident_dev_ino, Some(&resident_mapped_path))?;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    verify_resident(path)?;
+                    ensure!(
+                        current.snapshot.matches(&resident_snapshot),
+                        "ONNX Runtime shared library at {} changed metadata (size, mtime, or \
+                         ctime) on disk since this process initialized {}",
+                        path.display(),
+                        resident_path.display()
+                    );
+                    Ok(())
+                })();
+                match check {
+                    Ok(()) => Ok(resident_digest),
+                    Err(err) => self.poison_and_bail(resident_path, err),
+                }
+            }
+            ResidentOrtState::Unloaded => {
+                let pre = observe_ort_file(path)?;
+
+                #[cfg(target_os = "linux")]
+                reject_preloaded_conflicting_inode(path, pre.dev_ino)?;
+
+                // If `load` fails, no library was retained and retries remain valid.
+                load(path)?;
+
+                // Once `load` succeeds, `ort` retains the library for the process
+                // lifetime. Any failure to verify identity after this point must
+                // poison the tracker permanently so retries cannot record a
+                // replacement file's digest against the earlier resident runtime.
+                #[cfg(target_os = "linux")]
+                let post_check: Result<(OrtFileObservation, Vec<u8>)> = (|| {
+                    let mapped_path = verify_resident(path, pre.dev_ino, None)?;
+                    let post = observe_ort_file(path)?;
+                    ensure!(
+                        post.dev_ino == pre.dev_ino,
+                        "ONNX Runtime shared library {} changed inode during process \
+                         initialization (pre-init ino {}, post-init ino {})",
+                        path.display(),
+                        pre.dev_ino.ino,
+                        post.dev_ino.ino
+                    );
+                    ensure!(
+                        post.digest == pre.digest,
+                        "ONNX Runtime shared library {} changed on disk during process \
+                         initialization (pre-init sha256 {}, post-init sha256 {})",
+                        path.display(),
+                        pre.digest,
+                        post.digest
+                    );
+                    ensure!(
+                        post.snapshot.matches(&pre.snapshot),
+                        "ONNX Runtime shared library {} changed metadata (size, mtime, or ctime) \
+                         on disk during process initialization",
+                        path.display()
+                    );
+                    Ok((post, mapped_path))
+                })();
+                #[cfg(not(target_os = "linux"))]
+                let post_check: Result<OrtFileObservation> = (|| {
+                    verify_resident(path)?;
+                    let post = observe_ort_file(path)?;
+                    ensure!(
+                        post.digest == pre.digest,
+                        "ONNX Runtime shared library {} changed on disk during process \
+                         initialization (pre-init sha256 {}, post-init sha256 {})",
+                        path.display(),
+                        pre.digest,
+                        post.digest
+                    );
+                    ensure!(
+                        post.snapshot.matches(&pre.snapshot),
+                        "ONNX Runtime shared library {} changed metadata (size, mtime, or ctime) \
+                         on disk during process initialization",
+                        path.display()
+                    );
+                    Ok(post)
+                })();
+
+                match post_check {
+                    #[cfg(target_os = "linux")]
+                    Ok((post, mapped_path)) => {
+                        self.state = ResidentOrtState::Loaded {
+                            path: path.to_path_buf(),
+                            digest: post.digest.clone(),
+                            snapshot: post.snapshot,
+                            dev_ino: post.dev_ino,
+                            mapped_path,
+                        };
+                        Ok(post.digest)
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    Ok(post) => {
+                        self.state = ResidentOrtState::Loaded {
+                            path: path.to_path_buf(),
+                            digest: post.digest.clone(),
+                            snapshot: post.snapshot,
+                        };
+                        Ok(post.digest)
+                    }
+                    Err(err) => self.poison_and_bail(path.to_path_buf(), err),
+                }
+            }
+        }
+    }
+
+    fn check_observation(
+        &self,
+        path: &Path,
+        observed: &OrtFileObservation,
+        #[cfg(target_os = "linux")] verify_resident: impl FnOnce(
+            &Path,
+            FileDevIno,
+            Option<&[u8]>,
+        ) -> Result<Vec<u8>>,
+        #[cfg(not(target_os = "linux"))] verify_resident: impl FnOnce(&Path) -> Result<()>,
+    ) -> std::result::Result<(), (Option<PathBuf>, anyhow::Error)> {
+        match &self.state {
+            ResidentOrtState::Loaded {
+                path: resident_path,
+                digest: resident_digest,
+                snapshot: resident_snapshot,
+                #[cfg(target_os = "linux")]
+                dev_ino,
+                #[cfg(target_os = "linux")]
+                mapped_path,
+            } => {
+                let check: Result<()> = (|| {
+                    #[cfg(target_os = "linux")]
+                    ensure!(
+                        observed.dev_ino == *dev_ino,
+                        "ONNX Runtime shared library at {} no longer matches the resident \
+                         runtime {} inode (resident ino {}, observed ino {})",
+                        path.display(),
+                        resident_path.display(),
+                        dev_ino.ino,
+                        observed.dev_ino.ino
+                    );
+                    ensure!(
+                        path == resident_path && observed.digest == *resident_digest,
+                        "ONNX Runtime shared library at {} no longer matches the resident \
+                         runtime {} loaded at initialization (resident sha256 {resident_digest}, \
+                         observed sha256 {})",
+                        path.display(),
+                        resident_path.display(),
+                        observed.digest
+                    );
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ = verify_resident(path, *dev_ino, Some(mapped_path))?;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    verify_resident(path)?;
+                    ensure!(
+                        observed.snapshot.matches(resident_snapshot),
+                        "ONNX Runtime shared library at {} changed metadata (size, mtime, or \
+                         ctime) on disk since this process initialized {}",
+                        path.display(),
+                        resident_path.display()
+                    );
+                    Ok(())
+                })();
+                check.map_err(|err| (Some(resident_path.clone()), err))
+            }
+            ResidentOrtState::Poisoned {
+                path: poisoned_path,
+                reason,
+            } => Err((
+                None,
+                anyhow::anyhow!(
+                    "ONNX Runtime shared library {} failed resident verification \
+                     ({reason}); restart the process or daemon before loading new sessions",
+                    poisoned_path.display()
+                ),
+            )),
+            ResidentOrtState::Unloaded => Err((
+                None,
+                anyhow::anyhow!(
+                    "ONNX Runtime shared library {} has not been initialized in this process",
+                    path.display()
+                ),
+            )),
+        }
+    }
+
+    fn verify_observation(
+        &mut self,
+        path: &Path,
+        observed: &OrtFileObservation,
+        #[cfg(target_os = "linux")] verify_resident: impl FnOnce(
+            &Path,
+            FileDevIno,
+            Option<&[u8]>,
+        ) -> Result<Vec<u8>>,
+        #[cfg(not(target_os = "linux"))] verify_resident: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        match self.check_observation(path, observed, verify_resident) {
+            Ok(()) => Ok(()),
+            Err((Some(resident_path), err)) => self.poison_and_bail(resident_path, err).map(|_| ()),
+            Err((None, err)) => Err(err),
+        }
+    }
+    fn record_observation_failure(&mut self, path: &Path, err: &anyhow::Error) -> Result<()> {
+        match &self.state {
+            ResidentOrtState::Loaded {
+                path: resident_path,
+                ..
+            } => {
+                let resident_path = resident_path.clone();
+                self.poison_and_bail(resident_path, anyhow::anyhow!("{err:#}"))
+                    .map(|_| ())
+            }
+            ResidentOrtState::Poisoned {
+                path: poisoned_path,
+                reason,
+            } => {
+                anyhow::bail!(
+                    "ONNX Runtime shared library {} failed resident verification \
+                     ({reason}); restart the process or daemon before loading new sessions",
+                    poisoned_path.display()
+                );
+            }
+            ResidentOrtState::Unloaded => {
+                anyhow::bail!(
+                    "ONNX Runtime shared library {} has not been initialized in this process \
+                     (observation error: {err:#})",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct LoadedOrtIdentity {
+    path: PathBuf,
+    digest: String,
+    snapshot: crate::fingerprint::FileSnapshotMeta,
+    dev_ino: FileDevIno,
+    mapped_path: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl LoadedOrtIdentity {
+    fn verify_observation(
+        &self,
+        path: &Path,
+        observed: &OrtFileObservation,
+        verify_resident: impl FnOnce(&Path, FileDevIno, Option<&[u8]>) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        ensure!(
+            observed.dev_ino == self.dev_ino,
+            "ONNX Runtime shared library at {} changed inode on disk since this \
+             process initialized {} (resident ino {}, observed ino {})",
+            path.display(),
+            self.path.display(),
+            self.dev_ino.ino,
+            observed.dev_ino.ino
+        );
+        ensure!(
+            path == self.path && observed.digest == self.digest,
+            "ONNX Runtime shared library at {} no longer matches the resident \
+             runtime {} loaded at initialization (resident sha256 {}, \
+             observed sha256 {})",
+            path.display(),
+            self.path.display(),
+            self.digest,
+            observed.digest
+        );
+        let _ = verify_resident(path, self.dev_ino, Some(&self.mapped_path))?;
+        ensure!(
+            observed.snapshot.matches(&self.snapshot),
+            "ONNX Runtime shared library at {} changed metadata (size, mtime, or \
+             ctime) on disk since this process initialized {}",
+            path.display(),
+            self.path.display()
+        );
+        Ok(())
+    }
+}
+
+/// Lock-free single-assignment cell published with one atomic compare-and-exchange.
+/// Unlike `OnceLock::set`, there is no intermediate initializing state where
+/// concurrent publishers block or readers observe `None` after publication starts.
+#[cfg(target_os = "linux")]
+struct AtomicOnceCell<T> {
+    ptr: std::sync::atomic::AtomicPtr<T>,
+    _marker: std::marker::PhantomData<T>,
+}
+
+#[cfg(target_os = "linux")]
+impl<T> AtomicOnceCell<T> {
+    const fn new() -> Self {
+        Self {
+            ptr: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    fn get(&self) -> Option<&T>
+    where
+        T: Sync,
+    {
+        let ptr = self.ptr.load(std::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `publish` only installs a non-null pointer allocated via
+            // `Box::into_raw` and leaves the pointee immutable until `Drop`.
+            Some(unsafe { &*ptr })
+        }
+    }
+
+    fn publish(&self, value: T) -> &T
+    where
+        T: Send + Sync,
+    {
+        let existing = self.ptr.load(std::sync::atomic::Ordering::Acquire);
+        if !existing.is_null() {
+            // SAFETY: non-null pointers in `self.ptr` remain valid and
+            // immutable until `Self::drop`.
+            return unsafe { &*existing };
+        }
+        let raw = Box::into_raw(Box::new(value));
+        match self.ptr.compare_exchange(
+            std::ptr::null_mut(),
+            raw,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // SAFETY: `raw` is now owned by `self.ptr` and immutable until
+                // `Self::drop`.
+                unsafe { &*raw }
+            }
+            Err(winner) => {
+                // SAFETY: `raw` was never published; reclaim the losing allocation.
+                unsafe { drop(Box::from_raw(raw)) };
+                // SAFETY: `winner` is non-null (CAS failed from null to non-null)
+                // and remains immutable until `Self::drop`.
+                unsafe { &*winner }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<T> Drop for AtomicOnceCell<T> {
+    fn drop(&mut self) {
+        let ptr = *self.ptr.get_mut();
+        if !ptr.is_null() {
+            // SAFETY: `&mut self` guarantees exclusive access to the published
+            // `Box::into_raw` allocation.
+            unsafe { drop(Box::from_raw(ptr)) };
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct ResidentOrtGate {
+    tracker: std::sync::RwLock<ResidentOrtTracker>,
+    /// Set once `ort::init_from` has retained a runtime in this process.
+    /// Pre-init errors stay retryable; post-init verification or observation
+    /// failures publish to `poison` immediately without waiting on any lock.
+    retained: std::sync::atomic::AtomicBool,
+    /// Immutable resident identity published once initialization succeeds so
+    /// subsequent observation checks can compare and publish drift lock-free,
+    /// even while a concurrent writer holds `tracker.write()` and the caller's
+    /// `WorkControl` has already expired.
+    loaded: AtomicOnceCell<LoadedOrtIdentity>,
+    /// Single-CAS irreversible poison publication so concurrent publishers never
+    /// block each other and no `None` window exists during publication.
+    poison: AtomicOnceCell<(PathBuf, String)>,
+}
+
+#[cfg(target_os = "linux")]
+impl ResidentOrtGate {
+    const fn new() -> Self {
+        Self {
+            tracker: std::sync::RwLock::new(ResidentOrtTracker::new()),
+            retained: std::sync::atomic::AtomicBool::new(false),
+            loaded: AtomicOnceCell::new(),
+            poison: AtomicOnceCell::new(),
+        }
+    }
+
+    fn check_published_poison(&self) -> Result<()> {
+        if let Some((path, reason)) = self.poison.get() {
+            anyhow::bail!(
+                "ONNX Runtime shared library {} failed resident verification \
+                 ({reason}); restart the process or daemon before running inference or loading sessions",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn publish_poison(&self, path: PathBuf, reason: String) {
+        let _ = self.poison.publish((path, reason));
+    }
+
+    fn poison_and_bail_lock_free(&self, path: PathBuf, err: anyhow::Error) -> Result<()> {
+        let reason = format!("{err:#}");
+        self.publish_poison(path.clone(), reason);
+        if let Ok(mut writer) = self.tracker.try_write() {
+            let _ = writer.poison_and_bail(path, err);
+        }
+        self.check_published_poison()
+    }
+
+    fn sync_tracker_state(&self, tracker: &ResidentOrtTracker) {
+        match &tracker.state {
+            ResidentOrtState::Loaded {
+                path,
+                digest,
+                snapshot,
+                dev_ino,
+                mapped_path,
+            } => {
+                self.retained
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let _ = self.loaded.publish(LoadedOrtIdentity {
+                    path: path.clone(),
+                    digest: digest.clone(),
+                    snapshot: *snapshot,
+                    dev_ino: *dev_ino,
+                    mapped_path: mapped_path.clone(),
+                });
+            }
+            ResidentOrtState::Poisoned { path, reason } => {
+                self.retained
+                    .store(true, std::sync::atomic::Ordering::Release);
+                self.publish_poison(path.clone(), reason.clone());
+            }
+            ResidentOrtState::Unloaded => {}
+        }
+    }
+
+    fn acquire_run_guard(
+        &self,
+        control: Option<&codesage_protocol::work::WorkControl>,
+    ) -> Result<std::sync::RwLockReadGuard<'_, ResidentOrtTracker>> {
+        self.check_published_poison()?;
+        let guard = acquire_run_guard_from(&self.tracker, control)?;
+        self.check_published_poison()?;
+        Ok(guard)
+    }
+
+    fn init_or_verify(
+        &self,
+        path: &Path,
+        control: Option<&codesage_protocol::work::WorkControl>,
+        load: impl FnOnce(&Path) -> Result<()>,
+        verify_resident: impl FnOnce(&Path, FileDevIno, Option<&[u8]>) -> Result<Vec<u8>>,
+    ) -> Result<String> {
+        self.check_published_poison()?;
+        if let Some(loaded) = self.loaded.get() {
+            if let Some(ctrl) = control {
+                ctrl.check()?;
+            }
+            let verified = observe_ort_file(path)
+                .and_then(|current| loaded.verify_observation(path, &current, verify_resident));
+            return match verified {
+                Ok(()) => {
+                    self.check_published_poison()?;
+                    Ok(loaded.digest.clone())
+                }
+                Err(err) => self
+                    .poison_and_bail_lock_free(loaded.path.clone(), err)
+                    .map(|()| String::new()),
+            };
+        }
+        let mut tracker = acquire_write_guard_from(&self.tracker, control)?;
+        if let Some((poison_path, reason)) = self.poison.get() {
+            let _ = tracker.poison_and_bail(poison_path.clone(), anyhow::anyhow!("{reason}"));
+            return self.check_published_poison().map(|()| String::new());
+        }
+        let retained = &self.retained;
+        let result = tracker.init_or_verify(
+            path,
+            |dylib_path| {
+                load(dylib_path)?;
+                retained.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            },
+            verify_resident,
+        );
+        self.sync_tracker_state(&tracker);
+        if let Some((poison_path, reason)) = self.poison.get() {
+            let _ = tracker.poison_and_bail(poison_path.clone(), anyhow::anyhow!("{reason}"));
+            return self.check_published_poison().map(|()| String::new());
+        }
+        result
+    }
+
+    fn verify_artifact(
+        &self,
+        path: &Path,
+        observed: OrtRuntimeArg<'_>,
+        control: Option<&codesage_protocol::work::WorkControl>,
+        verify_resident: impl FnOnce(&Path, FileDevIno, Option<&[u8]>) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        self.check_published_poison()?;
+        match observed {
+            Err(err) => {
+                // Publish post-init observation failures wait-free BEFORE any
+                // cancellable write-lock wait so an expired request can never
+                // discard the failure and let warm pooled sessions keep running.
+                if self.retained.load(std::sync::atomic::Ordering::Acquire) {
+                    let poison_path = self
+                        .loaded
+                        .get()
+                        .map(|loaded| loaded.path.clone())
+                        .unwrap_or_else(|| path.to_path_buf());
+                    self.publish_poison(poison_path, format!("{err:#}"));
+                    if let Ok(mut writer) = self.tracker.try_write() {
+                        let _ = writer.record_observation_failure(path, err);
+                        self.sync_tracker_state(&writer);
+                    }
+                    return self.check_published_poison();
+                }
+                let mut tracker = acquire_write_guard_from(&self.tracker, control)?;
+                let res = tracker.record_observation_failure(path, err);
+                self.sync_tracker_state(&tracker);
+                if let Some((poison_path, reason)) = self.poison.get() {
+                    let _ =
+                        tracker.poison_and_bail(poison_path.clone(), anyhow::anyhow!("{reason}"));
+                    return self.check_published_poison();
+                }
+                res
+            }
+            Ok(obs) => {
+                // Compare against the immutable published resident identity
+                // lock-free so neither active readers nor a concurrent writer
+                // (plus an expired WorkControl) can ever discard a detected drift.
+                if let Some(loaded) = self.loaded.get() {
+                    return match loaded.verify_observation(path, obs, verify_resident) {
+                        Ok(()) => {
+                            self.check_published_poison()?;
+                            Ok(())
+                        }
+                        Err(err) => self.poison_and_bail_lock_free(loaded.path.clone(), err),
+                    };
+                }
+                let mut tracker = acquire_write_guard_from(&self.tracker, control)?;
+                let res = tracker.verify_observation(path, obs, verify_resident);
+                self.sync_tracker_state(&tracker);
+                if let Some((poison_path, reason)) = self.poison.get() {
+                    let _ =
+                        tracker.poison_and_bail(poison_path.clone(), anyhow::anyhow!("{reason}"));
+                    return self.check_published_poison();
+                }
+                res
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+static RESIDENT_ORT_RUNTIME: ResidentOrtGate = ResidentOrtGate::new();
+
+/// Guard holding a shared read lock on the resident ONNX Runtime tracker across
+/// a native `session.run` / `session.run_with_options` invocation, synchronizing
+/// run admission with write-locked poison transitions so no racing maintenance
+/// or query thread can enter native inference after the runtime is poisoned.
+pub(crate) struct OrtRuntimeRunGuard {
+    #[cfg(target_os = "linux")]
+    _lock: std::sync::RwLockReadGuard<'static, ResidentOrtTracker>,
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_write_guard_from<'a>(
+    lock: &'a std::sync::RwLock<ResidentOrtTracker>,
+    control: Option<&codesage_protocol::work::WorkControl>,
+) -> Result<std::sync::RwLockWriteGuard<'a, ResidentOrtTracker>> {
+    const POLL_SLICE: Duration = Duration::from_millis(5);
+    let Some(control) = control else {
+        return Ok(lock.write().unwrap_or_else(PoisonError::into_inner));
+    };
+    loop {
+        control.check()?;
+        match lock.try_write() {
+            Ok(guard) => {
+                control.check()?;
+                return Ok(guard);
+            }
+            Err(std::sync::TryLockError::Poisoned(err)) => {
+                let guard = err.into_inner();
+                control.check()?;
+                return Ok(guard);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let wait = match control.deadline() {
+                    Some(deadline) => {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            control.check()?;
+                            Duration::ZERO
+                        } else {
+                            deadline.saturating_duration_since(now).min(POLL_SLICE)
+                        }
+                    }
+                    None => POLL_SLICE,
+                };
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn acquire_run_guard_from<'a>(
+    lock: &'a std::sync::RwLock<ResidentOrtTracker>,
+    control: Option<&codesage_protocol::work::WorkControl>,
+) -> Result<std::sync::RwLockReadGuard<'a, ResidentOrtTracker>> {
+    const POLL_SLICE: Duration = Duration::from_millis(5);
+    let Some(control) = control else {
+        let guard = lock.read().unwrap_or_else(PoisonError::into_inner);
+        guard.ensure_unpoisoned()?;
+        return Ok(guard);
+    };
+    loop {
+        control.check()?;
+        match lock.try_read() {
+            Ok(guard) => {
+                control.check()?;
+                guard.ensure_unpoisoned()?;
+                return Ok(guard);
+            }
+            Err(std::sync::TryLockError::Poisoned(err)) => {
+                let guard = err.into_inner();
+                control.check()?;
+                guard.ensure_unpoisoned()?;
+                return Ok(guard);
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let wait = match control.deadline() {
+                    Some(deadline) => {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            control.check()?;
+                            Duration::ZERO
+                        } else {
+                            deadline.saturating_duration_since(now).min(POLL_SLICE)
+                        }
+                    }
+                    None => POLL_SLICE,
+                };
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+            }
+        }
+    }
+}
+
+/// Acquire a shared read guard over the resident ONNX Runtime tracker after
+/// verifying cancellation/deadline state and confirming the runtime is not
+/// poisoned. Hold the returned guard across the native ORT session run and drop
+/// it before returning to callers.
+pub(crate) fn acquire_ort_runtime_run_guard_for(
+    control: Option<&codesage_protocol::work::WorkControl>,
+) -> Result<OrtRuntimeRunGuard> {
+    #[cfg(target_os = "linux")]
+    {
+        let guard = RESIDENT_ORT_RUNTIME.acquire_run_guard(control)?;
+        Ok(OrtRuntimeRunGuard { _lock: guard })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Some(control) = control {
+            control.check()?;
+        }
+        Ok(OrtRuntimeRunGuard {})
+    }
+}
+
+pub(crate) fn acquire_ort_runtime_run_guard() -> Result<OrtRuntimeRunGuard> {
+    acquire_ort_runtime_run_guard_for(None)
+}
+
+/// Verify that the process's resident ONNX Runtime tracker has not been
+/// poisoned by a failed library verification check, honoring any scoped
+/// `WorkControl` cancellation or deadline while acquiring the shared lock.
+/// Call before reusing any cached or pooled session so a poisoned daemon
+/// refuses inference until restart rather than serving from a warm session.
+pub fn ensure_ort_runtime_unpoisoned() -> Result<()> {
+    let control = codesage_protocol::work::current();
+    acquire_ort_runtime_run_guard_for(control.as_ref()).map(|_| ())
 }
 
 /// Load the configured or discovered ONNX Runtime without changing environment
-/// variables. Safe to call after other threads have started. If discovery finds
-/// nothing, leave ort's normal platform-soname fallback available to sessions.
-/// Call before using other ort APIs: ort retains the first runtime loaded in the
-/// process, including one loaded by the embedding application's own ort calls.
+/// variables. Safe to call after other threads have started. On Linux, if
+/// discovery finds nothing, leave ort's normal platform-soname fallback
+/// available to sessions. Call before using other ort APIs: ort retains the
+/// first runtime loaded in the process, including one loaded by the embedding
+/// application's own ort calls. Subsequent calls verify that the on-disk shared
+/// library still matches the resident library captured at initialization and
+/// permanently reject disk drift until restart. Non-Linux dynamic-loading
+/// targets without OS resident-mapping attestation fail closed rather than
+/// fingerprinting an unverified runtime.
 #[cfg(not(target_vendor = "apple"))]
 pub fn init_ort_dylib() -> Result<()> {
-    if let Some(path) = selected_ort_dylib() {
+    let path = match &*ORT_DYLIB {
+        SelectedOrtDylib::Path(path) => path.as_path(),
+        SelectedOrtDylib::UnlocatedBareSoname(soname) => return Err(bare_soname_error(soname)),
+        SelectedOrtDylib::Unset => {
+            #[cfg(target_os = "linux")]
+            return Ok(());
+            #[cfg(not(target_os = "linux"))]
+            anyhow::bail!(
+                "cannot verify resident ONNX Runtime library on this non-Linux \
+                 dynamic-loading target; refusing to load an unverified runtime"
+            );
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        anyhow::bail!(
+            "cannot verify resident ONNX Runtime library {} on this non-Linux \
+             dynamic-loading target; refusing to attest an unverified runtime",
+            path.display()
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let control = codesage_protocol::work::current();
         // ort loads the library inside init_from; the returned builder is
         // dropped unbuilt because ort_environment builds the process's one
         // Environment after this load.
-        drop(
-            ort::init_from(path).with_context(|| {
-                format!("loading ONNX Runtime shared library {}", path.display())
-            })?,
+        RESIDENT_ORT_RUNTIME.init_or_verify(
+            path,
+            control.as_ref(),
+            |dylib_path| {
+                drop(ort::init_from(dylib_path).with_context(|| {
+                    format!(
+                        "loading ONNX Runtime shared library {}",
+                        dylib_path.display()
+                    )
+                })?);
+                Ok(())
+            },
+            verify_resident_ort_mapping,
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+type OrtRuntimeArg<'a> = std::result::Result<&'a OrtFileObservation, &'a anyhow::Error>;
+#[cfg(target_vendor = "apple")]
+type OrtRuntimeArg<'a> = std::result::Result<&'a str, &'a anyhow::Error>;
+
+#[cfg(not(target_vendor = "apple"))]
+fn verify_resident_ort_artifact(path: &Path, observed: OrtRuntimeArg<'_>) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = observed;
+        anyhow::bail!(
+            "cannot verify resident ONNX Runtime library {} on this non-Linux \
+             dynamic-loading target; refusing to attest an unverified runtime",
+            path.display()
         );
     }
+    #[cfg(target_os = "linux")]
+    {
+        let control = codesage_protocol::work::current();
+        RESIDENT_ORT_RUNTIME.verify_artifact(
+            path,
+            observed,
+            control.as_ref(),
+            verify_resident_ort_mapping,
+        )
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn verify_resident_ort_artifact(_path: &Path, _observed: OrtRuntimeArg<'_>) -> Result<()> {
     Ok(())
 }
 
@@ -691,14 +2064,14 @@ pub fn init_ort_dylib() -> Result<()> {
 /// lifetime and shared by every session. An embedding application that already
 /// built its own Environment makes this fail.
 pub fn ort_environment() -> Result<Environment> {
+    #[cfg(not(target_vendor = "apple"))]
+    init_ort_dylib()?;
     let mut slot = ORT_ENVIRONMENT
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     if let Some(environment) = slot.as_ref() {
         return Ok(environment.clone());
     }
-    #[cfg(not(target_vendor = "apple"))]
-    init_ort_dylib()?;
     let environment = ort::init()
         .build()
         .context("creating the ONNX Runtime environment")?;
@@ -823,6 +2196,128 @@ pub struct ModelArtifacts {
     pub ort_runtime: Option<PathBuf>,
 }
 
+/// Metadata baseline captured during the verified session read so pooled and
+/// foreground-memoized sessions can check cheaply (via `stat(2)` only, without
+/// opening or reading weights) whether any artifact they depend on was replaced,
+/// deleted, made unreadable, or gained an adjacent `model.onnx_data` since the
+/// verified read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionReuseBaseline {
+    loaded_artifacts: ModelArtifacts,
+    loaded_reuse_key: Option<String>,
+    configured_artifacts: Option<(ModelArtifacts, Option<String>)>,
+}
+
+impl SessionReuseBaseline {
+    /// Build a baseline directly from on-disk metadata of `artifacts` (for tests
+    /// that construct sessions without `load_onnx_session`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_artifacts(artifacts: ModelArtifacts) -> Self {
+        let loaded_reuse_key = artifacts.session_reuse_key();
+        Self {
+            loaded_artifacts: artifacts,
+            loaded_reuse_key,
+            configured_artifacts: None,
+        }
+    }
+
+    /// True only when every artifact set captured during the verified read still
+    /// matches its verified-read metadata on disk (including inode, mode, size,
+    /// mtime, ctime, and absence of undeclared `model.onnx_data`).
+    pub fn still_matches(&self) -> bool {
+        let Some(expected_loaded) = self.loaded_reuse_key.as_deref() else {
+            return false;
+        };
+        if self.loaded_artifacts.session_reuse_key().as_deref() != Some(expected_loaded) {
+            return false;
+        }
+        if let Some((ref cfg_artifacts, ref cfg_expected)) = self.configured_artifacts {
+            let Some(cfg_expected) = cfg_expected.as_deref() else {
+                return false;
+            };
+            if cfg_artifacts.session_reuse_key().as_deref() != Some(cfg_expected) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn format_artifact_reuse_part(
+    label: &str,
+    canonical: &Path,
+    meta: &std::fs::Metadata,
+) -> Option<String> {
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "{label}={}:{}:{}:{:o}:{}:{}.{:09}:{}.{:09}",
+            canonical.display(),
+            meta.dev(),
+            meta.ino(),
+            meta.mode(),
+            meta.len(),
+            modified.as_secs(),
+            modified.subsec_nanos(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(format!(
+            "{label}={}:{}:{}.{:09}",
+            canonical.display(),
+            meta.len(),
+            modified.as_secs(),
+            modified.subsec_nanos(),
+        ))
+    }
+}
+
+fn build_verified_reuse_key(
+    tokenizer_meta: Option<&crate::fingerprint::VerifiedFileMeta>,
+    onnx_meta: Option<&crate::fingerprint::VerifiedFileMeta>,
+    onnx_data_meta: Option<Option<&crate::fingerprint::VerifiedFileMeta>>,
+    ort_part: Option<Option<&str>>,
+) -> Option<String> {
+    let mut parts = Vec::with_capacity(4);
+    let (tok_canon, tok_meta) = tokenizer_meta?;
+    parts.push(format_artifact_reuse_part(
+        "tokenizer",
+        tok_canon,
+        tok_meta,
+    )?);
+    let (onnx_canon, onnx_meta) = onnx_meta?;
+    parts.push(format_artifact_reuse_part("onnx", onnx_canon, onnx_meta)?);
+    match onnx_data_meta {
+        Some(Some((data_canon, data_meta))) => {
+            parts.push(format_artifact_reuse_part(
+                "onnx_data",
+                data_canon,
+                data_meta,
+            )?);
+        }
+        Some(None) => return None,
+        None => {}
+    }
+    match ort_part {
+        Some(Some(part)) => parts.push(part.to_string()),
+        Some(None) => return None,
+        None => {}
+    }
+    if onnx_data_meta.is_none() {
+        parts.push("sidecar=absent".to_string());
+    }
+    Some(parts.join(";"))
+}
+
 impl ModelArtifacts {
     /// Path, size, and mtime of every artifact: the same key the digest
     /// cache is invalidated by, without reading a byte. For a per-call
@@ -849,6 +2344,33 @@ impl ModelArtifacts {
                 modified.as_secs(),
                 modified.subsec_nanos()
             ));
+        }
+        Some(parts.join(";"))
+    }
+
+    /// Cheap, in-memory metadata fingerprint for warm session reuse checks.
+    /// Includes inode, mode, size, mtime, and ctime on Unix plus adjacent
+    /// `model.onnx_data` presence when no sidecar is bound, without reading
+    /// file contents so unreadable (`000`-mode) or replaced pinned files still
+    /// invalidate resident sessions and reach `Embedder::new` cache repair.
+    pub fn session_reuse_key(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        for (label, path) in self.labelled_files() {
+            let canonical = std::fs::canonicalize(path).ok()?;
+            let meta = std::fs::metadata(&canonical).ok()?;
+            parts.push(format_artifact_reuse_part(label, &canonical, &meta)?);
+        }
+        if self.onnx_data.is_none() {
+            let sidecar = adjacent_sidecar_path(&self.onnx);
+            match std::fs::symlink_metadata(&sidecar) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    parts.push("sidecar=absent".to_string());
+                }
+                Ok(_) => {
+                    parts.push("sidecar=present".to_string());
+                }
+                Err(_) => return None,
+            }
         }
         Some(parts.join(";"))
     }
@@ -883,9 +2405,10 @@ pub fn ort_runtime_dylib() -> Result<Option<PathBuf>> {
     }
     #[cfg(not(target_vendor = "apple"))]
     {
-        match selected_ort_dylib() {
-            Some(path) => Ok(Some(path.to_path_buf())),
-            _ => anyhow::bail!(
+        match &*ORT_DYLIB {
+            SelectedOrtDylib::Path(path) => Ok(Some(path.clone())),
+            SelectedOrtDylib::UnlocatedBareSoname(soname) => Err(bare_soname_error(soname)),
+            SelectedOrtDylib::Unset => anyhow::bail!(
                 "ONNX Runtime shared library not located (no ORT_DYLIB_PATH, no pip \
                  onnxruntime, nothing under /usr/lib or /usr/local/lib); set \
                  ORT_DYLIB_PATH to the libonnxruntime.so the embedder should load"
@@ -944,6 +2467,41 @@ fn sidecar_expectation(model: &str, allow_any: bool) -> SidecarExpectation {
     SidecarExpectation::from_pin(load_pin(model, allow_any))
 }
 
+/// Expected combined artifact digest for a pinned allowlisted model under the
+/// current authorization scope, derived from the canonical `ModelPin` SHA-256
+/// hashes plus the resolved ONNX Runtime shared library digest without opening
+/// cached model weights on disk.
+///
+/// Returns `Ok(None)` when the current scope runs unpinned (such as under
+/// `CODESAGE_ALLOW_ANY_MODEL`), where pool/memo keys must digest the live disk
+/// snapshot to detect ref advances or in-place edits. Keeping pinned pre-load
+/// keys independent of cached weight reads avoids redundant multi-hundred-MB
+/// passes and lets `Embedder::new` reach its single-pass verification + repair
+/// path even when a cached blob is unreadable or corrupted.
+pub fn pinned_model_artifact_digest(model: &str, device: &str) -> Result<Option<String>> {
+    crate::config::validate_device(device)?;
+    let allow_any = allow_any_model_from_env();
+    validate_model_allowed(model, allow_any)?;
+    let Some(pin) = load_pin(model, allow_any) else {
+        return Ok(None);
+    };
+    let graph_sha = graph_pin(Some(pin), device).map_or(pin.onnx_sha256, |g| g.sha256);
+    let ort_runtime = ort_runtime_dylib()?;
+    let ort_sha = ort_runtime
+        .as_deref()
+        .map(|path| {
+            crate::fingerprint::cached_file_digest(path)
+                .with_context(|| format!("digesting model ort_runtime at {}", path.display()))
+        })
+        .transpose()?;
+    Ok(Some(crate::fingerprint::combine_artifact_digests(
+        pin.tokenizer_sha256,
+        graph_sha,
+        pin.onnx_data_sha256,
+        ort_sha.as_deref(),
+    )))
+}
+
 /// Locate exactly the files [`load_onnx_session`] would open for `model`,
 /// downloading on a cache miss the way the loader does. The allowlist is
 /// checked first, as the loader checks it: the model name comes from the
@@ -966,28 +2524,76 @@ pub fn resolve_model_artifacts(model: &str, device: &str) -> Result<ModelArtifac
 /// The artifacts for `model` already present in the local hf-hub cache, at
 /// the revision a load would open. Never touches the network: `None` when
 /// the model is not allowlisted or the tokenizer or the graph is not cached
-/// yet. For a caller that must not block on a download (a per-call key, a
-/// status line), where a later load changing the answer is acceptable.
+/// yet. Reads `refs/<revision>` once so every returned path belongs to one
+/// snapshot commit even if an unpinned ref advances concurrently.
 pub fn cached_model_artifacts(model: &str, device: &str) -> Option<ModelArtifacts> {
     let allow_any = allow_any_model_from_env();
     validate_model_allowed(model, allow_any).ok()?;
-    let revision = load_revision(model, allow_any);
-    let repo_id = load_repo(model, allow_any).to_string();
-    let repo = match revision {
-        Some(revision) => Repo::with_revision(repo_id, RepoType::Model, revision.to_string()),
-        None => Repo::model(repo_id),
-    };
-    let cache = hf_cache_from_env()?.repo(repo);
+    let hub_root = hf_cache_root_from_env()?;
     let ort_runtime = ort_runtime_dylib().ok()?;
+    cached_model_artifacts_in_hub(
+        &hub_root,
+        load_repo(model, allow_any),
+        load_revision(model, allow_any),
+        load_graph(model, allow_any, device),
+        sidecar_expectation(model, allow_any),
+        ort_runtime,
+    )
+}
+
+fn is_valid_snapshot_commit(commit: &str) -> bool {
+    crate::hf_client::validate_commit_hash(commit).is_ok()
+}
+
+fn cached_model_artifacts_in_hub(
+    hub_root: &Path,
+    repo_id: &str,
+    revision: Option<&str>,
+    graph: &str,
+    expectation: SidecarExpectation,
+    ort_runtime: Option<PathBuf>,
+) -> Option<ModelArtifacts> {
+    let (repo, commit_hash) = match revision {
+        Some(revision) if is_valid_snapshot_commit(revision) => (
+            Repo::with_revision(repo_id.to_string(), RepoType::Model, revision.to_string()),
+            revision.to_string(),
+        ),
+        Some(revision) => {
+            let repo =
+                Repo::with_revision(repo_id.to_string(), RepoType::Model, revision.to_string());
+            let commit_hash = cached_ref_target(hub_root, &repo)?;
+            if !is_valid_snapshot_commit(&commit_hash) {
+                return None;
+            }
+            (repo, commit_hash)
+        }
+        None => {
+            let repo = Repo::model(repo_id.to_string());
+            let commit_hash = cached_ref_target(hub_root, &repo)?;
+            if !is_valid_snapshot_commit(&commit_hash) {
+                return None;
+            }
+            (repo, commit_hash)
+        }
+    };
+    let snapshot = hf_hub::Cache::new(hub_root.to_path_buf())
+        .repo(repo)
+        .pointer_path(&commit_hash);
+    let existing = |rel: &str| {
+        let path = snapshot.join(rel);
+        path.exists().then_some(path)
+    };
+    let tokenizer = existing("tokenizer.json")?;
+    let onnx = existing(graph)?;
     // Match resolution's artifact set or every pass re-embeds. Resolution
     // rejects undeclared sidecars; this non-failing probe omits them.
-    let onnx_data = match sidecar_expectation(model, allow_any) {
+    let onnx_data = match expectation {
         SidecarExpectation::Absent => None,
-        SidecarExpectation::Required | SidecarExpectation::Unknown => cache.get(ONNX_DATA_ARTIFACT),
+        SidecarExpectation::Required | SidecarExpectation::Unknown => existing(ONNX_DATA_ARTIFACT),
     };
     Some(ModelArtifacts {
-        tokenizer: cache.get("tokenizer.json")?,
-        onnx: cache.get(load_graph(model, allow_any, device))?,
+        tokenizer,
+        onnx,
         onnx_data,
         ort_runtime,
     })
@@ -995,28 +2601,43 @@ pub fn cached_model_artifacts(model: &str, device: &str) -> Option<ModelArtifact
 
 /// Match hf-hub's HF_HOME precedence without Cache::default's HOME-less panic.
 /// Non-UTF-8 HF_HOME falls back to HOME; no passwd lookup is attempted.
+/// Shared by the fetcher, cache-only probes, memo keys, and unpinned ref
+/// observer so every cache operation watches the exact same hub directory.
+fn hf_cache_root_from_env_values(
+    hf_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    match hf_home.and_then(|v| v.to_str()) {
+        Some(hf_home) => Some(PathBuf::from(hf_home).join("hub")),
+        None => {
+            let home = home.filter(|home| !home.is_empty())?;
+            Some(
+                PathBuf::from(home)
+                    .join(".cache")
+                    .join("huggingface")
+                    .join("hub"),
+            )
+        }
+    }
+}
+
+fn hf_cache_root_from_env() -> Option<PathBuf> {
+    hf_cache_root_from_env_values(
+        std::env::var_os("HF_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+#[cfg(test)]
 fn hf_cache_from_env_values(
     hf_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) -> Option<hf_hub::Cache> {
-    let root = match hf_home.and_then(|v| v.to_str()) {
-        Some(hf_home) => PathBuf::from(hf_home).join("hub"),
-        None => {
-            let home = home.filter(|home| !home.is_empty())?;
-            PathBuf::from(home)
-                .join(".cache")
-                .join("huggingface")
-                .join("hub")
-        }
-    };
-    Some(hf_hub::Cache::new(root))
+    hf_cache_root_from_env_values(hf_home, home).map(hf_hub::Cache::new)
 }
 
 fn hf_cache_from_env() -> Option<hf_hub::Cache> {
-    hf_cache_from_env_values(
-        std::env::var_os("HF_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
+    hf_cache_root_from_env().map(hf_hub::Cache::new)
 }
 
 const ONNX_ARTIFACT: &str = "onnx/model.onnx";
@@ -1060,13 +2681,10 @@ impl SidecarExpectation {
 /// Tokenizer, graph, and optional external-weights sidecar, in that order.
 type ArtifactPaths = (PathBuf, PathBuf, Option<PathBuf>);
 
-/// `HF_HOME` as set in the environment (`None` when unset), model, revision:
-/// everything that decides which snapshot files a resolution lands on. The
-/// root is read with `var_os` rather than through `hf_hub::Cache::from_env`,
-/// whose unset-`HF_HOME` fallback panics when no home directory resolves;
-/// every download and probe goes through [`hf_api`], built from the same
-/// [`hf_cache_from_env`] root this key names, so a custom `HF_HOME` can only
-/// cost an extra fetch under another root, never serve another root's paths.
+/// Effective hub cache root (from [`hf_cache_root_from_env`]), model, revision,
+/// and graph: everything that decides which snapshot files a resolution lands on.
+/// Derived from the exact same root the fetcher uses, including when `HF_HOME`
+/// is non-UTF-8 and falls back to `HOME`.
 type ArtifactKey = (Option<PathBuf>, String, Option<String>, &'static str);
 
 /// One memo entry. `sidecar` is `None` while the sidecar outcome is
@@ -1080,6 +2698,13 @@ struct ArtifactMemo {
     tokenizer: PathBuf,
     onnx: PathBuf,
     sidecar: Option<Option<PathBuf>>,
+    /// Live local `refs/main` content observed when caching an unpinned
+    /// (`revision == None`) resolution, matching `hf-hub`'s raw ref read.
+    observed_ref: Option<String>,
+    /// Single snapshot commit resolved for an unpinned entry, retained so a
+    /// partial memo hit (`sidecar == None`) retries the sidecar against the
+    /// exact same commit rather than floating `main`.
+    resolved_commit: Option<String>,
 }
 
 // Memoize snapshot paths to avoid repeated hub-client construction on queries.
@@ -1092,11 +2717,79 @@ fn artifact_paths_memo() -> &'static Mutex<HashMap<ArtifactKey, ArtifactMemo>> {
     ARTIFACT_PATHS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Read `refs/<revision>` verbatim, matching `hf-hub::CacheRepo::get` (which
+/// uses `std::fs::read_to_string` without trimming).
+fn cached_ref_target(hub_root: &Path, repo: &Repo) -> Option<String> {
+    let ref_path = hub_root
+        .join(repo.folder_name())
+        .join("refs")
+        .join(repo.revision());
+    std::fs::read_to_string(ref_path).ok()
+}
+
+fn cached_unpinned_ref_target(hub_root: Option<&Path>, repo: &str) -> Option<String> {
+    cached_ref_target(hub_root?, &Repo::model(repo.to_string()))
+}
+
+/// Extract a strictly validated 40- or 64-character ASCII-hex `<commit>` from
+/// `<hub_root>/<repo_folder>/snapshots/<commit>/<artifact_rel>` without
+/// normalizing redundant path components such as `.` or `//`.
+fn snapshot_commit_for_artifact(
+    hub_root: Option<&Path>,
+    repo: &str,
+    artifact_path: &Path,
+    artifact_rel: &str,
+) -> Option<String> {
+    let snapshots_dir = hub_root?
+        .join(Repo::model(repo.to_string()).folder_name())
+        .join("snapshots");
+    #[cfg(unix)]
+    let commit = {
+        use std::os::unix::ffi::OsStrExt;
+        let prefix = snapshots_dir.as_os_str().as_bytes();
+        let full = artifact_path.as_os_str().as_bytes();
+        let after_prefix = full.strip_prefix(prefix)?.strip_prefix(b"/")?;
+        let commit_bytes = after_prefix
+            .strip_suffix(artifact_rel.as_bytes())?
+            .strip_suffix(b"/")?;
+        std::str::from_utf8(commit_bytes).ok()?
+    };
+    #[cfg(not(unix))]
+    let commit = {
+        let prefix = snapshots_dir.to_str()?;
+        let full = artifact_path.to_str()?;
+        let after_prefix = full
+            .strip_prefix(prefix)?
+            .strip_prefix(['/', std::path::MAIN_SEPARATOR])?;
+        let rel_win = artifact_rel.replace('/', "\\");
+        let before_rel = after_prefix
+            .strip_suffix(artifact_rel)
+            .or_else(|| after_prefix.strip_suffix(rel_win.as_str()))?;
+        before_rel.strip_suffix(['/', std::path::MAIN_SEPARATOR])?
+    };
+    is_valid_snapshot_commit(commit).then(|| commit.to_string())
+}
+
 fn memoized_artifacts(key: &ArtifactKey) -> Option<ArtifactMemo> {
+    let current_ref = if key.2.is_none() {
+        cached_unpinned_ref_target(key.0.as_deref(), &key.1)
+    } else {
+        None
+    };
     let mut memo = artifact_paths_memo()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let entry = memo.get(key)?;
+    if key.2.is_none() && entry.observed_ref != current_ref {
+        tracing::debug!(
+            model = %key.1,
+            cached_ref = ?entry.observed_ref,
+            current_ref = ?current_ref,
+            "unpinned model ref changed on disk; invalidating memoized artifact paths"
+        );
+        memo.remove(key);
+        return None;
+    }
     let unreadable = [&entry.tokenizer, &entry.onnx]
         .into_iter()
         .chain(entry.sidecar.iter().flatten())
@@ -1121,30 +2814,53 @@ fn memoized_artifacts(key: &ArtifactKey) -> Option<ArtifactMemo> {
 /// Pinned absence is checked on disk even on memo hits. Failed required-sidecar
 /// fetches remain unresolved and retry on the next call.
 ///
+/// For unpinned resolutions (`revision == None`), the tokenizer fetch resolves
+/// one snapshot commit and pins graph, sidecar, and absence checks to that same
+/// commit so concurrent ref moves can neither return nor cache a mixed tuple.
+///
 /// Unpinned fetch errors cannot prove absence: hf-hub conflates HTTP and network
 /// failures. Only the revision's file list can settle absence. An unavailable
 /// list or a listed-but-unfetched sidecar leaves that sidecar retryable.
 /// Never hold the memo lock across network calls; racing first calls may refetch.
-fn resolve_hf_artifact_paths(
-    hf_home: Option<&Path>,
-    model: &str,
-    revision: Option<&str>,
+struct HfArtifactRequest<'a> {
+    hub_root: Option<&'a Path>,
+    model: &'a str,
+    revision: Option<&'a str>,
     graph: &'static str,
     expectation: SidecarExpectation,
-    mut fetch: impl FnMut(&'static str) -> Result<PathBuf>,
-    sidecar_listed: impl FnOnce() -> Result<bool>,
+    require_snapshot_commit: bool,
+}
+
+fn resolve_hf_artifact_paths_with_revision(
+    req: HfArtifactRequest<'_>,
+    mut fetch: impl FnMut(Option<&str>, &'static str) -> Result<PathBuf>,
+    sidecar_listed: impl FnOnce(Option<&str>) -> Result<bool>,
 ) -> Result<ArtifactPaths> {
+    let HfArtifactRequest {
+        hub_root,
+        model,
+        revision,
+        graph,
+        expectation,
+        require_snapshot_commit,
+    } = req;
     let key = (
-        hf_home.map(Path::to_path_buf),
+        hub_root.map(Path::to_path_buf),
         model.to_string(),
         revision.map(str::to_string),
         graph,
     );
-    let (tokenizer, onnx) = match memoized_artifacts(&key) {
+    let pre_ref = if revision.is_none() {
+        cached_unpinned_ref_target(hub_root, model)
+    } else {
+        None
+    };
+    let (tokenizer, onnx, resolved_commit) = match memoized_artifacts(&key) {
         Some(ArtifactMemo {
             tokenizer,
             onnx,
             sidecar: Some(sidecar),
+            ..
         }) => {
             if expectation == SidecarExpectation::Absent {
                 refuse_undeclared_sidecar(&onnx)?;
@@ -1155,17 +2871,75 @@ fn resolve_hf_artifact_paths(
             tokenizer,
             onnx,
             sidecar: None,
-        }) => (tokenizer, onnx),
-        None => (fetch("tokenizer.json")?, fetch(graph)?),
+            resolved_commit,
+            ..
+        }) => {
+            let commit = resolved_commit.or_else(|| {
+                revision
+                    .is_none()
+                    .then(|| {
+                        snapshot_commit_for_artifact(hub_root, model, &tokenizer, "tokenizer.json")
+                    })
+                    .flatten()
+            });
+            if revision.is_none() && require_snapshot_commit && commit.is_none() {
+                anyhow::bail!(
+                    "unpinned model {model:?} tokenizer at {} is outside a single valid \
+                     HuggingFace snapshot commit; refusing to query floating ref `main`",
+                    tokenizer.display()
+                );
+            }
+            (tokenizer, onnx, commit)
+        }
+        None => {
+            let tokenizer = fetch(revision, "tokenizer.json")?;
+            let resolved_commit = if revision.is_none() {
+                snapshot_commit_for_artifact(hub_root, model, &tokenizer, "tokenizer.json")
+            } else {
+                None
+            };
+            if revision.is_none() && require_snapshot_commit && resolved_commit.is_none() {
+                anyhow::bail!(
+                    "unpinned model {model:?} resolved tokenizer at {} outside a single valid \
+                     HuggingFace snapshot commit under {}; refusing to fetch remaining artifacts \
+                     against floating ref `main`",
+                    tokenizer.display(),
+                    hub_root.map_or_else(|| "<unset>".to_string(), |p| p.display().to_string())
+                );
+            }
+            let effective_rev = revision.or(resolved_commit.as_deref());
+            let onnx = fetch(effective_rev, graph)?;
+            if let Some(ref expected_commit) = resolved_commit {
+                let onnx_commit = snapshot_commit_for_artifact(hub_root, model, &onnx, graph);
+                ensure!(
+                    onnx_commit.as_deref() == Some(expected_commit.as_str()),
+                    "unpinned model {model:?} resolved mixed snapshot revisions \
+                     (tokenizer at {expected_commit:?}, {graph} at {onnx_commit:?})"
+                );
+            }
+            (tokenizer, onnx, resolved_commit)
+        }
     };
+    let effective_rev = revision.or(resolved_commit.as_deref());
     // Keep fetch diagnostics: ORT's later external-data error omits this cause.
     let sidecar = match expectation {
         SidecarExpectation::Absent => {
             refuse_undeclared_sidecar(&onnx)?;
             Some(None)
         }
-        SidecarExpectation::Required => match fetch(ONNX_DATA_ARTIFACT) {
-            Ok(path) => Some(Some(path)),
+        SidecarExpectation::Required => match fetch(effective_rev, ONNX_DATA_ARTIFACT) {
+            Ok(path) => {
+                if let Some(ref expected_commit) = resolved_commit {
+                    let sidecar_commit =
+                        snapshot_commit_for_artifact(hub_root, model, &path, ONNX_DATA_ARTIFACT);
+                    ensure!(
+                        sidecar_commit.as_deref() == Some(expected_commit.as_str()),
+                        "unpinned model {model:?} resolved mixed snapshot revisions \
+                         (tokenizer at {expected_commit:?}, {ONNX_DATA_ARTIFACT} at {sidecar_commit:?})"
+                    );
+                }
+                Some(Some(path))
+            }
             Err(fetch_error) => {
                 tracing::debug!(
                     error = %fetch_error,
@@ -1174,9 +2948,20 @@ fn resolve_hf_artifact_paths(
                 None
             }
         },
-        SidecarExpectation::Unknown => match fetch(ONNX_DATA_ARTIFACT) {
-            Ok(path) => Some(Some(path)),
-            Err(fetch_error) => match sidecar_listed() {
+        SidecarExpectation::Unknown => match fetch(effective_rev, ONNX_DATA_ARTIFACT) {
+            Ok(path) => {
+                if let Some(ref expected_commit) = resolved_commit {
+                    let sidecar_commit =
+                        snapshot_commit_for_artifact(hub_root, model, &path, ONNX_DATA_ARTIFACT);
+                    ensure!(
+                        sidecar_commit.as_deref() == Some(expected_commit.as_str()),
+                        "unpinned model {model:?} resolved mixed snapshot revisions \
+                         (tokenizer at {expected_commit:?}, {ONNX_DATA_ARTIFACT} at {sidecar_commit:?})"
+                    );
+                }
+                Some(Some(path))
+            }
+            Err(fetch_error) => match sidecar_listed(effective_rev) {
                 Ok(false) => {
                     tracing::debug!(
                         error = %fetch_error,
@@ -1202,36 +2987,94 @@ fn resolve_hf_artifact_paths(
             },
         },
     };
+    let post_ref = if revision.is_none() {
+        cached_unpinned_ref_target(hub_root, model)
+    } else {
+        None
+    };
+    let can_memoize = if revision.is_some() {
+        true
+    } else if let Some(ref commit) = resolved_commit {
+        post_ref.as_deref() == Some(commit.as_str())
+    } else {
+        pre_ref == post_ref
+    };
     let entry = ArtifactMemo {
         tokenizer,
         onnx,
         sidecar,
+        observed_ref: post_ref,
+        resolved_commit,
     };
-    artifact_paths_memo()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(key, entry.clone());
+    if can_memoize {
+        artifact_paths_memo()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, entry.clone());
+    }
     Ok((entry.tokenizer, entry.onnx, entry.sidecar.flatten()))
 }
 
+#[cfg(test)]
+fn resolve_hf_artifact_paths(
+    hub_root: Option<&Path>,
+    model: &str,
+    revision: Option<&str>,
+    graph: &'static str,
+    expectation: SidecarExpectation,
+    mut fetch: impl FnMut(&'static str) -> Result<PathBuf>,
+    sidecar_listed: impl FnOnce() -> Result<bool>,
+) -> Result<ArtifactPaths> {
+    resolve_hf_artifact_paths_with_revision(
+        HfArtifactRequest {
+            hub_root,
+            model,
+            revision,
+            graph,
+            expectation,
+            require_snapshot_commit: false,
+        },
+        |_, artifact| fetch(artifact),
+        |_| sidecar_listed(),
+    )
+}
+
 /// Refuse a `model.onnx_data` next to the graph when the pin declares this
-/// revision ships none. ONNX Runtime resolves external tensor data relative
-/// to the graph file's directory, and the session is built from the graph
-/// path alone (`commit_from_file`), so a sidecar already at that path, left
-/// by an earlier run or an external `huggingface-cli download`, would be
-/// loaded whether or not this process fetched it, with no pin to verify it
-/// against. One stat, no network. A stat failure other than `NotFound` is
-/// refused too: the check cannot vouch for a path it cannot inspect.
+/// revision ships none. One stat, no network. A stat failure other than
+/// `NotFound` is refused too: the check cannot vouch for a path it cannot inspect.
 fn refuse_undeclared_sidecar(onnx: &Path) -> Result<()> {
-    let sidecar = onnx
-        .parent()
+    refuse_sidecar_beside_graph(
+        onnx,
+        "CodeSage's model pin declares no external-weights sidecar for this revision; \
+         the file is unverified and refused. Remove it, or update the model pin deliberately.",
+    )
+}
+
+/// Refuse a `model.onnx_data` next to the graph when the resolved artifact set
+/// (pinned or unpinned) carries no external-weights sidecar, so an undigested
+/// sidecar on disk cannot silently accompany the graph.
+fn refuse_undigested_sidecar(onnx: &Path) -> Result<()> {
+    refuse_sidecar_beside_graph(
+        onnx,
+        "no external-weights sidecar was resolved or included in the session digest; \
+         refusing to load with an undigested sidecar on disk. Remove it or resolve the \
+         sidecar cleanly before loading.",
+    )
+}
+
+fn adjacent_sidecar_path(onnx: &Path) -> PathBuf {
+    onnx.parent()
         .unwrap_or(Path::new(""))
-        .join("model.onnx_data");
-    match std::fs::metadata(&sidecar) {
+        .join("model.onnx_data")
+}
+
+fn refuse_sidecar_beside_graph(onnx: &Path, reason: &str) -> Result<()> {
+    let sidecar = adjacent_sidecar_path(onnx);
+    // Use symlink_metadata so a dangling symlink named model.onnx_data next to
+    // the graph is detected and refused rather than treated as absent.
+    match std::fs::symlink_metadata(&sidecar) {
         Ok(_) => anyhow::bail!(
-            "found {} next to the ONNX graph, but CodeSage's model pin declares no \
-             external-weights sidecar for this revision; the file is unverified and \
-             refused. Remove it, or update the model pin deliberately.",
+            "found {} next to the ONNX graph, but {reason}",
             sidecar.display()
         ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1250,15 +3093,24 @@ fn resolve_model_artifacts_at(
     graph: &'static str,
     expectation: SidecarExpectation,
 ) -> Result<ModelArtifacts> {
-    let hf_home = std::env::var_os("HF_HOME").map(PathBuf::from);
-    let (tokenizer, onnx, onnx_data) = resolve_hf_artifact_paths(
-        hf_home.as_deref(),
-        repo,
-        revision,
-        graph,
-        expectation,
-        |artifact| hf_get_model_file(repo, revision, artifact),
-        || hf_sidecar_listed(repo, revision),
+    let hub_root = hf_cache_root_from_env();
+    let cache = hub_root.clone().map(hf_hub::Cache::new);
+    let (tokenizer, onnx, onnx_data) = resolve_hf_artifact_paths_with_revision(
+        HfArtifactRequest {
+            hub_root: hub_root.as_deref(),
+            model: repo,
+            revision,
+            graph,
+            expectation,
+            require_snapshot_commit: true,
+        },
+        |effective_rev, artifact| match (revision, effective_rev) {
+            (None, Some(commit)) => {
+                hf_get_model_file_at_commit_in_cache(cache.clone(), repo, commit, artifact)
+            }
+            _ => hf_get_model_file_in_cache(cache.clone(), repo, effective_rev, artifact),
+        },
+        |effective_rev| hf_sidecar_listed_in_cache(cache.clone(), repo, effective_rev),
     )?;
     Ok(ModelArtifacts {
         tokenizer,
@@ -1485,13 +3337,14 @@ pub fn user_allowlist_display() -> String {
     )
 }
 
+#[cfg(test)]
 fn verify_model_artifact_sha256(
     model: &str,
     artifact: &str,
     path: &Path,
     expected: &str,
 ) -> Result<()> {
-    let actual = crate::fingerprint::cached_file_digest(path)
+    let actual = crate::fingerprint::fresh_file_digest(path)
         .with_context(|| format!("reading {artifact} for pinned model {model:?}"))?;
     if actual != expected {
         anyhow::bail!(
@@ -1508,6 +3361,7 @@ fn verify_model_artifact_sha256(
 /// cached file is evicted and fetched fresh; a mismatch on the freshly
 /// fetched bytes is the supply-chain signal the pins exist to catch and
 /// stays a hard failure.
+#[cfg(test)]
 fn verify_with_refetch<P>(
     cached: P,
     mut verify: impl FnMut(&P) -> Result<()>,
@@ -1551,66 +3405,12 @@ fn evict_cached_artifact(path: &Path) -> Result<()> {
     }
 }
 
-fn verify_or_refetch_artifact(
-    model: &str,
-    repo: &str,
-    revision: &str,
-    artifact: &'static str,
-    cached: PathBuf,
-    expected: &str,
-) -> Result<PathBuf> {
-    verify_with_refetch(
-        cached,
-        |path| verify_model_artifact_sha256(model, artifact, path, expected),
-        |path| {
-            tracing::warn!(
-                model,
-                artifact,
-                path = %path.display(),
-                "cached model artifact failed sha256 verification; evicting and re-downloading once"
-            );
-            evict_cached_artifact(path)
-        },
-        || hf_get_model_file(repo, Some(revision), artifact),
-    )
-}
-
-/// Verify every pinned artifact, tolerating one locally-corrupted cache file
-/// per artifact via [`verify_with_refetch`]. Returns the verified artifacts
-/// (with re-downloaded paths when the cache was evicted).
-fn verify_pinned_model_artifacts(
+fn validate_pinned_sidecar_presence(
     model: &str,
     pin: &ModelPin,
-    graph: Option<&GraphPin>,
-    mut artifacts: ModelArtifacts,
-) -> Result<ModelArtifacts> {
-    artifacts.tokenizer = verify_or_refetch_artifact(
-        model,
-        pin.repo,
-        pin.revision,
-        "tokenizer.json",
-        artifacts.tokenizer,
-        pin.tokenizer_sha256,
-    )?;
-    let (graph_file, graph_sha256) =
-        graph.map_or((ONNX_ARTIFACT, pin.onnx_sha256), |g| (g.file, g.sha256));
-    artifacts.onnx = verify_or_refetch_artifact(
-        model,
-        pin.repo,
-        pin.revision,
-        graph_file,
-        artifacts.onnx,
-        graph_sha256,
-    )?;
-    artifacts.onnx_data = match (pin.onnx_data_sha256, artifacts.onnx_data) {
-        (Some(expected), Some(path)) => Some(verify_or_refetch_artifact(
-            model,
-            pin.repo,
-            pin.revision,
-            "onnx/model.onnx_data",
-            path,
-            expected,
-        )?),
+    artifacts: &ModelArtifacts,
+) -> Result<()> {
+    match (pin.onnx_data_sha256, &artifacts.onnx_data) {
         (Some(_), None) => {
             anyhow::bail!(
                 "pinned model {model:?} requires onnx/model.onnx_data at revision {}, but it was not downloaded",
@@ -1618,16 +3418,79 @@ fn verify_pinned_model_artifacts(
             );
         }
         (None, Some(path)) => {
-            // Resolution normally rejects this in refuse_undeclared_sidecar;
-            // retain the verification guard if another resolver supplies a path.
             anyhow::bail!(
                 "pinned model {model:?} unexpectedly resolved onnx/model.onnx_data at {}; refusing unpinned sidecar",
                 path.display()
             );
         }
-        (None, None) => None,
-    };
-    Ok(artifacts)
+        _ => Ok(()),
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PinnedRepairNeeds {
+    tokenizer: bool,
+    onnx: bool,
+    onnx_data: bool,
+}
+
+impl PinnedRepairNeeds {
+    fn any(self) -> bool {
+        self.tokenizer || self.onnx || self.onnx_data
+    }
+}
+
+/// Evict and re-download once ONLY the pinned artifacts whose pass-1 read or
+/// buffer digest verification failed. Returns `Ok(None)` when `needs` is empty.
+fn repair_pinned_model_artifacts(
+    model: &str,
+    pin: &ModelPin,
+    graph: Option<&GraphPin>,
+    mut artifacts: ModelArtifacts,
+    needs: PinnedRepairNeeds,
+) -> Result<Option<ModelArtifacts>> {
+    let mut repaired = false;
+    if needs.tokenizer {
+        tracing::warn!(
+            model,
+            artifact = "tokenizer.json",
+            path = %artifacts.tokenizer.display(),
+            "cached model artifact failed verification; evicting and re-downloading once"
+        );
+        evict_cached_artifact(&artifacts.tokenizer)?;
+        artifacts.tokenizer = hf_get_model_file(pin.repo, Some(pin.revision), "tokenizer.json")?;
+        repaired = true;
+    }
+    let graph_file = graph.map_or(ONNX_ARTIFACT, |g| g.file);
+    if needs.onnx {
+        tracing::warn!(
+            model,
+            artifact = graph_file,
+            path = %artifacts.onnx.display(),
+            "cached model artifact failed verification; evicting and re-downloading once"
+        );
+        evict_cached_artifact(&artifacts.onnx)?;
+        artifacts.onnx = hf_get_model_file(pin.repo, Some(pin.revision), graph_file)?;
+        repaired = true;
+    }
+    if needs.onnx_data
+        && let Some(path) = &artifacts.onnx_data
+    {
+        tracing::warn!(
+            model,
+            artifact = ONNX_DATA_ARTIFACT,
+            path = %path.display(),
+            "cached model artifact failed verification; evicting and re-downloading once"
+        );
+        evict_cached_artifact(path)?;
+        artifacts.onnx_data = Some(hf_get_model_file(
+            pin.repo,
+            Some(pin.revision),
+            ONNX_DATA_ARTIFACT,
+        )?);
+        repaired = true;
+    }
+    Ok(repaired.then_some(artifacts))
 }
 
 /// Whether a model's declared input names include `token_type_ids`, i.e. the
@@ -1658,6 +3521,10 @@ pub(crate) struct LoadedSession {
     pub(crate) execution_provider: &'static str,
     /// The verified model artifacts this session actually opened.
     pub(crate) artifacts: ModelArtifacts,
+    /// Content digest verified across opening the tokenizer and committing the ONNX graph.
+    pub(crate) artifact_digest: String,
+    /// Metadata baseline captured during the verified read for warm-reuse validation.
+    pub(crate) reuse_baseline: SessionReuseBaseline,
 }
 
 /// The provider a session runs on after the CUDA-library check. `configured`
@@ -1749,19 +3616,1065 @@ struct SessionWiring {
     #[cfg_attr(not(any(feature = "cuda", target_vendor = "apple")), allow(dead_code))]
     register_execution_providers: bool,
     enforce_platform_gates: bool,
+    verify_pin_digests: bool,
 }
 
 struct ArtifactResolution<'a> {
-    model: &'a str,
     repo: &'a str,
     revision: Option<&'static str>,
     graph: &'static str,
     expectation: SidecarExpectation,
-    pin: Option<&'static ModelPin>,
-    graph_pin: Option<&'static GraphPin>,
 }
 
+type PinnedRepairFn = fn(
+    &str,
+    &ModelPin,
+    Option<&GraphPin>,
+    ModelArtifacts,
+    PinnedRepairNeeds,
+) -> Result<Option<ModelArtifacts>>;
+
 type CudaLibsCheck = fn() -> Result<()>;
+
+fn verify_pin_matches_fresh_digests(
+    model: &str,
+    pin: &ModelPin,
+    graph_pin: Option<&GraphPin>,
+    digests: &crate::fingerprint::FreshArtifactDigests,
+) -> Result<()> {
+    ensure!(
+        digests.tokenizer == pin.tokenizer_sha256,
+        "pinned model artifact hash mismatch for {model:?} tokenizer.json: \
+         expected sha256 {}, got {}",
+        pin.tokenizer_sha256,
+        digests.tokenizer
+    );
+    let (graph_file, expected_graph_sha) =
+        graph_pin.map_or((ONNX_ARTIFACT, pin.onnx_sha256), |g| (g.file, g.sha256));
+    ensure!(
+        digests.onnx == expected_graph_sha,
+        "pinned model artifact hash mismatch for {model:?} {graph_file}: \
+         expected sha256 {expected_graph_sha}, got {}",
+        digests.onnx
+    );
+    match (pin.onnx_data_sha256, digests.onnx_data.as_deref()) {
+        (Some(expected), Some(actual)) => {
+            ensure!(
+                actual == expected,
+                "pinned model artifact hash mismatch for {model:?} {ONNX_DATA_ARTIFACT}: \
+                 expected sha256 {expected}, got {actual}"
+            );
+        }
+        (Some(_), None) => {
+            anyhow::bail!(
+                "pinned model {model:?} requires {ONNX_DATA_ARTIFACT} at revision {}, \
+                 but it was absent during session load",
+                pin.revision
+            );
+        }
+        (None, Some(_)) => {
+            anyhow::bail!(
+                "pinned model {model:?} unexpectedly supplied {ONNX_DATA_ARTIFACT} during session load"
+            );
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+const MAX_ONNX_SUBGRAPH_DEPTH: usize = 32;
+
+fn pb_read_varint(buf: &[u8], pos: &mut usize) -> Result<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let &byte = buf.get(*pos).context("truncated varint in ONNX protobuf")?;
+        *pos += 1;
+        ensure!(
+            !(shift == 63 && byte > 1),
+            "varint overflow in ONNX protobuf"
+        );
+        value |= u64::from(byte & 0x7f) << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+    }
+    anyhow::bail!("overlong varint in ONNX protobuf")
+}
+
+fn pb_write_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn pb_read_tag(buf: &[u8], pos: &mut usize) -> Result<(u32, u8)> {
+    let mut tag = 0u32;
+    let mut shift = 0u32;
+    for i in 0..5 {
+        let &byte = buf
+            .get(*pos)
+            .context("truncated protobuf tag in ONNX model")?;
+        *pos += 1;
+        ensure!(
+            !(i == 4 && byte > 0x0f),
+            "protobuf tag overflows 32 bits in ONNX model"
+        );
+        tag |= u32::from(byte & 0x7f) << shift;
+        if (byte & 0x80) == 0 {
+            let field_num = tag >> 3;
+            let wire_type = (tag & 0x7) as u8;
+            ensure!(
+                field_num >= 1,
+                "invalid protobuf field number 0 in ONNX model"
+            );
+            return Ok((field_num, wire_type));
+        }
+        shift += 7;
+    }
+    anyhow::bail!("overlong protobuf tag (>5 bytes) in ONNX model")
+}
+
+fn pb_read_field<'a>(buf: &'a [u8], pos: &mut usize) -> Result<(u32, u8, usize, &'a [u8])> {
+    let (field_num, wire_type) = pb_read_tag(buf, pos)?;
+    let tag_end = *pos;
+    let slice = match wire_type {
+        0 => {
+            let start = *pos;
+            let _ = pb_read_varint(buf, pos)?;
+            &buf[start..*pos]
+        }
+        1 => {
+            let end = pos
+                .checked_add(8)
+                .filter(|&e| e <= buf.len())
+                .context("truncated 64-bit field in ONNX protobuf")?;
+            let s = &buf[*pos..end];
+            *pos = end;
+            s
+        }
+        2 => {
+            let len_u64 = pb_read_varint(buf, pos)?;
+            ensure!(
+                len_u64 <= i32::MAX as u64,
+                "length-delimited field exceeds 2 GiB protobuf limit in ONNX model"
+            );
+            let len = usize::try_from(len_u64).context("length overflow in ONNX protobuf")?;
+            let end = pos
+                .checked_add(len)
+                .filter(|&e| e <= buf.len())
+                .context("truncated length-delimited field in ONNX protobuf")?;
+            let s = &buf[*pos..end];
+            *pos = end;
+            s
+        }
+        5 => {
+            let end = pos
+                .checked_add(4)
+                .filter(|&e| e <= buf.len())
+                .context("truncated 32-bit field in ONNX protobuf")?;
+            let s = &buf[*pos..end];
+            *pos = end;
+            s
+        }
+        other => anyhow::bail!("unsupported protobuf wire type {other} in ONNX model"),
+    };
+    Ok((field_num, wire_type, tag_end, slice))
+}
+
+fn pb_walk_and_rewrite(
+    buf: &[u8],
+    mut visit: impl FnMut(u32, u8, &[u8]) -> Result<Option<Vec<u8>>>,
+) -> Result<Option<Vec<u8>>> {
+    let mut pos = 0usize;
+    let mut out: Option<Vec<u8>> = None;
+    let mut copied_until = 0usize;
+    while pos < buf.len() {
+        let (field_num, wire_type, tag_end, payload) = pb_read_field(buf, &mut pos)?;
+        let field_end = pos;
+        if let Some(new_payload) = visit(field_num, wire_type, payload)? {
+            debug_assert_eq!(wire_type, 2);
+            let dest = out.get_or_insert_with(|| Vec::with_capacity(buf.len()));
+            // Copy untouched fields plus the exact original field tag bytes verbatim
+            // so unknown fields and non-canonical 32-bit tag encodings stay intact.
+            dest.extend_from_slice(&buf[copied_until..tag_end]);
+            pb_write_varint(dest, new_payload.len() as u64);
+            dest.extend_from_slice(&new_payload);
+            copied_until = field_end;
+        }
+    }
+    if let Some(mut dest) = out {
+        dest.extend_from_slice(&buf[copied_until..]);
+        Ok(Some(dest))
+    } else {
+        Ok(None)
+    }
+}
+
+fn pb_process_tensor(
+    buf: &[u8],
+    expected_sidecar: Option<&str>,
+    allow_external_binding: bool,
+    has_external_data: &mut bool,
+) -> Result<Option<Vec<u8>>> {
+    let mut data_location = 0u64;
+    let mut saw_external_data = false;
+    let mut location: Option<String> = None;
+    let rewritten = pb_walk_and_rewrite(buf, |field_num, wire_type, slice| {
+        match (field_num, wire_type) {
+            (14, 0) => {
+                let mut vp = 0usize;
+                data_location = pb_read_varint(slice, &mut vp)?;
+                ensure!(
+                    data_location <= 1,
+                    "unsupported ONNX tensor data_location {data_location}"
+                );
+                Ok(None)
+            }
+            (14, other) => {
+                anyhow::bail!("unexpected wire type {other} for ONNX TensorProto.data_location")
+            }
+            (13, 2) => {
+                saw_external_data = true;
+                let mut ep = 0usize;
+                let mut key: Option<&str> = None;
+                let mut val: Option<&str> = None;
+                while ep < slice.len() {
+                    let (ef, ew, _, es) = pb_read_field(slice, &mut ep)?;
+                    match (ef, ew) {
+                        (1, 2) => {
+                            key = Some(
+                                std::str::from_utf8(es)
+                                    .context("non-UTF-8 external_data key in ONNX tensor")?,
+                            );
+                        }
+                        (2, 2) => {
+                            val = Some(
+                                std::str::from_utf8(es)
+                                    .context("non-UTF-8 external_data value in ONNX tensor")?,
+                            );
+                        }
+                        (1 | 2, other) => {
+                            anyhow::bail!(
+                                "unexpected wire type {other} in ONNX external_data entry"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if key == Some("location") {
+                    ensure!(
+                        location.is_none(),
+                        "ONNX tensor declares duplicate external_data location"
+                    );
+                    let loc = val
+                        .filter(|s| !s.is_empty())
+                        .context("ONNX tensor declares empty external_data location")?;
+                    location = Some(loc.to_string());
+                    if allow_external_binding
+                        && let Some(file_name) = expected_sidecar
+                        && matches_sidecar_filename(loc, file_name)
+                        && loc != file_name
+                    {
+                        // Rewrite only field 2 (value), preserving field 1, field order,
+                        // original tag bytes, and any unknown fields in StringStringEntryProto.
+                        return pb_walk_and_rewrite(slice, |ef, ew, _| {
+                            if ef == 2 && ew == 2 {
+                                Ok(Some(file_name.as_bytes().to_vec()))
+                            } else {
+                                Ok(None)
+                            }
+                        });
+                    }
+                }
+                Ok(None)
+            }
+            (13, other) => {
+                anyhow::bail!("unexpected wire type {other} for ONNX TensorProto.external_data")
+            }
+            _ => Ok(None),
+        }
+    })?;
+    if data_location == 1 || saw_external_data {
+        let loc = location
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .context("ONNX tensor declares external data without a non-empty location")?;
+        ensure!(
+            allow_external_binding,
+            "ONNX graph references external tensor data ({loc:?}) in an unsupported position \
+             (sparse tensors, subgraphs, functions, training_info, and non-Constant node \
+             attributes cannot be safely bound in memory)"
+        );
+        *has_external_data = true;
+        match expected_sidecar {
+            None => anyhow::bail!(
+                "ONNX graph references external tensor data ({loc:?}), but no \
+                 verified external-weights sidecar is bound to this session"
+            ),
+            Some(file_name) => {
+                ensure!(
+                    matches_sidecar_filename(loc, file_name),
+                    "ONNX graph references unverified external data location {loc:?}, \
+                     which does not match bound sidecar {file_name:?}"
+                );
+            }
+        }
+    }
+    Ok(rewritten)
+}
+
+fn pb_process_sparse_tensor(
+    buf: &[u8],
+    expected_sidecar: Option<&str>,
+    has_external_data: &mut bool,
+) -> Result<Option<Vec<u8>>> {
+    // ORT densifies sparse initializers before InjectExternalInitializersFromFilesInMemory,
+    // so external data inside any SparseTensorProto must be refused.
+    pb_walk_and_rewrite(buf, |field_num, wire_type, slice| {
+        match (field_num, wire_type) {
+            (1 | 2, 2) => pb_process_tensor(slice, expected_sidecar, false, has_external_data),
+            (1 | 2, other) => {
+                anyhow::bail!("unexpected wire type {other} in ONNX SparseTensorProto")
+            }
+            _ => Ok(None),
+        }
+    })
+}
+
+fn pb_process_attribute(
+    buf: &[u8],
+    depth: usize,
+    allow_constant_value: bool,
+    expected_sidecar: Option<&str>,
+    has_external_data: &mut bool,
+) -> Result<Option<Vec<u8>>> {
+    let mut is_value_attr = false;
+    if allow_constant_value {
+        let mut scan_pos = 0usize;
+        let mut attr_name: Option<&str> = None;
+        while scan_pos < buf.len() {
+            let (field_num, wire_type, _, slice) = pb_read_field(buf, &mut scan_pos)?;
+            match (field_num, wire_type) {
+                (1, 2) => {
+                    attr_name = Some(
+                        std::str::from_utf8(slice)
+                            .context("non-UTF-8 attribute name in ONNX AttributeProto")?,
+                    );
+                }
+                (1, other) => {
+                    anyhow::bail!("unexpected wire type {other} for ONNX AttributeProto.name");
+                }
+                _ => {}
+            }
+        }
+        is_value_attr = attr_name == Some("value");
+    }
+    pb_walk_and_rewrite(buf, |field_num, wire_type, slice| {
+        match (field_num, wire_type) {
+            (5, 2) => pb_process_tensor(slice, expected_sidecar, is_value_attr, has_external_data),
+            (10, 2) => pb_process_tensor(slice, expected_sidecar, false, has_external_data),
+            (22 | 23, 2) => pb_process_sparse_tensor(slice, expected_sidecar, has_external_data),
+            // ORT's AddExternalInitializersFromFilesInMemory does not bind subgraph initializers.
+            (6 | 11, 2) => {
+                pb_process_graph(slice, depth + 1, false, expected_sidecar, has_external_data)
+            }
+            (5 | 6 | 10 | 11 | 22 | 23, other) => {
+                anyhow::bail!("unexpected wire type {other} in ONNX AttributeProto")
+            }
+            _ => Ok(None),
+        }
+    })
+}
+
+fn pb_process_node(
+    buf: &[u8],
+    depth: usize,
+    allow_main_constant: bool,
+    expected_sidecar: Option<&str>,
+    has_external_data: &mut bool,
+) -> Result<Option<Vec<u8>>> {
+    let mut is_main_constant = false;
+    if allow_main_constant {
+        let mut scan_pos = 0usize;
+        let mut op_type: Option<&str> = None;
+        let mut domain: Option<&str> = None;
+        while scan_pos < buf.len() {
+            let (field_num, wire_type, _, slice) = pb_read_field(buf, &mut scan_pos)?;
+            match (field_num, wire_type) {
+                (4, 2) => {
+                    op_type = Some(
+                        std::str::from_utf8(slice)
+                            .context("non-UTF-8 op_type in ONNX NodeProto")?,
+                    );
+                }
+                (4, other) => {
+                    anyhow::bail!("unexpected wire type {other} for ONNX NodeProto.op_type");
+                }
+                (7, 2) => {
+                    domain = Some(
+                        std::str::from_utf8(slice).context("non-UTF-8 domain in ONNX NodeProto")?,
+                    );
+                }
+                (7, other) => {
+                    anyhow::bail!("unexpected wire type {other} for ONNX NodeProto.domain");
+                }
+                _ => {}
+            }
+        }
+        is_main_constant =
+            op_type == Some("Constant") && matches!(domain, None | Some("") | Some("ai.onnx"));
+    }
+    pb_walk_and_rewrite(buf, |field_num, wire_type, slice| {
+        match (field_num, wire_type) {
+            (5, 2) => pb_process_attribute(
+                slice,
+                depth,
+                is_main_constant,
+                expected_sidecar,
+                has_external_data,
+            ),
+            (5, other) => {
+                anyhow::bail!("unexpected wire type {other} for ONNX NodeProto.attribute")
+            }
+            _ => Ok(None),
+        }
+    })
+}
+
+fn pb_process_graph(
+    buf: &[u8],
+    depth: usize,
+    allow_external_binding: bool,
+    expected_sidecar: Option<&str>,
+    has_external_data: &mut bool,
+) -> Result<Option<Vec<u8>>> {
+    ensure!(
+        depth <= MAX_ONNX_SUBGRAPH_DEPTH,
+        "ONNX subgraph nesting exceeds limit ({MAX_ONNX_SUBGRAPH_DEPTH})"
+    );
+    pb_walk_and_rewrite(buf, |field_num, wire_type, slice| {
+        match (field_num, wire_type) {
+            (1, 2) => pb_process_node(
+                slice,
+                depth,
+                allow_external_binding,
+                expected_sidecar,
+                has_external_data,
+            ),
+            (5, 2) => pb_process_tensor(
+                slice,
+                expected_sidecar,
+                allow_external_binding,
+                has_external_data,
+            ),
+            (15, 2) => pb_process_sparse_tensor(slice, expected_sidecar, has_external_data),
+            (1 | 5 | 15, other) => {
+                anyhow::bail!("unexpected wire type {other} in ONNX GraphProto")
+            }
+            _ => Ok(None),
+        }
+    })
+}
+
+fn pb_process_training_info(
+    buf: &[u8],
+    depth: usize,
+    expected_sidecar: Option<&str>,
+    has_external_data: &mut bool,
+) -> Result<Option<Vec<u8>>> {
+    pb_walk_and_rewrite(buf, |field_num, wire_type, slice| {
+        match (field_num, wire_type) {
+            (1 | 2, 2) => {
+                pb_process_graph(slice, depth, false, expected_sidecar, has_external_data)
+            }
+            (1 | 2, other) => {
+                anyhow::bail!("unexpected wire type {other} in ONNX TrainingInfoProto")
+            }
+            _ => Ok(None),
+        }
+    })
+}
+
+fn pb_process_function(
+    buf: &[u8],
+    depth: usize,
+    expected_sidecar: Option<&str>,
+    has_external_data: &mut bool,
+) -> Result<Option<Vec<u8>>> {
+    pb_walk_and_rewrite(buf, |field_num, wire_type, slice| {
+        match (field_num, wire_type) {
+            (7, 2) => pb_process_node(slice, depth, false, expected_sidecar, has_external_data),
+            (11, 2) => {
+                pb_process_attribute(slice, depth, false, expected_sidecar, has_external_data)
+            }
+            (7 | 11, other) => {
+                anyhow::bail!("unexpected wire type {other} in ONNX FunctionProto")
+            }
+            _ => Ok(None),
+        }
+    })
+}
+
+/// Inspect an ONNX ModelProto's protobuf bytes across `graph`, `training_info`,
+/// `functions`, initializers, sparse initializers, and nested attribute tensors/subgraphs.
+/// Fails closed on malformed protobufs, out-of-range tags, or any external-data reference
+/// outside the positions ORT's `AddExternalInitializersFromFilesInMemory` actually binds
+/// (main-graph dense initializers and top-level `Constant` `value` tensors), preventing
+/// ORT from opening unverified working-directory files during `commit_from_memory`.
+///
+/// When a supported external tensor uses an equivalent sibling spelling such as
+/// `./model.onnx_data`, rewrites only that location value in the returned in-memory copy
+/// (after raw bytes were hashed), preserving all untouched fields and tag encodings verbatim.
+fn prepare_onnx_bytes_for_commit<'a>(
+    onnx_bytes: &'a [u8],
+    expected_sidecar: Option<&str>,
+) -> Result<(std::borrow::Cow<'a, [u8]>, bool)> {
+    let mut has_external_data = false;
+    let rewritten = pb_walk_and_rewrite(onnx_bytes, |field_num, wire_type, slice| {
+        match (field_num, wire_type) {
+            (7, 2) => pb_process_graph(slice, 0, true, expected_sidecar, &mut has_external_data),
+            (20, 2) => pb_process_training_info(slice, 0, expected_sidecar, &mut has_external_data),
+            (25, 2) => pb_process_function(slice, 0, expected_sidecar, &mut has_external_data),
+            (7 | 20 | 25, other) => {
+                anyhow::bail!("unexpected wire type {other} in ONNX ModelProto")
+            }
+            _ => Ok(None),
+        }
+    })?;
+    let bytes = match rewritten {
+        Some(owned) => std::borrow::Cow::Owned(owned),
+        None => std::borrow::Cow::Borrowed(onnx_bytes),
+    };
+    Ok((bytes, has_external_data))
+}
+
+/// Whether an ONNX tensor's external-data `location` names the same sibling
+/// file as `expected_file_name` (accepting `./model.onnx_data` and `model.onnx_data`,
+/// rejecting any other file, directory traversal, or separator-bearing path).
+fn matches_sidecar_filename(location: &str, expected_file_name: &str) -> bool {
+    if location.is_empty()
+        || location.contains('\\')
+        || location.ends_with('/')
+        || location.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let mut parts = location.split('/').peekable();
+    while parts.peek() == Some(&".") {
+        parts.next();
+        while parts.peek() == Some(&"") {
+            parts.next();
+        }
+    }
+    matches!(parts.next(), Some(name) if name == expected_file_name && parts.next().is_none())
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn observe_and_verify_ort_runtime(
+    runtime_path: &Path,
+    verify_ort_runtime: &mut impl FnMut(&Path, OrtRuntimeArg<'_>) -> Result<()>,
+) -> Result<OrtFileObservation> {
+    match observe_ort_file(runtime_path) {
+        Ok(obs) => {
+            verify_ort_runtime(runtime_path, Ok(&obs))?;
+            Ok(obs)
+        }
+        Err(err) => {
+            let _ = verify_ort_runtime(runtime_path, Err(&err));
+            Err(err)
+        }
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn verify_ort_runtime_bracket(
+    model: &str,
+    runtime_path: Option<&Path>,
+    initial_obs: Option<&OrtFileObservation>,
+    verify_ort_runtime: &mut impl FnMut(&Path, OrtRuntimeArg<'_>) -> Result<()>,
+) -> Result<()> {
+    if let Some(runtime_path) = runtime_path {
+        let post_obs = observe_and_verify_ort_runtime(runtime_path, verify_ort_runtime)?;
+        if initial_obs.is_none_or(|initial| !initial.matches(&post_obs)) {
+            let drift_err = anyhow::anyhow!(
+                "ONNX Runtime shared library at {} changed on disk while loading ONNX session \
+                 for {model:?}; restart the process or daemon before loading new sessions",
+                runtime_path.display()
+            );
+            let _ = verify_ort_runtime(runtime_path, Err(&drift_err));
+            return Err(drift_err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_vendor = "apple")]
+fn observe_and_verify_ort_runtime(
+    runtime_path: &Path,
+    verify_ort_runtime: &mut impl FnMut(&Path, OrtRuntimeArg<'_>) -> Result<()>,
+) -> Result<(String, Option<String>)> {
+    match crate::fingerprint::fresh_file_digest_with_file_meta(runtime_path)
+        .with_context(|| format!("digesting model ort_runtime at {}", runtime_path.display()))
+    {
+        Ok((digest, meta)) => {
+            verify_ort_runtime(runtime_path, Ok(&digest))?;
+            let snapshot = crate::fingerprint::FileSnapshotMeta::from_metadata(&meta);
+            let reuse_part = std::fs::canonicalize(runtime_path)
+                .ok()
+                .filter(|canon| {
+                    std::fs::metadata(canon).ok().is_some_and(|cm| {
+                        crate::fingerprint::FileSnapshotMeta::from_metadata(&cm).matches(&snapshot)
+                    })
+                })
+                .and_then(|canon| format_artifact_reuse_part("ort_runtime", &canon, &meta));
+            Ok((digest, reuse_part))
+        }
+        Err(err) => {
+            let _ = verify_ort_runtime(runtime_path, Err(&err));
+            Err(err)
+        }
+    }
+}
+
+struct VerifiedSessionSnapshot {
+    tokenizer_bytes: Vec<u8>,
+    onnx_bytes: Vec<u8>,
+    onnx_data: Option<(String, Vec<u8>)>,
+    digests: crate::fingerprint::FreshArtifactDigests,
+    reuse_key: Option<String>,
+    #[cfg(not(target_vendor = "apple"))]
+    ort_runtime_obs: Option<OrtFileObservation>,
+}
+
+/// Read the tokenizer, ONNX graph, and optional external-weights sidecar directly
+/// from disk into memory once, hashing the exact bytes that will be loaded into
+/// `Tokenizer::from_bytes` and `SessionBuilder::commit_from_memory` (with
+/// `with_external_initializer_file_in_memory` for external weights). Refuses any
+/// unexpected adjacent `model.onnx_data` on disk (including dangling symlinks)
+/// whenever `artifacts.onnx_data` is `None`, covering both pinned and unpinned loads.
+fn load_verified_session_snapshot(
+    artifacts: &ModelArtifacts,
+    pinned_absent_sidecar: bool,
+    verify_ort_runtime: &mut impl FnMut(&Path, OrtRuntimeArg<'_>) -> Result<()>,
+) -> Result<VerifiedSessionSnapshot> {
+    let (tokenizer_bytes, tokenizer_sha, tokenizer_meta) =
+        crate::fingerprint::read_fresh_file_bytes_with_meta(&artifacts.tokenizer).with_context(
+            || {
+                format!(
+                    "reading model tokenizer at {}",
+                    artifacts.tokenizer.display()
+                )
+            },
+        )?;
+    let (onnx_bytes, onnx_sha, onnx_meta) =
+        crate::fingerprint::read_fresh_file_bytes_with_meta(&artifacts.onnx)
+            .with_context(|| format!("reading model onnx at {}", artifacts.onnx.display()))?;
+    let (onnx_data, onnx_data_sha, onnx_data_meta) = match &artifacts.onnx_data {
+        Some(path) => {
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .with_context(|| {
+                    format!(
+                        "external-weights sidecar path {} has no valid filename",
+                        path.display()
+                    )
+                })?
+                .to_string();
+            let (bytes, sha, meta) = crate::fingerprint::read_fresh_file_bytes_with_meta(path)
+                .with_context(|| format!("reading model onnx_data at {}", path.display()))?;
+            (Some((file_name, bytes)), Some(sha), Some(meta))
+        }
+        None => {
+            if pinned_absent_sidecar {
+                refuse_undeclared_sidecar(&artifacts.onnx)?;
+            } else {
+                refuse_undigested_sidecar(&artifacts.onnx)?;
+            }
+            (None, None, None)
+        }
+    };
+    #[cfg(not(target_vendor = "apple"))]
+    let (ort_runtime_obs, ort_runtime_sha, ort_reuse_part) = match &artifacts.ort_runtime {
+        Some(path) => {
+            let obs = observe_and_verify_ort_runtime(path, verify_ort_runtime)?;
+            let digest = obs.digest.clone();
+            let reuse = obs.reuse_part.clone();
+            (Some(obs), Some(digest), Some(reuse))
+        }
+        None => (None, None, None),
+    };
+    #[cfg(target_vendor = "apple")]
+    let (ort_runtime_sha, ort_reuse_part) = match &artifacts.ort_runtime {
+        Some(path) => {
+            let (digest, reuse) = observe_and_verify_ort_runtime(path, verify_ort_runtime)?;
+            (Some(digest), Some(reuse))
+        }
+        None => (None, None),
+    };
+    let reuse_key = build_verified_reuse_key(
+        tokenizer_meta.as_ref(),
+        onnx_meta.as_ref(),
+        onnx_data_meta.as_ref().map(|m| m.as_ref()),
+        ort_reuse_part.as_ref().map(|p| p.as_deref()),
+    );
+    let combined = crate::fingerprint::combine_artifact_digests(
+        &tokenizer_sha,
+        &onnx_sha,
+        onnx_data_sha.as_deref(),
+        ort_runtime_sha.as_deref(),
+    );
+    Ok(VerifiedSessionSnapshot {
+        tokenizer_bytes,
+        onnx_bytes,
+        onnx_data,
+        digests: crate::fingerprint::FreshArtifactDigests {
+            tokenizer: tokenizer_sha,
+            onnx: onnx_sha,
+            onnx_data: onnx_data_sha,
+            combined,
+        },
+        reuse_key,
+        #[cfg(not(target_vendor = "apple"))]
+        ort_runtime_obs,
+    })
+}
+
+fn verify_load_pins(
+    model: &str,
+    pin: Option<&ModelPin>,
+    graph_pin: Option<&GraphPin>,
+    verify_pin_digests: bool,
+    artifacts: &ModelArtifacts,
+    digests: &crate::fingerprint::FreshArtifactDigests,
+) -> Result<()> {
+    if verify_pin_digests && let Some(pin) = pin {
+        verify_pin_matches_fresh_digests(model, pin, graph_pin, digests)?;
+        if pin.onnx_data_sha256.is_none() {
+            refuse_undeclared_sidecar(&artifacts.onnx)?;
+        }
+    }
+    Ok(())
+}
+
+/// Read the session artifacts into memory once, hash the exact loaded buffers,
+/// and verify pinned digests directly against those buffer hashes. Only on a
+/// pinned read or digest failure does this evict and refetch the failing
+/// artifact(s) once via `repair_pinned`, avoiding redundant disk reads/hashes
+/// on valid loads while still recovering from unreadable or corrupted cache files.
+#[allow(clippy::too_many_arguments)]
+fn load_and_verify_session_snapshot(
+    model: &str,
+    pin: Option<&ModelPin>,
+    graph_pin: Option<&GraphPin>,
+    verify_pin_digests: bool,
+    pinned_absent_sidecar: bool,
+    artifacts: ModelArtifacts,
+    verify_ort_runtime: &mut impl FnMut(&Path, OrtRuntimeArg<'_>) -> Result<()>,
+    mut repair_pinned: impl FnMut(
+        &str,
+        &ModelPin,
+        Option<&GraphPin>,
+        ModelArtifacts,
+        PinnedRepairNeeds,
+    ) -> Result<Option<ModelArtifacts>>,
+) -> Result<(ModelArtifacts, VerifiedSessionSnapshot)> {
+    let Some(pin) = verify_pin_digests.then_some(pin).flatten() else {
+        let snapshot =
+            load_verified_session_snapshot(&artifacts, pinned_absent_sidecar, verify_ort_runtime)?;
+        return Ok((artifacts, snapshot));
+    };
+
+    validate_pinned_sidecar_presence(model, pin, &artifacts)?;
+    let sidecar_name = match &artifacts.onnx_data {
+        Some(path) => Some(
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .with_context(|| {
+                    format!(
+                        "external-weights sidecar path {} has no valid filename",
+                        path.display()
+                    )
+                })?
+                .to_string(),
+        ),
+        None => {
+            if pinned_absent_sidecar || pin.onnx_data_sha256.is_none() {
+                refuse_undeclared_sidecar(&artifacts.onnx)?;
+            } else {
+                refuse_undigested_sidecar(&artifacts.onnx)?;
+            }
+            None
+        }
+    };
+
+    let mut needs = PinnedRepairNeeds::default();
+    let mut first_err: Option<anyhow::Error> = None;
+
+    let mut tokenizer_bytes: Option<Vec<u8>> = None;
+    let mut tokenizer_sha: Option<String> = None;
+    let mut tokenizer_meta: Option<(PathBuf, std::fs::Metadata)> = None;
+    match crate::fingerprint::read_fresh_file_bytes_with_meta(&artifacts.tokenizer).with_context(
+        || {
+            format!(
+                "reading model tokenizer at {}",
+                artifacts.tokenizer.display()
+            )
+        },
+    ) {
+        Ok((bytes, sha, meta)) if sha == pin.tokenizer_sha256 => {
+            tokenizer_bytes = Some(bytes);
+            tokenizer_sha = Some(sha);
+            tokenizer_meta = meta;
+        }
+        Ok((_, sha, _)) => {
+            needs.tokenizer = true;
+            first_err.get_or_insert_with(|| {
+                anyhow::anyhow!(
+                    "pinned model artifact hash mismatch for {model:?} tokenizer.json: \
+                     expected sha256 {}, got {sha}",
+                    pin.tokenizer_sha256
+                )
+            });
+        }
+        Err(err) => {
+            needs.tokenizer = true;
+            first_err.get_or_insert(err);
+        }
+    }
+
+    let (graph_file, expected_graph_sha) =
+        graph_pin.map_or((ONNX_ARTIFACT, pin.onnx_sha256), |g| (g.file, g.sha256));
+    let mut onnx_bytes: Option<Vec<u8>> = None;
+    let mut onnx_sha: Option<String> = None;
+    let mut onnx_meta: Option<(PathBuf, std::fs::Metadata)> = None;
+    if !needs.any() {
+        match crate::fingerprint::read_fresh_file_bytes_with_meta(&artifacts.onnx)
+            .with_context(|| format!("reading model onnx at {}", artifacts.onnx.display()))
+        {
+            Ok((bytes, sha, meta)) if sha == expected_graph_sha => {
+                onnx_bytes = Some(bytes);
+                onnx_sha = Some(sha);
+                onnx_meta = meta;
+            }
+            Ok((_, sha, _)) => {
+                needs.onnx = true;
+                first_err.get_or_insert_with(|| {
+                    anyhow::anyhow!(
+                        "pinned model artifact hash mismatch for {model:?} {graph_file}: \
+                         expected sha256 {expected_graph_sha}, got {sha}"
+                    )
+                });
+            }
+            Err(err) => {
+                needs.onnx = true;
+                first_err.get_or_insert(err);
+            }
+        }
+    } else {
+        match crate::fingerprint::fresh_file_digest(&artifacts.onnx)
+            .with_context(|| format!("reading model onnx at {}", artifacts.onnx.display()))
+        {
+            Ok(sha) if sha == expected_graph_sha => {}
+            Ok(_) | Err(_) => {
+                needs.onnx = true;
+            }
+        }
+    }
+
+    let mut onnx_data: Option<(String, Vec<u8>)> = None;
+    let mut onnx_data_sha: Option<String> = None;
+    let mut onnx_data_meta: Option<Option<(PathBuf, std::fs::Metadata)>> = None;
+    if let (Some(expected_sidecar_sha), Some(path), Some(file_name)) =
+        (pin.onnx_data_sha256, &artifacts.onnx_data, sidecar_name)
+    {
+        if !needs.any() {
+            match crate::fingerprint::read_fresh_file_bytes_with_meta(path)
+                .with_context(|| format!("reading model onnx_data at {}", path.display()))
+            {
+                Ok((bytes, sha, meta)) if sha == expected_sidecar_sha => {
+                    onnx_data = Some((file_name, bytes));
+                    onnx_data_sha = Some(sha);
+                    onnx_data_meta = Some(meta);
+                }
+                Ok((_, sha, _)) => {
+                    needs.onnx_data = true;
+                    first_err.get_or_insert_with(|| {
+                        anyhow::anyhow!(
+                            "pinned model artifact hash mismatch for {model:?} {ONNX_DATA_ARTIFACT}: \
+                             expected sha256 {expected_sidecar_sha}, got {sha}"
+                        )
+                    });
+                }
+                Err(err) => {
+                    needs.onnx_data = true;
+                    first_err.get_or_insert(err);
+                }
+            }
+        } else {
+            match crate::fingerprint::fresh_file_digest(path)
+                .with_context(|| format!("reading model onnx_data at {}", path.display()))
+            {
+                Ok(sha) if sha == expected_sidecar_sha => {}
+                Ok(_) | Err(_) => {
+                    needs.onnx_data = true;
+                }
+            }
+        }
+    }
+
+    // Verify the ONNX Runtime shared library unconditionally before either
+    // returning or repairing model cache files so runtime drift fails closed
+    // without touching the cache or network.
+    #[cfg(not(target_vendor = "apple"))]
+    let (ort_runtime_obs, ort_runtime_sha, ort_reuse_part) = match &artifacts.ort_runtime {
+        Some(path) => {
+            let obs = observe_and_verify_ort_runtime(path, verify_ort_runtime)?;
+            let digest = obs.digest.clone();
+            let reuse = obs.reuse_part.clone();
+            (Some(obs), Some(digest), Some(reuse))
+        }
+        None => (None, None, None),
+    };
+    #[cfg(target_vendor = "apple")]
+    let (ort_runtime_sha, ort_reuse_part) = match &artifacts.ort_runtime {
+        Some(path) => {
+            let (digest, reuse) = observe_and_verify_ort_runtime(path, verify_ort_runtime)?;
+            (Some(digest), Some(reuse))
+        }
+        None => (None, None),
+    };
+
+    if !needs.any() {
+        let tokenizer_bytes = tokenizer_bytes.expect("verified tokenizer bytes must be present");
+        let tokenizer_sha = tokenizer_sha.expect("verified tokenizer digest must be present");
+        let onnx_bytes = onnx_bytes.expect("verified onnx bytes must be present");
+        let onnx_sha = onnx_sha.expect("verified onnx digest must be present");
+        let reuse_key = build_verified_reuse_key(
+            tokenizer_meta.as_ref(),
+            onnx_meta.as_ref(),
+            onnx_data_meta.as_ref().map(|m| m.as_ref()),
+            ort_reuse_part.as_ref().map(|p| p.as_deref()),
+        );
+        let combined = crate::fingerprint::combine_artifact_digests(
+            &tokenizer_sha,
+            &onnx_sha,
+            onnx_data_sha.as_deref(),
+            ort_runtime_sha.as_deref(),
+        );
+        return Ok((
+            artifacts,
+            VerifiedSessionSnapshot {
+                tokenizer_bytes,
+                onnx_bytes,
+                onnx_data,
+                digests: crate::fingerprint::FreshArtifactDigests {
+                    tokenizer: tokenizer_sha,
+                    onnx: onnx_sha,
+                    onnx_data: onnx_data_sha,
+                    combined,
+                },
+                reuse_key,
+                #[cfg(not(target_vendor = "apple"))]
+                ort_runtime_obs,
+            },
+        ));
+    }
+
+    // Free any first-pass model buffers before downloading replacements.
+    drop((tokenizer_bytes, onnx_bytes, onnx_data));
+    let first_err = first_err.expect("repair needs set implies a pass-1 verification failure");
+    let Some(repaired_artifacts) = repair_pinned(model, pin, graph_pin, artifacts, needs)
+        .with_context(|| {
+            format!("repairing cached artifact after verification failure: {first_err}")
+        })?
+    else {
+        return Err(first_err);
+    };
+    validate_pinned_sidecar_presence(model, pin, &repaired_artifacts)?;
+    let repaired_snapshot = load_verified_session_snapshot(
+        &repaired_artifacts,
+        pinned_absent_sidecar,
+        verify_ort_runtime,
+    )
+    .context(
+        "artifact still failed to load after evicting the cached copy and re-downloading once",
+    )?;
+    verify_load_pins(
+        model,
+        Some(pin),
+        graph_pin,
+        verify_pin_digests,
+        &repaired_artifacts,
+        &repaired_snapshot.digests,
+    )
+    .context(
+        "artifact hash still mismatched after evicting the cached copy and re-downloading once",
+    )?;
+    Ok((repaired_artifacts, repaired_snapshot))
+}
+
+fn configure_tokenizer_from_bytes(bytes: &[u8], max_length: usize) -> Result<Tokenizer> {
+    let mut tokenizer = Tokenizer::from_bytes(bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    tokenizer
+        .with_truncation(Some(tokenizers::TruncationParams {
+            max_length,
+            ..Default::default()
+        }))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // ONNX Runtime's memory-efficient attention takes an additive bias only
+    // when the sequence length is a multiple of 8 tokens. Preserve any
+    // model-configured pad ID/token for unpinned tokenizers.
+    let existing_pad = tokenizer.get_padding().cloned();
+    tokenizer.with_padding(Some(tokenizers::PaddingParams {
+        strategy: tokenizers::PaddingStrategy::BatchLongest,
+        pad_to_multiple_of: Some(8),
+        pad_id: existing_pad.as_ref().map_or(0, |p| p.pad_id),
+        pad_type_id: existing_pad.as_ref().map_or(0, |p| p.pad_type_id),
+        pad_token: existing_pad.map_or_else(|| "[PAD]".to_string(), |p| p.pad_token),
+        ..Default::default()
+    }));
+    Ok(tokenizer)
+}
+
+fn commit_verified_session(
+    mut builder: ort::session::builder::SessionBuilder,
+    onnx_bytes: &[u8],
+    onnx_data: Option<(String, Vec<u8>)>,
+) -> Result<Session> {
+    let expected_name = onnx_data.as_ref().map(|(name, _)| name.as_str());
+    let (prepared_onnx, has_external_data) =
+        prepare_onnx_bytes_for_commit(onnx_bytes, expected_name)?;
+    if has_external_data {
+        let (file_name, data_bytes) = onnx_data
+            .context("ONNX graph references external tensor data without a bound sidecar")?;
+        ensure!(
+            !data_bytes.is_empty(),
+            "ONNX graph references external tensor data, but bound sidecar {file_name:?} is empty"
+        );
+        builder = builder
+            .with_external_initializer_file_in_memory(
+                &file_name,
+                std::borrow::Cow::Owned(data_bytes),
+            )
+            .map_err(|e| {
+                anyhow::anyhow!("binding external weights {file_name:?} in memory: {e}")
+            })?;
+    }
+    Ok(builder.commit_from_memory(&prepared_onnx)?)
+}
 
 /// [`load_onnx_session`], also reporting the execution provider the session
 /// initialised on. Pass `same_as_requested_arena = true` only when the caller
@@ -1775,15 +4688,10 @@ pub(crate) fn load_onnx_session_with_provider(
         same_as_requested_arena,
         register_execution_providers: true,
         enforce_platform_gates: true,
+        verify_pin_digests: true,
     };
     let mut resolve = |req: ArtifactResolution<'_>| -> Result<ModelArtifacts> {
-        let artifacts =
-            resolve_model_artifacts_at(req.repo, req.revision, req.graph, req.expectation)?;
-        if let Some(pin) = req.pin {
-            verify_pinned_model_artifacts(req.model, pin, req.graph_pin, artifacts)
-        } else {
-            Ok(artifacts)
-        }
+        resolve_model_artifacts_at(req.repo, req.revision, req.graph, req.expectation)
     };
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     let cuda_fallback: Option<(CudaLibsCheck, bool)> =
@@ -1791,15 +4699,57 @@ pub(crate) fn load_onnx_session_with_provider(
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]
     let cuda_fallback: Option<(CudaLibsCheck, bool)> = None;
 
-    load_onnx_session_with_wiring(model, device, wiring, &mut resolve, cuda_fallback)
+    let mut verify_ort = verify_resident_ort_artifact;
+    #[cfg(test)]
+    let mut noop_before_commit = |_: &ModelArtifacts| {};
+    load_onnx_session_with_wiring_and_repair(
+        model,
+        device,
+        wiring,
+        &mut resolve,
+        Some(repair_pinned_model_artifacts),
+        cuda_fallback,
+        &mut verify_ort,
+        #[cfg(test)]
+        &mut noop_before_commit,
+    )
 }
 
+#[cfg(test)]
 fn load_onnx_session_with_wiring<FCheck>(
     model: &str,
     device: &str,
     wiring: SessionWiring,
     resolve_artifacts: &mut impl FnMut(ArtifactResolution<'_>) -> Result<ModelArtifacts>,
     cuda_fallback: Option<(FCheck, bool)>,
+    verify_ort_runtime: &mut impl FnMut(&Path, OrtRuntimeArg<'_>) -> Result<()>,
+    before_commit: &mut impl FnMut(&ModelArtifacts),
+) -> Result<LoadedSession>
+where
+    FCheck: FnOnce() -> Result<()>,
+{
+    load_onnx_session_with_wiring_and_repair(
+        model,
+        device,
+        wiring,
+        resolve_artifacts,
+        None,
+        cuda_fallback,
+        verify_ort_runtime,
+        before_commit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_onnx_session_with_wiring_and_repair<FCheck>(
+    model: &str,
+    device: &str,
+    wiring: SessionWiring,
+    resolve_artifacts: &mut impl FnMut(ArtifactResolution<'_>) -> Result<ModelArtifacts>,
+    repair_pinned: Option<PinnedRepairFn>,
+    cuda_fallback: Option<(FCheck, bool)>,
+    verify_ort_runtime: &mut impl FnMut(&Path, OrtRuntimeArg<'_>) -> Result<()>,
+    #[cfg(test)] before_commit: &mut impl FnMut(&ModelArtifacts),
 ) -> Result<LoadedSession>
 where
     FCheck: FnOnce() -> Result<()>,
@@ -1843,40 +4793,47 @@ where
         );
     }
 
+    let pinned_absent_sidecar = sidecar_expectation(model, allow_any) == SidecarExpectation::Absent;
+    let initial_graph_pin = graph_pin(pin, device);
     let artifacts = resolve_artifacts(ArtifactResolution {
-        model,
         repo: load_repo(model, allow_any),
         revision: pin.map(|pin| pin.revision),
         graph: load_graph(model, allow_any, device),
         expectation: sidecar_expectation(model, allow_any),
-        pin,
-        graph_pin: graph_pin(pin, device),
     })?;
+    let (
+        artifacts,
+        VerifiedSessionSnapshot {
+            tokenizer_bytes: initial_tokenizer_bytes,
+            onnx_bytes: initial_onnx_bytes,
+            onnx_data: initial_onnx_data,
+            digests: initial_digests,
+            reuse_key: initial_reuse_key,
+            #[cfg(not(target_vendor = "apple"))]
+                ort_runtime_obs: initial_ort_obs,
+        },
+    ) = load_and_verify_session_snapshot(
+        model,
+        pin,
+        initial_graph_pin,
+        wiring.verify_pin_digests,
+        pinned_absent_sidecar,
+        artifacts,
+        verify_ort_runtime,
+        |m, p, gp, a, d| match repair_pinned {
+            Some(repair) => repair(m, p, gp, a, d),
+            None => Ok(None),
+        },
+    )?;
 
-    let mut tokenizer =
-        Tokenizer::from_file(&artifacts.tokenizer).map_err(|e| anyhow::anyhow!("{e}"))?;
-    tokenizer
-        .with_truncation(Some(tokenizers::TruncationParams {
-            max_length: pin.map_or(MAX_SEQ_LENGTH, |pin| pin.max_seq_length),
-            ..Default::default()
-        }))
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    // ONNX Runtime's memory-efficient attention takes an additive bias only
-    // when the sequence length is a multiple of 8 tokens. Preserve any
-    // model-configured pad ID/token for unpinned tokenizers.
-    let existing_pad = tokenizer.get_padding().cloned();
-    tokenizer.with_padding(Some(tokenizers::PaddingParams {
-        strategy: tokenizers::PaddingStrategy::BatchLongest,
-        pad_to_multiple_of: Some(8),
-        pad_id: existing_pad.as_ref().map_or(0, |p| p.pad_id),
-        pad_type_id: existing_pad.as_ref().map_or(0, |p| p.pad_type_id),
-        pad_token: existing_pad.map_or_else(|| "[PAD]".to_string(), |p| p.pad_token),
-        ..Default::default()
-    }));
+    let max_seq_length = pin.map_or(MAX_SEQ_LENGTH, |pin| pin.max_seq_length);
+    let initial_tokenizer =
+        configure_tokenizer_from_bytes(&initial_tokenizer_bytes, max_seq_length)?;
+    drop(initial_tokenizer_bytes);
 
     let mut builder = Session::builder(&ort_environment()?)?;
 
-    if graph_pin(pin, device).is_some() {
+    if initial_graph_pin.is_some() {
         // ORT_ENABLE_ALL adds CPU layout passes whose LayerNorm fusion fails on
         // the fp16 graph's inserted casts; CUDA kernels gain nothing from them.
         builder = builder
@@ -1914,50 +4871,201 @@ where
         }
     }
 
+    #[cfg(test)]
+    before_commit(&artifacts);
+
     // Linux CUDA fallback must load the portable graph and fingerprint as CPU.
     let configured = crate::fingerprint::configured_execution_provider(device);
-    let (session, execution_provider, artifacts) = if let Some((cuda_check, allow_cpu_fallback)) =
-        cuda_fallback
+    let (
+        session,
+        execution_provider,
+        (tokenizer, artifacts, loaded_digests, loaded_ort_obs, reuse_baseline),
+    ) = if let Some((cuda_check, allow_cpu_fallback)) = cuda_fallback
         && want_cuda
     {
-        let commit_result = builder
-            .commit_from_file(&artifacts.onnx)
-            .map_err(anyhow::Error::from);
-        resolve_cuda_session(
+        let commit_result =
+            commit_verified_session(builder, &initial_onnx_bytes, initial_onnx_data);
+        drop(initial_onnx_bytes);
+        // Verify resident runtime on BOTH commit success and failure, and
+        // immediately after `cuda_check()` before entering CPU fallback so
+        // a transient swap/unlink cannot escape poison during fallback setup.
+        #[cfg(not(target_vendor = "apple"))]
+        verify_ort_runtime_bracket(
+            model,
+            artifacts.ort_runtime.as_deref(),
+            initial_ort_obs.as_ref(),
+            verify_ort_runtime,
+        )?;
+        let cuda_check_result = cuda_check();
+        #[cfg(not(target_vendor = "apple"))]
+        verify_ort_runtime_bracket(
+            model,
+            artifacts.ort_runtime.as_deref(),
+            initial_ort_obs.as_ref(),
+            verify_ort_runtime,
+        )?;
+        #[cfg(not(target_vendor = "apple"))]
+        let initial_ort_path_copy = artifacts.ort_runtime.clone();
+        #[cfg(not(target_vendor = "apple"))]
+        let initial_ort_obs_copy = initial_ort_obs.clone();
+        #[cfg(not(target_vendor = "apple"))]
+        let initial_ort_token = initial_ort_obs;
+        #[cfg(target_vendor = "apple")]
+        let initial_ort_token: Option<()> = None;
+        let initial_artifacts_for_fallback = artifacts.clone();
+        let initial_reuse_for_fallback = initial_reuse_key.clone();
+        let initial_baseline = SessionReuseBaseline {
+            loaded_artifacts: artifacts.clone(),
+            loaded_reuse_key: initial_reuse_key,
+            configured_artifacts: None,
+        };
+        let cuda_outcome = resolve_cuda_session(
             CudaSessionContext {
                 model,
                 device,
                 configured,
-                has_cuda_graph: graph_pin(pin, device).is_some(),
+                has_cuda_graph: initial_graph_pin.is_some(),
                 allow_cpu_fallback,
             },
             commit_result,
-            artifacts,
-            cuda_check,
+            (
+                initial_tokenizer,
+                artifacts,
+                initial_digests,
+                initial_ort_token,
+                initial_baseline,
+            ),
+            || cuda_check_result,
             || {
                 let portable_artifacts = resolve_artifacts(ArtifactResolution {
-                    model,
                     repo: load_repo(model, allow_any),
                     revision: pin.map(|pin| pin.revision),
                     graph: ONNX_ARTIFACT,
                     expectation: sidecar_expectation(model, allow_any),
-                    pin,
-                    graph_pin: None,
                 })?;
-                let cpu_session = Session::builder(&ort_environment()?)?
-                    .commit_from_file(&portable_artifacts.onnx)?;
-                Ok((cpu_session, portable_artifacts))
+                let (
+                    portable_artifacts,
+                    VerifiedSessionSnapshot {
+                        tokenizer_bytes: portable_tokenizer_bytes,
+                        onnx_bytes: portable_onnx_bytes,
+                        onnx_data: portable_onnx_data,
+                        digests: portable_digests,
+                        reuse_key: portable_reuse_key,
+                        #[cfg(not(target_vendor = "apple"))]
+                            ort_runtime_obs: portable_ort_obs,
+                    },
+                ) = load_and_verify_session_snapshot(
+                    model,
+                    pin,
+                    None,
+                    wiring.verify_pin_digests,
+                    pinned_absent_sidecar,
+                    portable_artifacts,
+                    verify_ort_runtime,
+                    |m, p, gp, a, d| match repair_pinned {
+                        Some(repair) => repair(m, p, gp, a, d),
+                        None => Ok(None),
+                    },
+                )?;
+                let portable_tokenizer =
+                    configure_tokenizer_from_bytes(&portable_tokenizer_bytes, max_seq_length)?;
+                drop(portable_tokenizer_bytes);
+                #[cfg(test)]
+                before_commit(&portable_artifacts);
+                let cpu_builder = Session::builder(&ort_environment()?)?;
+                let cpu_result =
+                    commit_verified_session(cpu_builder, &portable_onnx_bytes, portable_onnx_data);
+                #[cfg(not(target_vendor = "apple"))]
+                verify_ort_runtime_bracket(
+                    model,
+                    portable_artifacts.ort_runtime.as_deref(),
+                    portable_ort_obs.as_ref(),
+                    verify_ort_runtime,
+                )?;
+                let cpu_session = cpu_result?;
+                #[cfg(not(target_vendor = "apple"))]
+                let portable_ort_token = portable_ort_obs;
+                #[cfg(target_vendor = "apple")]
+                let portable_ort_token: Option<()> = None;
+                let fallback_baseline = SessionReuseBaseline {
+                    loaded_artifacts: portable_artifacts.clone(),
+                    loaded_reuse_key: portable_reuse_key,
+                    configured_artifacts: Some((
+                        initial_artifacts_for_fallback,
+                        initial_reuse_for_fallback,
+                    )),
+                };
+                Ok((
+                    cpu_session,
+                    (
+                        portable_tokenizer,
+                        portable_artifacts,
+                        portable_digests,
+                        portable_ort_token,
+                        fallback_baseline,
+                    ),
+                ))
             },
-        )?
+        );
+        match cuda_outcome {
+            Ok(ok) => ok,
+            Err(err) => {
+                #[cfg(not(target_vendor = "apple"))]
+                verify_ort_runtime_bracket(
+                    model,
+                    initial_ort_path_copy.as_deref(),
+                    initial_ort_obs_copy.as_ref(),
+                    verify_ort_runtime,
+                )?;
+                return Err(err);
+            }
+        }
     } else {
         // CoreML registration errors are fatal, but ORT exposes no post-commit
         // provider query or mapping check. Attest the configured provider.
+        let commit_result =
+            commit_verified_session(builder, &initial_onnx_bytes, initial_onnx_data);
+        drop(initial_onnx_bytes);
+        #[cfg(not(target_vendor = "apple"))]
+        verify_ort_runtime_bracket(
+            model,
+            artifacts.ort_runtime.as_deref(),
+            initial_ort_obs.as_ref(),
+            verify_ort_runtime,
+        )?;
+        let session = commit_result?;
+        #[cfg(not(target_vendor = "apple"))]
+        let initial_ort_token = initial_ort_obs;
+        #[cfg(target_vendor = "apple")]
+        let initial_ort_token: Option<()> = None;
+        let baseline = SessionReuseBaseline {
+            loaded_artifacts: artifacts.clone(),
+            loaded_reuse_key: initial_reuse_key,
+            configured_artifacts: None,
+        };
         (
-            builder.commit_from_file(&artifacts.onnx)?,
+            session,
             configured,
-            artifacts,
+            (
+                initial_tokenizer,
+                artifacts,
+                initial_digests,
+                initial_ort_token,
+                baseline,
+            ),
         )
     };
+    #[cfg(not(target_vendor = "apple"))]
+    verify_ort_runtime_bracket(
+        model,
+        artifacts.ort_runtime.as_deref(),
+        loaded_ort_obs.as_ref(),
+        verify_ort_runtime,
+    )?;
+    #[cfg(target_vendor = "apple")]
+    {
+        let _ = loaded_ort_obs;
+    }
 
     let has_token_type_ids = wants_token_type_ids(session.inputs().iter().map(|i| i.name()));
 
@@ -1967,6 +5075,8 @@ where
         has_token_type_ids,
         execution_provider,
         artifacts,
+        artifact_digest: loaded_digests.combined,
+        reuse_baseline,
     })
 }
 
@@ -1996,6 +5106,10 @@ pub struct Embedder {
     batch_size: NonZeroUsize,
     execution_provider: &'static str,
     artifacts: ModelArtifacts,
+    /// Content digest verified across loading this ONNX session and tokenizer.
+    loaded_artifact_digest: String,
+    /// Metadata baseline captured during the verified read for warm-reuse validation.
+    reuse_baseline: SessionReuseBaseline,
     /// ORT `memory.enable_memory_arena_shrinkage` target list.
     arena_shrink_spec: &'static str,
     /// True after a large CUDA batch expanded the BFC arena beyond single-query needs.
@@ -2019,6 +5133,8 @@ impl Embedder {
             has_token_type_ids,
             execution_provider,
             artifacts,
+            artifact_digest,
+            reuse_baseline,
         } = load_onnx_session_with_provider(&config.model, &config.device, true)?;
         // Pad directly when assembling tensor buffers so `BatchPlanner` can
         // tokenize once without per-encoding padding allocations and plan on
@@ -2059,6 +5175,8 @@ impl Embedder {
             batch_size,
             execution_provider,
             artifacts,
+            loaded_artifact_digest: artifact_digest,
+            reuse_baseline,
             arena_shrink_spec: "gpu:0;cpu:0",
             arena_dirty: false,
             arena_shrink_failures: 0,
@@ -2081,18 +5199,31 @@ impl Embedder {
         &self.artifacts
     }
 
+    /// The content digest verified when this session loaded its tokenizer and graph.
+    pub fn loaded_artifact_digest(&self) -> &str {
+        &self.loaded_artifact_digest
+    }
+
+    /// Verified-read metadata baseline captured during session creation for
+    /// cheap warm-reuse invalidation without re-stat'ing after load.
+    pub fn reuse_baseline(&self) -> SessionReuseBaseline {
+        self.reuse_baseline.clone()
+    }
+
     /// The semantic fingerprint of the vectors this session actually produces,
-    /// digesting the graph it loaded and naming its actual execution provider.
+    /// using the load-time verified digest and its actual execution provider.
     pub fn fingerprint(
         &self,
         config: &EmbeddingConfig,
     ) -> Result<crate::fingerprint::SemanticFingerprint> {
-        Ok(crate::fingerprint::SemanticFingerprint::for_artifacts(
-            config,
-            self.dim,
-            &self.artifacts,
-        )?
-        .with_execution_provider(self.execution_provider))
+        Ok(
+            crate::fingerprint::SemanticFingerprint::with_artifact_digest(
+                config,
+                self.dim,
+                &self.loaded_artifact_digest,
+            )
+            .with_execution_provider(self.execution_provider),
+        )
     }
 
     /// When the most recent inference call on this session completed.
@@ -2116,6 +5247,7 @@ impl Embedder {
         if !self.needs_arena_shrink() {
             return Ok(());
         }
+        ensure_ort_runtime_unpoisoned()?;
         const SHRINK_SEQ_LEN: usize = 8;
         let input_ids = vec![self.pad_token_id; SHRINK_SEQ_LEN];
         let mut attention_mask = vec![0i64; SHRINK_SEQ_LEN];
@@ -2190,6 +5322,7 @@ impl Embedder {
         texts: &[&str],
         stats: &mut EmbedStats,
     ) -> Result<Vec<Vec<f32>>> {
+        ensure_ort_runtime_unpoisoned()?;
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -2224,6 +5357,7 @@ impl Embedder {
         encodings: &[&tokenizers::Encoding],
         stats: &mut EmbedStats,
     ) -> Result<Vec<Vec<f32>>> {
+        ensure_ort_runtime_unpoisoned()?;
         if encodings.is_empty() {
             return Ok(Vec::new());
         }
@@ -2988,6 +6122,91 @@ pub mod test_support {
         model
     }
 
+    /// Build a minimal valid 4-dim ONNX graph that adds a 4-float external
+    /// initializer stored in `location` (`model.onnx_data`) onto its output.
+    #[cfg(test)]
+    pub(crate) fn tiny_onnx_bytes_with_external_bias(location: &str, byte_len: usize) -> Vec<u8> {
+        const FLOAT: u64 = 1;
+        const INT64: u64 = 7;
+        let dim_batch = pb_field_bytes(2, b"batch");
+        let dim_seq = pb_field_bytes(2, b"seq");
+        let dim_out = pb_field_varint(1, 4);
+
+        let nodes = vec![
+            onnx_node(
+                "Cast",
+                "",
+                &["input_ids"],
+                &["ids_f"],
+                &[onnx_attr_int("to", FLOAT as i64)],
+            ),
+            onnx_node(
+                "Cast",
+                "",
+                &["attention_mask"],
+                &["mask_f"],
+                &[onnx_attr_int("to", FLOAT as i64)],
+            ),
+            onnx_node("Mul", "", &["ids_f", "mask_f"], &["masked"], &[]),
+            onnx_node(
+                "ReduceMean",
+                "",
+                &["masked"],
+                &["m"],
+                &[onnx_attr_ints("axes", &[1]), onnx_attr_int("keepdims", 1)],
+            ),
+            onnx_node(
+                "Concat",
+                "",
+                &["m", "m", "m", "m"],
+                &["pooled"],
+                &[onnx_attr_int("axis", 1)],
+            ),
+            onnx_node("Add", "", &["pooled", "ext_bias"], &["embeddings"], &[]),
+        ];
+
+        let kv = |k: &str, v: &str| {
+            let mut entry = pb_field_bytes(1, k.as_bytes());
+            entry.extend(pb_field_bytes(2, v.as_bytes()));
+            entry
+        };
+        let mut ext_tensor = Vec::new();
+        ext_tensor.extend(pb_field_varint(1, 1));
+        ext_tensor.extend(pb_field_varint(1, 4));
+        ext_tensor.extend(pb_field_varint(2, FLOAT));
+        ext_tensor.extend(pb_field_bytes(8, b"ext_bias"));
+        ext_tensor.extend(pb_field_bytes(13, &kv("location", location)));
+        ext_tensor.extend(pb_field_bytes(13, &kv("offset", "0")));
+        ext_tensor.extend(pb_field_bytes(13, &kv("length", &byte_len.to_string())));
+        ext_tensor.extend(pb_field_varint(14, 1));
+
+        let mut graph = Vec::new();
+        for node in nodes {
+            graph.extend(pb_field_bytes(1, &node));
+        }
+        graph.extend(pb_field_bytes(2, b"tiny_external_bias"));
+        graph.extend(pb_field_bytes(5, &ext_tensor));
+        graph.extend(pb_field_bytes(
+            11,
+            &onnx_value_info("input_ids", INT64, &[dim_batch.clone(), dim_seq.clone()]),
+        ));
+        graph.extend(pb_field_bytes(
+            11,
+            &onnx_value_info("attention_mask", INT64, &[dim_batch.clone(), dim_seq]),
+        ));
+        graph.extend(pb_field_bytes(
+            12,
+            &onnx_value_info("embeddings", FLOAT, &[dim_batch, dim_out]),
+        ));
+
+        let mut opset = pb_field_bytes(1, b"");
+        opset.extend(pb_field_varint(2, 14));
+        let mut model = pb_field_varint(1, 7);
+        model.extend(pb_field_bytes(7, &graph));
+        model.extend(pb_field_bytes(8, &opset));
+        model
+    }
+
     /// Build a minimal valid ONNX protobuf declaring zero graph outputs.
     #[cfg(test)]
     pub(crate) fn zero_output_onnx_bytes() -> Vec<u8> {
@@ -3025,6 +6244,8 @@ pub mod test_support {
         let dim = detect_dim(&session).unwrap();
         let pre_pooled = output_rank(&session) == Some(2);
         let has_token_type_ids = wants_token_type_ids(session.inputs().iter().map(|i| i.name()));
+        let loaded_artifact_digest = crate::fingerprint::model_artifact_digest(&artifacts).unwrap();
+        let reuse_baseline = SessionReuseBaseline::from_artifacts(artifacts.clone());
         Embedder {
             session,
             tokenizer: Arc::new(test_word_tokenizer()),
@@ -3036,6 +6257,8 @@ pub mod test_support {
             batch_size: NonZeroUsize::new(batch_size).unwrap(),
             execution_provider,
             artifacts,
+            loaded_artifact_digest,
+            reuse_baseline,
             arena_shrink_spec,
             arena_dirty: false,
             arena_shrink_failures: 0,
@@ -3692,6 +6915,367 @@ pub(crate) mod tests {
         assert!(
             err.to_string().contains("hash mismatch"),
             "error should explain the integrity failure: {err}"
+        );
+    }
+
+    #[test]
+    fn load_and_verify_session_snapshot_verifies_in_one_pass_and_repairs_once_on_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("tokenizer.json");
+        let good_onnx = dir.path().join("good.onnx");
+        let bad_onnx = dir.path().join("bad.onnx");
+        let still_bad_onnx = dir.path().join("still_bad.onnx");
+        fs::write(&tok_path, b"tok-bytes").unwrap();
+        fs::write(&good_onnx, b"good-onnx-bytes").unwrap();
+        fs::write(&bad_onnx, b"corrupt-onnx-bytes").unwrap();
+        fs::write(&still_bad_onnx, b"still-corrupt-onnx").unwrap();
+
+        let tok_sha: &'static str = Box::leak(
+            crate::fingerprint::fresh_file_digest(&tok_path)
+                .unwrap()
+                .into_boxed_str(),
+        );
+        let good_sha: &'static str = Box::leak(
+            crate::fingerprint::fresh_file_digest(&good_onnx)
+                .unwrap()
+                .into_boxed_str(),
+        );
+        let pin = ModelPin {
+            model: "test/pinned",
+            repo: "test/pinned",
+            revision: "0123456789abcdef0123456789abcdef01234567",
+            tokenizer_sha256: tok_sha,
+            onnx_sha256: good_sha,
+            onnx_data_sha256: None,
+            cuda_onnx: None,
+            max_seq_length: 128,
+        };
+        let mut noop_ort = |_: &Path, _: OrtRuntimeArg<'_>| Ok(());
+
+        // 1. Valid pinned cache: verifies directly from the loaded buffer in one pass without invoking repair.
+        let mut repair_calls = 0usize;
+        let (ok_artifacts, ok_snap) = load_and_verify_session_snapshot(
+            "test/pinned",
+            Some(&pin),
+            None,
+            true,
+            true,
+            ModelArtifacts {
+                tokenizer: tok_path.clone(),
+                onnx: good_onnx.clone(),
+                onnx_data: None,
+                ort_runtime: None,
+            },
+            &mut noop_ort,
+            |_: &str,
+             _: &ModelPin,
+             _: Option<&GraphPin>,
+             _: ModelArtifacts,
+             _: PinnedRepairNeeds| {
+                repair_calls += 1;
+                Ok(None)
+            },
+        )
+        .unwrap();
+        assert_eq!(repair_calls, 0, "valid pinned load must not trigger repair");
+        assert_eq!(ok_artifacts.onnx, good_onnx);
+        assert_eq!(ok_snap.onnx_bytes, b"good-onnx-bytes");
+
+        // 2. Corrupted onnx cache: invokes repair once flagging only onnx and succeeds on pass 2.
+        let mut repair_recover_calls = 0usize;
+        let good_onnx_clone = good_onnx.clone();
+        let (repaired_artifacts, repaired_snap) = load_and_verify_session_snapshot(
+            "test/pinned",
+            Some(&pin),
+            None,
+            true,
+            true,
+            ModelArtifacts {
+                tokenizer: tok_path.clone(),
+                onnx: bad_onnx.clone(),
+                onnx_data: None,
+                ort_runtime: None,
+            },
+            &mut noop_ort,
+            |_: &str,
+             _: &ModelPin,
+             _: Option<&GraphPin>,
+             mut artifacts: ModelArtifacts,
+             needs: PinnedRepairNeeds| {
+                repair_recover_calls += 1;
+                assert_eq!(
+                    needs,
+                    PinnedRepairNeeds {
+                        tokenizer: false,
+                        onnx: true,
+                        onnx_data: false,
+                    }
+                );
+                artifacts.onnx = good_onnx_clone.clone();
+                Ok(Some(artifacts))
+            },
+        )
+        .unwrap();
+        assert_eq!(repair_recover_calls, 1);
+        assert_eq!(repaired_artifacts.onnx, good_onnx);
+        assert_eq!(repaired_snap.onnx_bytes, b"good-onnx-bytes");
+
+        // 3. Persistent mismatch after single refetch fails closed without a second repair attempt.
+        let mut repair_fail_calls = 0usize;
+        let still_bad_clone = still_bad_onnx.clone();
+        let persistent_err = match load_and_verify_session_snapshot(
+            "test/pinned",
+            Some(&pin),
+            None,
+            true,
+            true,
+            ModelArtifacts {
+                tokenizer: tok_path.clone(),
+                onnx: bad_onnx.clone(),
+                onnx_data: None,
+                ort_runtime: None,
+            },
+            &mut noop_ort,
+            |_: &str,
+             _: &ModelPin,
+             _: Option<&GraphPin>,
+             mut artifacts: ModelArtifacts,
+             _: PinnedRepairNeeds| {
+                repair_fail_calls += 1;
+                artifacts.onnx = still_bad_clone.clone();
+                Ok(Some(artifacts))
+            },
+        ) {
+            Ok(_) => panic!("persistent mismatch after refetch must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(repair_fail_calls, 1);
+        assert!(
+            format!("{persistent_err:#}").contains("after evicting the cached copy"),
+            "{persistent_err:#}"
+        );
+
+        // 4. Unreadable pinned artifact (e.g. broken/missing or unreadable blob) invokes repair once and recovers.
+        let missing_onnx = dir.path().join("missing.onnx");
+        let mut unreadable_repair_calls = 0usize;
+        let good_onnx_clone = good_onnx.clone();
+        let (unreadable_repaired, unreadable_snap) = load_and_verify_session_snapshot(
+            "test/pinned",
+            Some(&pin),
+            None,
+            true,
+            true,
+            ModelArtifacts {
+                tokenizer: tok_path.clone(),
+                onnx: missing_onnx.clone(),
+                onnx_data: None,
+                ort_runtime: None,
+            },
+            &mut noop_ort,
+            |_: &str,
+             _: &ModelPin,
+             _: Option<&GraphPin>,
+             mut artifacts: ModelArtifacts,
+             needs: PinnedRepairNeeds| {
+                unreadable_repair_calls += 1;
+                assert_eq!(
+                    needs,
+                    PinnedRepairNeeds {
+                        tokenizer: false,
+                        onnx: true,
+                        onnx_data: false,
+                    }
+                );
+                artifacts.onnx = good_onnx_clone.clone();
+                Ok(Some(artifacts))
+            },
+        )
+        .unwrap();
+        assert_eq!(unreadable_repair_calls, 1);
+        assert_eq!(unreadable_repaired.onnx, good_onnx);
+        assert_eq!(unreadable_snap.onnx_bytes, b"good-onnx-bytes");
+
+        // 5. Unreadable tokenizer + corrupted onnx flags BOTH in one repair pass and recovers on pass 2.
+        let missing_tok = dir.path().join("missing-tokenizer.json");
+        let mut multi_repair_calls = 0usize;
+        let good_tok_clone = tok_path.clone();
+        let good_onnx_clone = good_onnx.clone();
+        let (_, multi_snap) = load_and_verify_session_snapshot(
+            "test/pinned",
+            Some(&pin),
+            None,
+            true,
+            true,
+            ModelArtifacts {
+                tokenizer: missing_tok,
+                onnx: bad_onnx.clone(),
+                onnx_data: None,
+                ort_runtime: None,
+            },
+            &mut noop_ort,
+            |_: &str,
+             _: &ModelPin,
+             _: Option<&GraphPin>,
+             mut artifacts: ModelArtifacts,
+             needs: PinnedRepairNeeds| {
+                multi_repair_calls += 1;
+                assert_eq!(
+                    needs,
+                    PinnedRepairNeeds {
+                        tokenizer: true,
+                        onnx: true,
+                        onnx_data: false,
+                    }
+                );
+                artifacts.tokenizer = good_tok_clone.clone();
+                artifacts.onnx = good_onnx_clone.clone();
+                Ok(Some(artifacts))
+            },
+        )
+        .unwrap();
+        assert_eq!(multi_repair_calls, 1);
+        assert_eq!(multi_snap.tokenizer_bytes, b"tok-bytes");
+        assert_eq!(multi_snap.onnx_bytes, b"good-onnx-bytes");
+
+        // 6. Undeclared adjacent sidecar fails closed without triggering repair even when onnx is corrupt.
+        let stray_dir = tempfile::tempdir().unwrap();
+        let stray_onnx = stray_dir.path().join("model.onnx");
+        fs::write(&stray_onnx, b"corrupt-onnx-bytes").unwrap();
+        fs::write(stray_dir.path().join("model.onnx_data"), b"stray-weights").unwrap();
+        let mut stray_repair_calls = 0usize;
+        let stray_err = load_and_verify_session_snapshot(
+            "test/pinned",
+            Some(&pin),
+            None,
+            true,
+            true,
+            ModelArtifacts {
+                tokenizer: tok_path.clone(),
+                onnx: stray_onnx,
+                onnx_data: None,
+                ort_runtime: None,
+            },
+            &mut noop_ort,
+            |_: &str,
+             _: &ModelPin,
+             _: Option<&GraphPin>,
+             _: ModelArtifacts,
+             _: PinnedRepairNeeds| {
+                stray_repair_calls += 1;
+                Ok(None)
+            },
+        )
+        .err()
+        .expect("undeclared sidecar must fail closed");
+        assert_eq!(
+            stray_repair_calls, 0,
+            "undeclared sidecar must never trigger cache repair: {stray_err:#}"
+        );
+
+        // 7. ONNX Runtime verification failure fails closed without triggering repair even when onnx is corrupt.
+        let fake_ort = dir.path().join("libonnxruntime.so");
+        fs::write(&fake_ort, b"ort-bytes").unwrap();
+        let mut fail_ort =
+            |_: &Path, _: OrtRuntimeArg<'_>| anyhow::bail!("injected ort runtime drift");
+        let mut ort_repair_calls = 0usize;
+        let ort_err = load_and_verify_session_snapshot(
+            "test/pinned",
+            Some(&pin),
+            None,
+            true,
+            true,
+            ModelArtifacts {
+                tokenizer: tok_path,
+                onnx: bad_onnx,
+                onnx_data: None,
+                ort_runtime: Some(fake_ort),
+            },
+            &mut fail_ort,
+            |_: &str,
+             _: &ModelPin,
+             _: Option<&GraphPin>,
+             _: ModelArtifacts,
+             _: PinnedRepairNeeds| {
+                ort_repair_calls += 1;
+                Ok(None)
+            },
+        )
+        .err()
+        .expect("ort verification failure must fail closed");
+        assert_eq!(
+            ort_repair_calls, 0,
+            "ort runtime drift must never trigger model repair: {ort_err:#}"
+        );
+
+        // 8. Verified-read reuse baseline detects adjacent `onnx/model.onnx_data`
+        // (regular file or dangling symlink) AND post-read/pre-return mutation
+        // without re-stat'ing after load.
+        let baseline_dir = tempfile::tempdir().unwrap();
+        let onnx_dir = baseline_dir.path().join("onnx");
+        fs::create_dir_all(&onnx_dir).unwrap();
+        let b_tok = baseline_dir.path().join("tokenizer.json");
+        let b_onnx = onnx_dir.join("model.onnx");
+        fs::write(&b_tok, b"tok-bytes").unwrap();
+        fs::write(&b_onnx, b"good-onnx-bytes").unwrap();
+        let (b_artifacts, b_snap) = load_and_verify_session_snapshot(
+            "test/pinned",
+            Some(&pin),
+            None,
+            true,
+            true,
+            ModelArtifacts {
+                tokenizer: b_tok,
+                onnx: b_onnx.clone(),
+                onnx_data: None,
+                ort_runtime: None,
+            },
+            &mut noop_ort,
+            |_: &str,
+             _: &ModelPin,
+             _: Option<&GraphPin>,
+             _: ModelArtifacts,
+             _: PinnedRepairNeeds| { Ok(None) },
+        )
+        .unwrap();
+        let baseline = SessionReuseBaseline {
+            loaded_artifacts: b_artifacts,
+            loaded_reuse_key: b_snap.reuse_key,
+            configured_artifacts: None,
+        };
+        assert!(
+            baseline.still_matches(),
+            "untouched verified baseline must match"
+        );
+
+        let adjacent_sidecar = onnx_dir.join("model.onnx_data");
+        fs::write(&adjacent_sidecar, b"stray-sidecar").unwrap();
+        assert!(
+            !baseline.still_matches(),
+            "adding adjacent onnx/model.onnx_data must invalidate warm reuse baseline"
+        );
+        fs::remove_file(&adjacent_sidecar).unwrap();
+        assert!(baseline.still_matches());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                baseline_dir.path().join("does-not-exist"),
+                &adjacent_sidecar,
+            )
+            .unwrap();
+            assert!(
+                !baseline.still_matches(),
+                "dangling symlink at adjacent onnx/model.onnx_data must invalidate warm reuse baseline"
+            );
+            fs::remove_file(&adjacent_sidecar).unwrap();
+            assert!(baseline.still_matches());
+        }
+
+        // Replacing `model.onnx` after the verified read invalidates the captured baseline.
+        fs::write(&b_onnx, b"damaged-after-read").unwrap();
+        assert!(
+            !baseline.still_matches(),
+            "post-read mutation must invalidate the verified-read baseline"
         );
     }
 
@@ -4872,9 +8456,9 @@ pub(crate) mod tests {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[test]
     fn cuda_maps_without_cudnn_or_cublas_are_rejected() {
-        let maps = "\
-7f0000000000-7f0000010000 r-xp 00000000 00:00 0 /usr/lib/libcuda.so.1
-7f0000010000-7f0000020000 r-xp 00000000 00:00 0 /usr/lib/libcudart.so.12
+        let maps = b"\
+10000000-10010000 r-xp 00000000 00:00 0 /usr/lib/libcuda.so.1
+10010000-10020000 r-xp 00000000 00:00 0 /usr/lib/libcudart.so.12
 ";
 
         let err = verify_cuda_libs_mapped(maps)
@@ -4884,6 +8468,20 @@ pub(crate) mod tests {
             msg.contains("libcudnn") && msg.contains("libcublas"),
             "error should name the missing math libraries: {msg}"
         );
+
+        // Unrelated non-UTF-8 mapped pathnames must not break valid Linux CUDA verification.
+        let mut ok_maps = Vec::new();
+        ok_maps
+            .extend_from_slice(b"10000000-10001000 r--p 00000000 00:00 0 /tmp/bad-\xff-path.so\n");
+        ok_maps
+            .extend_from_slice(b"10010000-10020000 r-xp 00000000 00:00 0 /usr/lib/libcuda.so.1\n");
+        ok_maps.extend_from_slice(
+            b"10020000-10030000 r-xp 00000000 00:00 0 /usr/lib/libcudart.so.12\n",
+        );
+        ok_maps.extend_from_slice(
+            b"10030000-10040000 r-xp 00000000 00:00 0 /usr/lib/libcublas.so.12\n",
+        );
+        verify_cuda_libs_mapped(&ok_maps).expect("non-UTF-8 unrelated VMA must not block CUDA");
     }
 
     #[test]
@@ -5060,12 +8658,15 @@ pub(crate) mod tests {
                     same_as_requested_arena: true,
                     register_execution_providers: false,
                     enforce_platform_gates: false,
+                    verify_pin_digests: false,
                 },
                 &mut resolve,
                 Some((
                     || anyhow::bail!("CUDA runtime libraries are not loaded"),
                     true,
                 )),
+                &mut |_, _| Ok(()),
+                &mut |_| {},
             )
             .unwrap();
             assert_eq!(
@@ -5451,6 +9052,9 @@ pub(crate) mod tests {
             .unwrap()
             .commit_from_file(&portable_onnx)
             .unwrap();
+        let loaded_artifact_digest =
+            crate::fingerprint::model_artifact_digest(&portable_artifacts).unwrap();
+        let reuse_baseline = SessionReuseBaseline::from_artifacts(portable_artifacts.clone());
         let embedder = Embedder {
             session,
             tokenizer: Arc::new(test_word_tokenizer()),
@@ -5462,6 +9066,8 @@ pub(crate) mod tests {
             batch_size: NonZeroUsize::new(8).unwrap(),
             execution_provider: "cpu",
             artifacts: portable_artifacts.clone(),
+            loaded_artifact_digest,
+            reuse_baseline,
             arena_shrink_spec: "gpu:0;cpu:0",
             arena_dirty: false,
             arena_shrink_failures: 0,
@@ -6580,5 +10186,2372 @@ pub(crate) mod tests {
         let err = first_session_output(&outputs)
             .expect_err("empty SessionOutputs must fail without panicking");
         assert!(err.to_string().contains("no outputs"), "{err:#}");
+    }
+
+    #[test]
+    fn unpinned_artifact_memo_invalidates_when_local_main_ref_advances() {
+        const REV_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const REV_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let hf_home = tempfile::tempdir().unwrap();
+        let hub_root = hf_home.path().join("hub");
+        let repo = "test-org/unpinned-ref-advance";
+        let repo_dir = hub_root.join(format!("models--{}", repo.replace('/', "--")));
+        let refs_dir = repo_dir.join("refs");
+        let snap_a = repo_dir.join("snapshots").join(REV_A);
+        let snap_b = repo_dir.join("snapshots").join(REV_B);
+        fs::create_dir_all(&refs_dir).unwrap();
+        fs::create_dir_all(snap_a.join("onnx")).unwrap();
+        fs::create_dir_all(snap_b.join("onnx")).unwrap();
+        fs::write(snap_a.join("tokenizer.json"), b"tok-a").unwrap();
+        fs::write(snap_a.join(ONNX_ARTIFACT), b"onnx-a").unwrap();
+        fs::write(snap_b.join("tokenizer.json"), b"tok-b").unwrap();
+        fs::write(snap_b.join(ONNX_ARTIFACT), b"onnx-b").unwrap();
+        fs::write(refs_dir.join("main"), REV_A).unwrap();
+
+        let fetch_from_ref = |rev: Option<&str>, artifact: &'static str| -> Result<PathBuf> {
+            let current = match rev {
+                Some(commit) => commit.to_string(),
+                None => fs::read_to_string(refs_dir.join("main"))?,
+            };
+            let path = repo_dir.join("snapshots").join(current).join(artifact);
+            if path.is_file() {
+                Ok(path)
+            } else {
+                anyhow::bail!("missing {artifact}")
+            }
+        };
+
+        let mut fetches = 0usize;
+        let (tok1, onnx1, _) = resolve_hf_artifact_paths_with_revision(
+            HfArtifactRequest {
+                hub_root: Some(&hub_root),
+                model: repo,
+                revision: None,
+                graph: ONNX_ARTIFACT,
+                expectation: SidecarExpectation::Unknown,
+                require_snapshot_commit: true,
+            },
+            |rev, artifact| {
+                fetches += 1;
+                fetch_from_ref(rev, artifact)
+            },
+            |rev| {
+                assert_eq!(rev, Some(REV_A));
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(tok1, snap_a.join("tokenizer.json"));
+        assert_eq!(onnx1, snap_a.join(ONNX_ARTIFACT));
+        assert!(fetches >= 2);
+
+        // Memo hit while refs/main is still REV_A.
+        let mut hit_fetches = 0usize;
+        let (_, onnx_hit, _) = resolve_hf_artifact_paths_with_revision(
+            HfArtifactRequest {
+                hub_root: Some(&hub_root),
+                model: repo,
+                revision: None,
+                graph: ONNX_ARTIFACT,
+                expectation: SidecarExpectation::Unknown,
+                require_snapshot_commit: true,
+            },
+            |rev, artifact| {
+                hit_fetches += 1;
+                fetch_from_ref(rev, artifact)
+            },
+            |_| Ok(false),
+        )
+        .unwrap();
+        assert_eq!(onnx_hit, snap_a.join(ONNX_ARTIFACT));
+        assert_eq!(hit_fetches, 0, "unchanged ref must hit memo");
+
+        // Advance refs/main to REV_B while REV_A stays on disk; memo must invalidate.
+        fs::write(refs_dir.join("main"), REV_B).unwrap();
+        let mut reload_fetches = 0usize;
+        let (tok2, onnx2, _) = resolve_hf_artifact_paths_with_revision(
+            HfArtifactRequest {
+                hub_root: Some(&hub_root),
+                model: repo,
+                revision: None,
+                graph: ONNX_ARTIFACT,
+                expectation: SidecarExpectation::Unknown,
+                require_snapshot_commit: true,
+            },
+            |rev, artifact| {
+                reload_fetches += 1;
+                fetch_from_ref(rev, artifact)
+            },
+            |rev| {
+                assert_eq!(rev, Some(REV_B));
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(tok2, snap_b.join("tokenizer.json"));
+        assert_eq!(onnx2, snap_b.join(ONNX_ARTIFACT));
+        assert!(
+            reload_fetches >= 2,
+            "advancing refs/main must invalidate ARTIFACT_PATHS memo"
+        );
+    }
+
+    #[test]
+    fn unpinned_resolution_pins_single_commit_when_ref_moves_between_fetches_warm_and_cold() {
+        const REV_A: &str = "1111111111111111111111111111111111111111";
+        const REV_B: &str = "2222222222222222222222222222222222222222";
+        let hf_home = tempfile::tempdir().unwrap();
+        let hub_root = hf_home.path().join("hub");
+
+        // 1. Warm cache: refs/main moves from REV_A to REV_B right after tokenizer.json fetch.
+        let warm_repo = "test-org/unpinned-mid-move-warm";
+        let warm_dir = hub_root.join(format!("models--{}", warm_repo.replace('/', "--")));
+        let warm_refs = warm_dir.join("refs");
+        let warm_a = warm_dir.join("snapshots").join(REV_A);
+        let warm_b = warm_dir.join("snapshots").join(REV_B);
+        fs::create_dir_all(&warm_refs).unwrap();
+        fs::create_dir_all(warm_a.join("onnx")).unwrap();
+        fs::create_dir_all(warm_b.join("onnx")).unwrap();
+        fs::write(warm_a.join("tokenizer.json"), b"tok-a").unwrap();
+        fs::write(warm_a.join(ONNX_ARTIFACT), b"onnx-a").unwrap();
+        fs::write(warm_b.join("tokenizer.json"), b"tok-b").unwrap();
+        fs::write(warm_b.join(ONNX_ARTIFACT), b"onnx-b").unwrap();
+        fs::write(warm_refs.join("main"), REV_A).unwrap();
+
+        let mut seen_revs = Vec::new();
+        let mut absence_rev = None;
+        let (tok, onnx, sidecar) = resolve_hf_artifact_paths_with_revision(
+            HfArtifactRequest {
+                hub_root: Some(&hub_root),
+                model: warm_repo,
+                revision: None,
+                graph: ONNX_ARTIFACT,
+                expectation: SidecarExpectation::Unknown,
+                require_snapshot_commit: true,
+            },
+            |rev, artifact| {
+                seen_revs.push((artifact, rev.map(str::to_string)));
+                let commit = match rev {
+                    Some(c) => c.to_string(),
+                    None => fs::read_to_string(warm_refs.join("main"))?,
+                };
+                let path = warm_dir.join("snapshots").join(&commit).join(artifact);
+                if artifact == "tokenizer.json" {
+                    // Simulate another process advancing refs/main mid-resolution.
+                    fs::write(warm_refs.join("main"), REV_B)?;
+                }
+                if path.is_file() {
+                    Ok(path)
+                } else {
+                    anyhow::bail!("missing {artifact}")
+                }
+            },
+            |rev| {
+                absence_rev = rev.map(str::to_string);
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(tok, warm_a.join("tokenizer.json"));
+        assert_eq!(onnx, warm_a.join(ONNX_ARTIFACT));
+        assert_eq!(sidecar, None);
+        assert_eq!(
+            seen_revs,
+            vec![
+                ("tokenizer.json", None),
+                (ONNX_ARTIFACT, Some(REV_A.to_string())),
+                (ONNX_DATA_ARTIFACT, Some(REV_A.to_string())),
+            ],
+            "graph and sidecar fetches must pin to the tokenizer's resolved commit"
+        );
+        assert_eq!(
+            absence_rev.as_deref(),
+            Some(REV_A),
+            "sidecar absence check must query the tokenizer's resolved commit"
+        );
+
+        // Because refs/main moved to REV_B, the REV_A tuple must NOT be memoized under REV_B.
+        let mut second_fetches = 0usize;
+        let (tok2, onnx2, _) = resolve_hf_artifact_paths_with_revision(
+            HfArtifactRequest {
+                hub_root: Some(&hub_root),
+                model: warm_repo,
+                revision: None,
+                graph: ONNX_ARTIFACT,
+                expectation: SidecarExpectation::Unknown,
+                require_snapshot_commit: true,
+            },
+            |rev, artifact| {
+                second_fetches += 1;
+                let commit = match rev {
+                    Some(c) => c.to_string(),
+                    None => fs::read_to_string(warm_refs.join("main"))?,
+                };
+                let path = warm_dir.join("snapshots").join(commit).join(artifact);
+                if path.is_file() {
+                    Ok(path)
+                } else {
+                    anyhow::bail!("missing {artifact}")
+                }
+            },
+            |_| Ok(false),
+        )
+        .unwrap();
+        assert_eq!(tok2, warm_b.join("tokenizer.json"));
+        assert_eq!(onnx2, warm_b.join(ONNX_ARTIFACT));
+        assert!(second_fetches >= 2);
+
+        // 2. Cold cache: refs/main initially missing; tokenizer fetch creates REV_A,
+        //    then concurrent writer advances refs/main to REV_B before onnx finishes.
+        let cold_repo = "test-org/unpinned-mid-move-cold";
+        let cold_dir = hub_root.join(format!("models--{}", cold_repo.replace('/', "--")));
+        let cold_refs = cold_dir.join("refs");
+        let cold_a = cold_dir.join("snapshots").join(REV_A);
+        let cold_b = cold_dir.join("snapshots").join(REV_B);
+        fs::create_dir_all(&cold_refs).unwrap();
+        fs::create_dir_all(cold_a.join("onnx")).unwrap();
+        fs::create_dir_all(cold_b.join("onnx")).unwrap();
+        fs::write(cold_a.join("tokenizer.json"), b"tok-a").unwrap();
+        fs::write(cold_a.join(ONNX_ARTIFACT), b"onnx-a").unwrap();
+        fs::write(cold_b.join("tokenizer.json"), b"tok-b").unwrap();
+        fs::write(cold_b.join(ONNX_ARTIFACT), b"onnx-b").unwrap();
+
+        let (cold_tok, cold_onnx, _) = resolve_hf_artifact_paths_with_revision(
+            HfArtifactRequest {
+                hub_root: Some(&hub_root),
+                model: cold_repo,
+                revision: None,
+                graph: ONNX_ARTIFACT,
+                expectation: SidecarExpectation::Unknown,
+                require_snapshot_commit: true,
+            },
+            |rev, artifact| {
+                let commit = match rev {
+                    Some(c) => c.to_string(),
+                    None => {
+                        fs::write(cold_refs.join("main"), REV_A)?;
+                        REV_A.to_string()
+                    }
+                };
+                let path = cold_dir.join("snapshots").join(&commit).join(artifact);
+                if artifact == "tokenizer.json" {
+                    fs::write(cold_refs.join("main"), REV_B)?;
+                }
+                if path.is_file() {
+                    Ok(path)
+                } else {
+                    anyhow::bail!("missing {artifact}")
+                }
+            },
+            |rev| {
+                assert_eq!(rev, Some(REV_A));
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(cold_tok, cold_a.join("tokenizer.json"));
+        assert_eq!(cold_onnx, cold_a.join(ONNX_ARTIFACT));
+
+        // Next call must see REV_B rather than a cold-cache memo of REV_A under REV_B.
+        let (cold_tok2, cold_onnx2, _) = resolve_hf_artifact_paths_with_revision(
+            HfArtifactRequest {
+                hub_root: Some(&hub_root),
+                model: cold_repo,
+                revision: None,
+                graph: ONNX_ARTIFACT,
+                expectation: SidecarExpectation::Unknown,
+                require_snapshot_commit: true,
+            },
+            |rev, artifact| {
+                let commit = match rev {
+                    Some(c) => c.to_string(),
+                    None => fs::read_to_string(cold_refs.join("main"))?,
+                };
+                let path = cold_dir.join("snapshots").join(commit).join(artifact);
+                if path.is_file() {
+                    Ok(path)
+                } else {
+                    anyhow::bail!("missing {artifact}")
+                }
+            },
+            |_| Ok(false),
+        )
+        .unwrap();
+        assert_eq!(cold_tok2, cold_b.join("tokenizer.json"));
+        assert_eq!(cold_onnx2, cold_b.join(ONNX_ARTIFACT));
+
+        // 3. Cache-only lookup reads refs/main verbatim (matching hf-hub, no trim) and
+        //    resolves all paths from one snapshot directory; exact full-SHA revisions
+        //    resolve directly under snapshots/<rev> even if refs/<rev> points elsewhere.
+        fs::write(cold_refs.join(REV_A), REV_B).unwrap();
+        let exact_cached = cached_model_artifacts_in_hub(
+            &hub_root,
+            cold_repo,
+            Some(REV_A),
+            ONNX_ARTIFACT,
+            SidecarExpectation::Unknown,
+            None,
+        )
+        .expect("exact commit cache probe must resolve directly under snapshots/REV_A");
+        assert_eq!(
+            exact_cached.tokenizer,
+            cold_a.join("tokenizer.json"),
+            "poisoned refs/REV_A -> REV_B must not redirect exact commit cache probe"
+        );
+        assert_eq!(exact_cached.onnx, cold_a.join(ONNX_ARTIFACT));
+
+        let cached_ok = cached_model_artifacts_in_hub(
+            &hub_root,
+            warm_repo,
+            None,
+            ONNX_ARTIFACT,
+            SidecarExpectation::Unknown,
+            None,
+        )
+        .expect("exact refs/main hex commit must resolve from single snapshot");
+        assert_eq!(cached_ok.tokenizer, warm_b.join("tokenizer.json"));
+        assert_eq!(cached_ok.onnx, warm_b.join(ONNX_ARTIFACT));
+        fs::write(warm_refs.join("main"), format!("{REV_B}\n")).unwrap();
+        assert!(
+            cached_model_artifacts_in_hub(
+                &hub_root,
+                warm_repo,
+                None,
+                ONNX_ARTIFACT,
+                SidecarExpectation::Unknown,
+                None,
+            )
+            .is_none(),
+            "trailing newline in refs/main must match hf-hub's raw un-trimmed ref lookup"
+        );
+    }
+
+    #[test]
+    fn unpinned_resolution_rejects_malformed_nested_ref_before_fetching_graph_or_sidecar() {
+        const VALID_HEX: &str = "abcdef0123456789abcdef0123456789abcdef01";
+        let hf_home = tempfile::tempdir().unwrap();
+        let hub_root = hf_home.path().join("hub");
+        let repo = "test-org/unpinned-malformed-nested-ref";
+        let repo_dir = hub_root.join(format!("models--{}", repo.replace('/', "--")));
+        let refs_dir = repo_dir.join("refs");
+        let nested_snap = repo_dir.join("snapshots/nested/sub");
+        fs::create_dir_all(&refs_dir).unwrap();
+        fs::create_dir_all(nested_snap.join("onnx")).unwrap();
+        fs::write(nested_snap.join("tokenizer.json"), b"tok-nested").unwrap();
+        fs::write(nested_snap.join(ONNX_ARTIFACT), b"onnx-nested").unwrap();
+        fs::write(refs_dir.join("main"), "nested/sub").unwrap();
+
+        let mut fetched_artifacts = Vec::new();
+        let err = resolve_hf_artifact_paths_with_revision(
+            HfArtifactRequest {
+                hub_root: Some(&hub_root),
+                model: repo,
+                revision: None,
+                graph: ONNX_ARTIFACT,
+                expectation: SidecarExpectation::Unknown,
+                require_snapshot_commit: true,
+            },
+            |_rev, artifact| {
+                fetched_artifacts.push(artifact);
+                Ok(nested_snap.join(artifact))
+            },
+            |_| unreachable!("sidecar_listed must not run after unidentifiable tokenizer snapshot"),
+        )
+        .expect_err("malformed nested snapshot path must fail closed without falling back to main");
+        assert!(
+            err.to_string()
+                .contains("outside a single valid HuggingFace snapshot commit"),
+            "{err:#}"
+        );
+        assert_eq!(
+            fetched_artifacts,
+            vec!["tokenizer.json"],
+            "must fail before fetching graph or sidecar"
+        );
+
+        assert!(
+            cached_model_artifacts_in_hub(
+                &hub_root,
+                repo,
+                None,
+                ONNX_ARTIFACT,
+                SidecarExpectation::Unknown,
+                None,
+            )
+            .is_none(),
+            "cache-only probe must also reject malformed nested refs"
+        );
+
+        // Non-hex, abbreviated, and redundant raw path components (./, //) must be rejected before normalization.
+        let snapshots_str = repo_dir.join("snapshots").to_string_lossy().into_owned();
+        for bad_ref in [
+            "rev-a",
+            "fixture",
+            "123456",
+            "abcdef0",
+            "./abcdef0",
+            "abcdef0/",
+        ] {
+            let bad_snap = repo_dir.join("snapshots").join(bad_ref);
+            let _ = fs::create_dir_all(bad_snap.join("onnx"));
+            let _ = fs::write(bad_snap.join("tokenizer.json"), b"tok");
+            let _ = fs::write(bad_snap.join(ONNX_ARTIFACT), b"onnx");
+            fs::write(refs_dir.join("main"), bad_ref).unwrap();
+            assert!(
+                cached_model_artifacts_in_hub(
+                    &hub_root,
+                    repo,
+                    None,
+                    ONNX_ARTIFACT,
+                    SidecarExpectation::Unknown,
+                    None,
+                )
+                .is_none(),
+                "cache-only probe must reject non-hex or malformed ref {bad_ref:?}"
+            );
+            let raw_tok_path = PathBuf::from(format!("{snapshots_str}/{bad_ref}/tokenizer.json"));
+            assert_eq!(
+                snapshot_commit_for_artifact(
+                    Some(&hub_root),
+                    repo,
+                    &raw_tok_path,
+                    "tokenizer.json",
+                ),
+                None,
+                "snapshot_commit_for_artifact must reject non-hex or malformed ref {bad_ref:?}"
+            );
+        }
+
+        for redundant in [
+            PathBuf::from(format!("{snapshots_str}/./{VALID_HEX}/tokenizer.json")),
+            PathBuf::from(format!("{snapshots_str}/{VALID_HEX}//tokenizer.json")),
+            PathBuf::from(format!("{snapshots_str}//{VALID_HEX}/tokenizer.json")),
+        ] {
+            assert_eq!(
+                snapshot_commit_for_artifact(Some(&hub_root), repo, &redundant, "tokenizer.json"),
+                None,
+                "raw path with redundant component {redundant:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            snapshot_commit_for_artifact(
+                Some(&hub_root),
+                repo,
+                &repo_dir
+                    .join("snapshots")
+                    .join(VALID_HEX)
+                    .join("tokenizer.json"),
+                "tokenizer.json",
+            )
+            .as_deref(),
+            Some(VALID_HEX)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_hf_home_unifies_fetcher_and_ref_observer_on_home_fallback() {
+        use std::os::unix::ffi::OsStrExt;
+        const REV_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const REV_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let home = tempfile::tempdir().unwrap();
+        let bad_hf_home = OsStr::from_bytes(b"/tmp/non-utf8-\xff-hf");
+        let effective_root =
+            hf_cache_root_from_env_values(Some(bad_hf_home), Some(home.path().as_os_str()))
+                .expect("non-UTF-8 HF_HOME must fall back to HOME");
+        let expected_root = home.path().join(".cache/huggingface/hub");
+        assert_eq!(effective_root, expected_root);
+        let fetcher_cache =
+            hf_cache_from_env_values(Some(bad_hf_home), Some(home.path().as_os_str())).unwrap();
+        assert_eq!(fetcher_cache.path(), &effective_root);
+
+        let repo = "test-org/non-utf8-fallback-ref";
+        let repo_dir = effective_root.join(format!("models--{}", repo.replace('/', "--")));
+        let refs_dir = repo_dir.join("refs");
+        let snap_a = repo_dir.join("snapshots").join(REV_A);
+        let snap_b = repo_dir.join("snapshots").join(REV_B);
+        fs::create_dir_all(&refs_dir).unwrap();
+        fs::create_dir_all(snap_a.join("onnx")).unwrap();
+        fs::create_dir_all(snap_b.join("onnx")).unwrap();
+        fs::write(snap_a.join("tokenizer.json"), b"tok-a").unwrap();
+        fs::write(snap_a.join(ONNX_ARTIFACT), b"onnx-a").unwrap();
+        fs::write(snap_b.join("tokenizer.json"), b"tok-b").unwrap();
+        fs::write(snap_b.join(ONNX_ARTIFACT), b"onnx-b").unwrap();
+        fs::write(refs_dir.join("main"), REV_A).unwrap();
+
+        let resolve_once = || {
+            resolve_hf_artifact_paths_with_revision(
+                HfArtifactRequest {
+                    hub_root: Some(&effective_root),
+                    model: repo,
+                    revision: None,
+                    graph: ONNX_ARTIFACT,
+                    expectation: SidecarExpectation::Unknown,
+                    require_snapshot_commit: true,
+                },
+                |rev, artifact| {
+                    let commit = match rev {
+                        Some(c) => c.to_string(),
+                        None => fs::read_to_string(refs_dir.join("main"))?,
+                    };
+                    let path = repo_dir.join("snapshots").join(commit).join(artifact);
+                    if path.is_file() {
+                        Ok(path)
+                    } else {
+                        anyhow::bail!("missing {artifact}")
+                    }
+                },
+                |_| Ok(false),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(resolve_once().1, snap_a.join(ONNX_ARTIFACT));
+        fs::write(refs_dir.join("main"), REV_B).unwrap();
+        assert_eq!(
+            resolve_once().1,
+            snap_b.join(ONNX_ARTIFACT),
+            "ref observer must watch the same HOME fallback hub root as the fetcher"
+        );
+    }
+
+    #[test]
+    fn load_onnx_session_commits_verified_memory_snapshot_and_rejects_undigested_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("tokenizer.json");
+        let onnx_path = dir.path().join("model.onnx");
+        let bytes_a = tiny_onnx_bytes(4, false, None);
+        // Flip an internal tensor name of identical length so graph B is a distinct
+        // valid ONNX graph with the exact same byte length as graph A.
+        let mut bytes_b = bytes_a.clone();
+        let needle = b"ids_f";
+        let mut replaced = 0usize;
+        for idx in 0..=bytes_b.len().saturating_sub(needle.len()) {
+            if &bytes_b[idx..idx + needle.len()] == needle {
+                bytes_b[idx..idx + needle.len()].copy_from_slice(b"ids_g");
+                replaced += 1;
+            }
+        }
+        assert!(replaced >= 2, "expected to rename internal tensor ids_f");
+        assert_eq!(bytes_a.len(), bytes_b.len());
+        assert_ne!(bytes_a, bytes_b);
+        fs::write(&tok_path, TEST_WORD_TOKENIZER_JSON).unwrap();
+        fs::write(&onnx_path, &bytes_a).unwrap();
+        let orig_mtime = fs::metadata(&onnx_path).unwrap().modified().unwrap();
+
+        // 1. Prime (path, size, mtime) cache with graph A, then replace on disk with
+        //    same-size graph B preserving mtime. The loader must bypass the stale cache,
+        //    commit graph B from memory, and attest graph B's fresh digest (not A).
+        let cached_a = crate::fingerprint::cached_file_digest(&onnx_path).unwrap();
+        fs::write(&onnx_path, &bytes_b).unwrap();
+        fs::File::open(&onnx_path)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        assert_eq!(
+            crate::fingerprint::cached_file_digest(&onnx_path).unwrap(),
+            cached_a,
+            "cache must still return stale hash A before uncached load"
+        );
+        let expected_b_combined = crate::fingerprint::combine_artifact_digests(
+            &crate::fingerprint::sha256_bytes(TEST_WORD_TOKENIZER_JSON.as_bytes()),
+            &crate::fingerprint::sha256_bytes(&bytes_b),
+            None,
+            None,
+        );
+        let expected_a_combined = crate::fingerprint::combine_artifact_digests(
+            &crate::fingerprint::sha256_bytes(TEST_WORD_TOKENIZER_JSON.as_bytes()),
+            &crate::fingerprint::sha256_bytes(&bytes_a),
+            None,
+            None,
+        );
+        assert_ne!(expected_a_combined, expected_b_combined);
+
+        // 2. Mutate onnx_path BETWEEN verification and commit (inside before_commit) to
+        //    a different-dim graph C (dim=8) and unlink tok_path. If commit ever reopened
+        //    by path, it would execute dim=8 or fail; committing the verified memory
+        //    snapshot must execute dim=4 and attest digest B.
+        let mut resolve = |_req: ArtifactResolution<'_>| -> Result<ModelArtifacts> {
+            Ok(ModelArtifacts {
+                tokenizer: tok_path.clone(),
+                onnx: onnx_path.clone(),
+                onnx_data: None,
+                ort_runtime: None,
+            })
+        };
+        let mut before_commit_fired = false;
+        let loaded = load_onnx_session_with_wiring(
+            "sentence-transformers/all-MiniLM-L6-v2",
+            "gpu",
+            SessionWiring {
+                same_as_requested_arena: false,
+                register_execution_providers: false,
+                enforce_platform_gates: false,
+                verify_pin_digests: false,
+            },
+            &mut resolve,
+            Some((|| Ok(()), false)),
+            &mut |_, _| Ok(()),
+            &mut |arts| {
+                before_commit_fired = true;
+                fs::write(&arts.onnx, tiny_onnx_bytes(8, false, None)).unwrap();
+                fs::remove_file(&arts.tokenizer).unwrap();
+            },
+        )
+        .unwrap();
+        assert!(before_commit_fired);
+        assert_eq!(
+            loaded.artifact_digest, expected_b_combined,
+            "loader must attest fresh graph B bytes despite warm stale cache A and pre-commit swap"
+        );
+        assert_eq!(
+            detect_dim(&loaded.session).unwrap(),
+            4,
+            "committed session must execute the verified in-memory snapshot (dim=4), not swapped dim=8"
+        );
+
+        // 2b. Portable CUDA->CPU fallback must also commit its verified in-memory snapshot
+        //     even when the portable graph is overwritten with dim=8 between verification and commit.
+        let fb_dir = tempfile::tempdir().unwrap();
+        let fb_tok = fb_dir.path().join("tokenizer.json");
+        let fb_cuda = fb_dir.path().join("cuda.onnx");
+        let fb_portable = fb_dir.path().join("portable.onnx");
+        let fb_portable_bytes = tiny_onnx_bytes(4, false, None);
+        fs::write(&fb_tok, TEST_WORD_TOKENIZER_JSON).unwrap();
+        fs::write(&fb_cuda, tiny_onnx_bytes(2, false, Some("BiasSplitGelu"))).unwrap();
+        fs::write(&fb_portable, &fb_portable_bytes).unwrap();
+        let expected_fb_digest = crate::fingerprint::combine_artifact_digests(
+            &crate::fingerprint::sha256_bytes(TEST_WORD_TOKENIZER_JSON.as_bytes()),
+            &crate::fingerprint::sha256_bytes(&fb_portable_bytes),
+            None,
+            None,
+        );
+        let mut fb_resolve = |req: ArtifactResolution<'_>| -> Result<ModelArtifacts> {
+            Ok(ModelArtifacts {
+                tokenizer: fb_tok.clone(),
+                onnx: if req.graph == ONNX_ARTIFACT {
+                    fb_portable.clone()
+                } else {
+                    fb_cuda.clone()
+                },
+                onnx_data: None,
+                ort_runtime: None,
+            })
+        };
+        let mut portable_swapped = false;
+        let fb_loaded = load_onnx_session_with_wiring(
+            "sentence-transformers/all-MiniLM-L6-v2",
+            "gpu",
+            SessionWiring {
+                same_as_requested_arena: true,
+                register_execution_providers: false,
+                enforce_platform_gates: false,
+                verify_pin_digests: false,
+            },
+            &mut fb_resolve,
+            Some((|| anyhow::bail!("CUDA libraries missing"), true)),
+            &mut |_, _| Ok(()),
+            &mut |arts| {
+                if arts.onnx == fb_portable {
+                    portable_swapped = true;
+                    fs::write(&arts.onnx, tiny_onnx_bytes(8, false, None)).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(portable_swapped);
+        assert_eq!(fb_loaded.execution_provider, "cpu");
+        assert_eq!(fb_loaded.artifact_digest, expected_fb_digest);
+        assert_eq!(
+            detect_dim(&fb_loaded.session).unwrap(),
+            4,
+            "portable fallback must commit its verified in-memory dim=4 graph despite pre-commit swap"
+        );
+
+        // 3. Pin verification must reject same-size preserved-mtime tampering despite warm cache.
+        let pin_path = dir.path().join("pinned.bin");
+        fs::write(&pin_path, b"AAAAAAAA").unwrap();
+        let pin_mtime = fs::metadata(&pin_path).unwrap().modified().unwrap();
+        let expected_sha = crate::fingerprint::cached_file_digest(&pin_path).unwrap();
+        fs::write(&pin_path, b"BBBBBBBB").unwrap();
+        fs::File::open(&pin_path)
+            .unwrap()
+            .set_modified(pin_mtime)
+            .unwrap();
+        assert_eq!(
+            crate::fingerprint::cached_file_digest(&pin_path).unwrap(),
+            expected_sha
+        );
+        let pin_err = verify_model_artifact_sha256(
+            "sentence-transformers/all-MiniLM-L6-v2",
+            "onnx/model.onnx",
+            &pin_path,
+            &expected_sha,
+        )
+        .expect_err("pin verification must hash raw bytes rather than trusting stale cache");
+        assert!(pin_err.to_string().contains("hash mismatch"), "{pin_err:#}");
+
+        // 4. External-weights sidecar under unpinned authorization:
+        //    - Both "model.onnx_data" and "./model.onnx_data" (plus ".//model.onnx_data")
+        //      must load verified weights from memory even when both files are overwritten
+        //      and unlinked between verification and commit.
+        //    - Raw on-disk graph bytes (pre-normalization) are what the digest attests.
+        let bias = [10.0f32, 20.0, 30.0, 40.0];
+        let mut bias_bytes = Vec::with_capacity(16);
+        for v in bias {
+            bias_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let poisoned_bias: Vec<u8> = [99.0f32; 4]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+
+        for spelling in ["model.onnx_data", "./model.onnx_data", ".//model.onnx_data"] {
+            let ext_dir = tempfile::tempdir().unwrap();
+            let ext_tok = ext_dir.path().join("tokenizer.json");
+            let ext_onnx = ext_dir.path().join("model.onnx");
+            let ext_data = ext_dir.path().join("model.onnx_data");
+            let raw_onnx =
+                test_support::tiny_onnx_bytes_with_external_bias(spelling, bias_bytes.len());
+            fs::write(&ext_tok, TEST_WORD_TOKENIZER_JSON).unwrap();
+            fs::write(&ext_onnx, &raw_onnx).unwrap();
+            fs::write(&ext_data, &bias_bytes).unwrap();
+            let expected_ext_digest = crate::fingerprint::combine_artifact_digests(
+                &crate::fingerprint::sha256_bytes(TEST_WORD_TOKENIZER_JSON.as_bytes()),
+                &crate::fingerprint::sha256_bytes(&raw_onnx),
+                Some(&crate::fingerprint::sha256_bytes(&bias_bytes)),
+                None,
+            );
+
+            let unpinned_auth = ModelAuthorization {
+                root: Some(ext_dir.path().to_path_buf()),
+                allow_any: true,
+            };
+            let mut loaded_ext = unpinned_auth.scope(|| {
+                let mut resolve_with_sidecar =
+                    |_req: ArtifactResolution<'_>| -> Result<ModelArtifacts> {
+                        Ok(ModelArtifacts {
+                            tokenizer: ext_tok.clone(),
+                            onnx: ext_onnx.clone(),
+                            onnx_data: Some(ext_data.clone()),
+                            ort_runtime: None,
+                        })
+                    };
+                load_onnx_session_with_wiring(
+                    "custom/unpinned-external-weights",
+                    "cpu",
+                    SessionWiring {
+                        same_as_requested_arena: false,
+                        register_execution_providers: false,
+                        enforce_platform_gates: false,
+                        verify_pin_digests: true,
+                    },
+                    &mut resolve_with_sidecar,
+                    None::<(fn() -> Result<()>, bool)>,
+                    &mut |_, _| Ok(()),
+                    &mut |arts| {
+                        fs::write(&arts.onnx, b"corrupted-after-verify").unwrap();
+                        if let Some(sidecar) = &arts.onnx_data {
+                            fs::write(sidecar, &poisoned_bias).unwrap();
+                            fs::remove_file(sidecar).unwrap();
+                        }
+                        fs::remove_file(&arts.onnx).unwrap();
+                    },
+                )
+                .unwrap()
+            });
+            let ids = ort::value::Tensor::from_array(([1usize, 1], vec![0i64])).unwrap();
+            let mask = ort::value::Tensor::from_array(([1usize, 1], vec![1i64])).unwrap();
+            let outputs = loaded_ext
+                .session
+                .run(ort::inputs!["input_ids" => ids, "attention_mask" => mask])
+                .unwrap();
+            let (_, vals) = outputs["embeddings"].try_extract_tensor::<f32>().unwrap();
+            assert_eq!(
+                vals, &bias,
+                "spelling {spelling:?}: external initializer bound in memory must execute verified weights"
+            );
+            assert_eq!(
+                loaded_ext.artifact_digest, expected_ext_digest,
+                "spelling {spelling:?}: digest must attest exact raw pre-swap bytes"
+            );
+        }
+
+        // 5. Unpinned refusal paths when no sidecar is digested or external references mismatch:
+        let refuse_dir = tempfile::tempdir().unwrap();
+        let refuse_tok = refuse_dir.path().join("tokenizer.json");
+        let refuse_onnx = refuse_dir.path().join("model.onnx");
+        let refuse_data = refuse_dir.path().join("model.onnx_data");
+        fs::write(&refuse_tok, TEST_WORD_TOKENIZER_JSON).unwrap();
+        fs::write(
+            &refuse_onnx,
+            test_support::tiny_onnx_bytes_with_external_bias("model.onnx_data", bias_bytes.len()),
+        )
+        .unwrap();
+        fs::write(&refuse_data, &bias_bytes).unwrap();
+        let unpinned_auth = ModelAuthorization {
+            root: Some(refuse_dir.path().to_path_buf()),
+            allow_any: true,
+        };
+
+        // 5a. Adjacent regular model.onnx_data with onnx_data: None -> refused.
+        let undigested_err = unpinned_auth.scope(|| {
+            let mut resolve_without_sidecar =
+                |_req: ArtifactResolution<'_>| -> Result<ModelArtifacts> {
+                    Ok(ModelArtifacts {
+                        tokenizer: refuse_tok.clone(),
+                        onnx: refuse_onnx.clone(),
+                        onnx_data: None,
+                        ort_runtime: None,
+                    })
+                };
+            load_onnx_session_with_wiring(
+                "custom/unpinned-sidecar-check",
+                "cpu",
+                SessionWiring {
+                    same_as_requested_arena: false,
+                    register_execution_providers: false,
+                    enforce_platform_gates: false,
+                    verify_pin_digests: true,
+                },
+                &mut resolve_without_sidecar,
+                None::<(fn() -> Result<()>, bool)>,
+                &mut |_, _| Ok(()),
+                &mut |_| {},
+            )
+            .err()
+            .expect("unpinned load must refuse an adjacent model.onnx_data omitted from digest")
+        });
+        assert!(
+            undigested_err.to_string().contains("undigested sidecar"),
+            "{undigested_err:#}"
+        );
+
+        // 5b. Adjacent dangling symlink model.onnx_data with onnx_data: None -> refused by symlink_metadata.
+        fs::remove_file(&refuse_data).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                refuse_dir.path().join("nonexistent-target.bin"),
+                &refuse_data,
+            )
+            .unwrap();
+            let dangling_err = unpinned_auth.scope(|| {
+                let mut resolve_without_sidecar =
+                    |_req: ArtifactResolution<'_>| -> Result<ModelArtifacts> {
+                        Ok(ModelArtifacts {
+                            tokenizer: refuse_tok.clone(),
+                            onnx: refuse_onnx.clone(),
+                            onnx_data: None,
+                            ort_runtime: None,
+                        })
+                    };
+                load_onnx_session_with_wiring(
+                    "custom/unpinned-dangling-sidecar",
+                    "cpu",
+                    SessionWiring {
+                        same_as_requested_arena: false,
+                        register_execution_providers: false,
+                        enforce_platform_gates: false,
+                        verify_pin_digests: true,
+                    },
+                    &mut resolve_without_sidecar,
+                    None::<(fn() -> Result<()>, bool)>,
+                    &mut |_, _| Ok(()),
+                    &mut |_| {},
+                )
+                .err()
+                .expect("dangling adjacent model.onnx_data symlink must be refused")
+            });
+            assert!(
+                dangling_err.to_string().contains("undigested sidecar"),
+                "{dangling_err:#}"
+            );
+            fs::remove_file(&refuse_data).unwrap();
+        }
+
+        // 5c. No adjacent model.onnx_data, but graph still references external data -> refused
+        //     before ORT commit so ORT cannot fall back to reading model.onnx_data from CWD.
+        let ext_no_sidecar_err = unpinned_auth.scope(|| {
+            let mut resolve_without_sidecar =
+                |_req: ArtifactResolution<'_>| -> Result<ModelArtifacts> {
+                    Ok(ModelArtifacts {
+                        tokenizer: refuse_tok.clone(),
+                        onnx: refuse_onnx.clone(),
+                        onnx_data: None,
+                        ort_runtime: None,
+                    })
+                };
+            load_onnx_session_with_wiring(
+                "custom/unpinned-cwd-fallback-refusal",
+                "cpu",
+                SessionWiring {
+                    same_as_requested_arena: false,
+                    register_execution_providers: false,
+                    enforce_platform_gates: false,
+                    verify_pin_digests: true,
+                },
+                &mut resolve_without_sidecar,
+                None::<(fn() -> Result<()>, bool)>,
+                &mut |_, _| Ok(()),
+                &mut |_| {},
+            )
+            .err()
+            .expect("external-data graph without bound sidecar must be refused before ORT commit")
+        });
+        assert!(
+            ext_no_sidecar_err
+                .to_string()
+                .contains("references external tensor data"),
+            "{ext_no_sidecar_err:#}"
+        );
+
+        // 5d. Foreign external location (or traversal) with bound model.onnx_data -> refused.
+        let foreign_onnx = test_support::tiny_onnx_bytes_with_external_bias(
+            "../other_weights.bin",
+            bias_bytes.len(),
+        );
+        let foreign_err = prepare_onnx_bytes_for_commit(&foreign_onnx, Some("model.onnx_data"))
+            .expect_err("foreign external data location must be refused");
+        assert!(
+            foreign_err
+                .to_string()
+                .contains("does not match bound sidecar"),
+            "{foreign_err:#}"
+        );
+        assert!(
+            prepare_onnx_bytes_for_commit(&[0xff, 0xff, 0xff], Some("model.onnx_data")).is_err(),
+            "malformed protobuf must fail closed"
+        );
+        assert!(matches_sidecar_filename(
+            "model.onnx_data",
+            "model.onnx_data"
+        ));
+        assert!(matches_sidecar_filename(
+            "./model.onnx_data",
+            "model.onnx_data"
+        ));
+        assert!(matches_sidecar_filename(
+            ".//model.onnx_data",
+            "model.onnx_data"
+        ));
+        assert!(!matches_sidecar_filename(
+            "/model.onnx_data",
+            "model.onnx_data"
+        ));
+        assert!(!matches_sidecar_filename(
+            "../model.onnx_data",
+            "model.onnx_data"
+        ));
+        assert!(!matches_sidecar_filename(
+            "sub/model.onnx_data",
+            "model.onnx_data"
+        ));
+        assert!(!matches_sidecar_filename(
+            "model.onnx_data/",
+            "model.onnx_data"
+        ));
+        assert!(!matches_sidecar_filename(
+            r".\model.onnx_data",
+            "model.onnx_data"
+        ));
+
+        // 5e. Unsupported external-data positions (sparse initializers, subgraphs, functions,
+        //     training_info, non-Constant node attributes) and >32-bit tags must fail closed,
+        //     while lossless normalization preserves unknown fields and exact ancestor tag bytes.
+        let pb_ld = |field: u32, payload: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            pb_write_varint(&mut out, u64::from((field << 3) | 2));
+            pb_write_varint(&mut out, payload.len() as u64);
+            out.extend_from_slice(payload);
+            out
+        };
+        let pb_var = |field: u32, val: u64| -> Vec<u8> {
+            let mut out = Vec::new();
+            pb_write_varint(&mut out, u64::from(field << 3));
+            pb_write_varint(&mut out, val);
+            out
+        };
+        let make_ext_tensor = |loc: &str, extra_kv_field: Option<&[u8]>| -> Vec<u8> {
+            let mut kv = Vec::new();
+            kv.extend_from_slice(&pb_ld(1, b"location"));
+            kv.extend_from_slice(&pb_ld(2, loc.as_bytes()));
+            if let Some(extra) = extra_kv_field {
+                kv.extend_from_slice(extra);
+            }
+            let mut tensor = Vec::new();
+            tensor.extend_from_slice(&pb_var(14, 1));
+            tensor.extend_from_slice(&pb_ld(13, &kv));
+            tensor
+        };
+        let ext_tensor = make_ext_tensor("model.onnx_data", None);
+
+        // Sparse initializer (GraphProto.sparse_initializer = 15, SparseTensorProto.values = 1)
+        let sparse_model = pb_ld(7, &pb_ld(15, &pb_ld(1, &ext_tensor)));
+        let sparse_err = prepare_onnx_bytes_for_commit(&sparse_model, Some("model.onnx_data"))
+            .expect_err("sparse external initializer must be rejected");
+        assert!(
+            sparse_err.to_string().contains("unsupported position"),
+            "{sparse_err:#}"
+        );
+
+        // Subgraph initializer (NodeProto -> AttributeProto.g = 6 -> GraphProto.initializer = 5)
+        let subgraph = pb_ld(5, &ext_tensor);
+        let subgraph_attr = pb_ld(6, &subgraph);
+        let subgraph_model = pb_ld(7, &pb_ld(1, &pb_ld(5, &subgraph_attr)));
+        let subgraph_err = prepare_onnx_bytes_for_commit(&subgraph_model, Some("model.onnx_data"))
+            .expect_err("subgraph external initializer must be rejected");
+        assert!(
+            subgraph_err.to_string().contains("unsupported position"),
+            "{subgraph_err:#}"
+        );
+
+        // Subgraph Constant node attribute (If -> GraphProto -> NodeProto Constant -> value tensor)
+        let mut const_attr = pb_ld(1, b"value");
+        const_attr.extend_from_slice(&pb_ld(5, &ext_tensor));
+        let mut const_node = pb_ld(4, b"Constant");
+        const_node.extend_from_slice(&pb_ld(5, &const_attr));
+        let sub_const_model = pb_ld(7, &pb_ld(1, &pb_ld(5, &pb_ld(6, &pb_ld(1, &const_node)))));
+        let sub_const_err =
+            prepare_onnx_bytes_for_commit(&sub_const_model, Some("model.onnx_data"))
+                .expect_err("subgraph Constant external tensor must be rejected");
+        assert!(
+            sub_const_err.to_string().contains("unsupported position"),
+            "{sub_const_err:#}"
+        );
+
+        // Top-level Constant node `value` attribute IS allowed (bound by ORT from memory).
+        let top_const_model = pb_ld(7, &pb_ld(1, &const_node));
+        let (_, has_ext_const) =
+            prepare_onnx_bytes_for_commit(&top_const_model, Some("model.onnx_data"))
+                .expect("top-level Constant value external tensor must be allowed");
+        assert!(has_ext_const);
+
+        // Non-Constant node `value` attribute must be rejected.
+        let mut other_node = pb_ld(4, b"ConstantOfShape");
+        other_node.extend_from_slice(&pb_ld(5, &const_attr));
+        let non_const_model = pb_ld(7, &pb_ld(1, &other_node));
+        assert!(
+            prepare_onnx_bytes_for_commit(&non_const_model, Some("model.onnx_data")).is_err(),
+            "non-Constant external tensor attribute must be rejected"
+        );
+
+        // ModelProto.functions (25) and ModelProto.training_info (20) external tensors rejected.
+        let fn_model = pb_ld(25, &pb_ld(7, &const_node));
+        assert!(
+            prepare_onnx_bytes_for_commit(&fn_model, Some("model.onnx_data")).is_err(),
+            "FunctionProto external tensor must be rejected"
+        );
+        let train_model = pb_ld(20, &pb_ld(1, &pb_ld(5, &ext_tensor)));
+        assert!(
+            prepare_onnx_bytes_for_commit(&train_model, Some("model.onnx_data")).is_err(),
+            "TrainingInfoProto external tensor must be rejected"
+        );
+
+        // Out-of-range >32-bit 5-byte/6-byte tag (which C++ protobuf could truncate to field 7).
+        let mut oversized_tag_model = Vec::new();
+        pb_write_varint(&mut oversized_tag_model, 0x1_0000_003a);
+        pb_write_varint(&mut oversized_tag_model, 0);
+        let tag_err = prepare_onnx_bytes_for_commit(&oversized_tag_model, Some("model.onnx_data"))
+            .expect_err("5-byte/6-byte tag overflowing 32 bits must be rejected");
+        assert!(tag_err.to_string().contains("protobuf tag"), "{tag_err:#}");
+
+        // Lossless normalization: preserves unknown field 99 inside StringStringEntryProto
+        // AND preserves a non-canonical 2-byte valid 32-bit tag on ModelProto.graph (`[0xba, 0x00]`).
+        let unknown_kv_field = pb_ld(99, b"preserve-unknown");
+        let tensor_with_unknown = make_ext_tensor("./model.onnx_data", Some(&unknown_kv_field));
+        let graph_payload = pb_ld(5, &tensor_with_unknown);
+        let mut noncanonical_model = vec![0xba, 0x00]; // 2-byte encoding of tag (7 << 3) | 2 = 0x3a
+        pb_write_varint(&mut noncanonical_model, graph_payload.len() as u64);
+        noncanonical_model.extend_from_slice(&graph_payload);
+        let (rewritten, has_ext) =
+            prepare_onnx_bytes_for_commit(&noncanonical_model, Some("model.onnx_data")).unwrap();
+        assert!(has_ext);
+        assert_eq!(
+            &rewritten[..2],
+            &[0xba, 0x00],
+            "rewriter must preserve original ancestor tag bytes verbatim"
+        );
+        assert!(
+            rewritten
+                .windows(unknown_kv_field.len())
+                .any(|w| w == unknown_kv_field.as_slice()),
+            "rewriter must preserve unknown fields inside StringStringEntryProto"
+        );
+        assert!(
+            !rewritten
+                .windows(b"./model.onnx_data".len())
+                .any(|w| w == b"./model.onnx_data"),
+            "sibling ./ spelling must be normalized to model.onnx_data"
+        );
+    }
+
+    #[test]
+    fn cuda_fallback_reloads_portable_tokenizer_inside_digest_bracket() {
+        let dir = tempfile::tempdir().unwrap();
+        let cuda_tok_path = dir.path().join("cuda_tokenizer.json");
+        let portable_tok_path = dir.path().join("portable_tokenizer.json");
+        let cuda_onnx = dir.path().join("cuda.onnx");
+        let portable_onnx = dir.path().join("portable.onnx");
+
+        let cuda_tok_json = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"[PAD]": 0, "[UNK]": 1, "cudaonly": 2},
+                "unk_token": "[UNK]"
+            }
+        }"#;
+        let portable_tok_json = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"[PAD]": 0, "[UNK]": 1, "portableonly": 7},
+                "unk_token": "[UNK]"
+            }
+        }"#;
+        fs::write(&cuda_tok_path, cuda_tok_json).unwrap();
+        fs::write(&portable_tok_path, portable_tok_json).unwrap();
+        fs::write(&cuda_onnx, tiny_onnx_bytes(2, false, None)).unwrap();
+        let portable_bytes = tiny_onnx_bytes(4, false, None);
+        fs::write(&portable_onnx, &portable_bytes).unwrap();
+        let expected_digest = crate::fingerprint::combine_artifact_digests(
+            &crate::fingerprint::sha256_bytes(portable_tok_json.as_bytes()),
+            &crate::fingerprint::sha256_bytes(&portable_bytes),
+            None,
+            None,
+        );
+
+        let mut resolve = |req: ArtifactResolution<'_>| -> Result<ModelArtifacts> {
+            if req.graph == ONNX_ARTIFACT {
+                Ok(ModelArtifacts {
+                    tokenizer: portable_tok_path.clone(),
+                    onnx: portable_onnx.clone(),
+                    onnx_data: None,
+                    ort_runtime: None,
+                })
+            } else {
+                Ok(ModelArtifacts {
+                    tokenizer: cuda_tok_path.clone(),
+                    onnx: cuda_onnx.clone(),
+                    onnx_data: None,
+                    ort_runtime: None,
+                })
+            }
+        };
+
+        let loaded = load_onnx_session_with_wiring(
+            "sentence-transformers/all-MiniLM-L6-v2",
+            "gpu",
+            SessionWiring {
+                same_as_requested_arena: true,
+                register_execution_providers: false,
+                enforce_platform_gates: false,
+                verify_pin_digests: false,
+            },
+            &mut resolve,
+            Some((|| anyhow::bail!("CUDA libraries missing"), true)),
+            &mut |_, _| Ok(()),
+            &mut |arts| {
+                if arts.onnx == portable_onnx {
+                    // Mutate portable artifacts between snapshot verification and commit.
+                    fs::write(&arts.tokenizer, cuda_tok_json).unwrap();
+                    fs::write(&arts.onnx, tiny_onnx_bytes(8, false, None)).unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(loaded.execution_provider, "cpu");
+        assert_eq!(loaded.artifacts.tokenizer, portable_tok_path);
+        assert_eq!(loaded.artifact_digest, expected_digest);
+        assert_eq!(detect_dim(&loaded.session).unwrap(), 4);
+        let enc = loaded.tokenizer.encode("portableonly", false).unwrap();
+        assert_eq!(
+            enc.get_ids()[0],
+            7,
+            "returned tokenizer must come from the reloaded portable artifacts"
+        );
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn resident_ort_tracker_rejects_post_init_mid_init_unlink_and_path_precedence_drift() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. ORT_DYLIB_PATH resolution preserves bare-soname vs explicit-relative distinction,
+        //    matches ort's executable-relative precedence, and defers cwd lookup until an
+        //    executable-relative miss on a path containing a separator.
+        let exe_dir = dir.path().join("exe");
+        let cwd_dir = dir.path().join("cwd");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&cwd_dir).unwrap();
+        fs::write(cwd_dir.join("libort.so"), b"cwd-lib").unwrap();
+        let cwd_calls = std::cell::Cell::new(0usize);
+        let lazy_cwd = || {
+            cwd_calls.set(cwd_calls.get() + 1);
+            Some(cwd_dir.clone())
+        };
+        assert_eq!(
+            resolve_ort_dylib_path(PathBuf::from("libort.so"), Some(&exe_dir), lazy_cwd),
+            SelectedOrtDylib::UnlocatedBareSoname(PathBuf::from("libort.so")),
+            "bare soname missing from exe_dir must NOT promote cwd file"
+        );
+        assert_eq!(
+            cwd_calls.get(),
+            0,
+            "bare soname resolution must not read current_dir()"
+        );
+        assert_eq!(
+            resolve_ort_dylib_path(PathBuf::from("./libort.so"), Some(&exe_dir), lazy_cwd),
+            SelectedOrtDylib::Path(cwd_dir.join("./libort.so")),
+            "explicit relative path missing from exe_dir resolves against cwd"
+        );
+        assert_eq!(
+            cwd_calls.get(),
+            1,
+            "explicit relative path missing from exe_dir reads current_dir() once"
+        );
+        fs::write(exe_dir.join("libort.so"), b"exe-lib").unwrap();
+        assert_eq!(
+            resolve_ort_dylib_path(PathBuf::from("libort.so"), Some(&exe_dir), lazy_cwd),
+            SelectedOrtDylib::Path(exe_dir.join("libort.so")),
+            "existing executable-relative dylib must win over cwd-relative dylib"
+        );
+        assert_eq!(
+            resolve_ort_dylib_path(PathBuf::from("./libort.so"), Some(&exe_dir), lazy_cwd),
+            SelectedOrtDylib::Path(exe_dir.join("./libort.so")),
+            "existing executable-relative dylib must win for explicit ./ paths too"
+        );
+        assert_eq!(
+            cwd_calls.get(),
+            1,
+            "exe_dir hit must not read current_dir()"
+        );
+
+        // 2. Post-init disk drift (same-size preserved-mtime) is rejected and PERMANENTLY
+        //    poisons the tracker even if the original bytes are restored on the same inode.
+        let dylib = dir.path().join("libonnxruntime.so");
+        fs::write(&dylib, b"ORT-RUNTIME-V1").unwrap();
+        let orig_mtime = fs::metadata(&dylib).unwrap().modified().unwrap();
+
+        #[cfg(target_os = "linux")]
+        let ok_resident = |path: &Path, _: FileDevIno, recorded: Option<&[u8]>| {
+            Ok(recorded
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| path.as_os_str().as_encoded_bytes().to_vec()))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let ok_resident = |_: &Path| Ok(());
+
+        let mut tracker = ResidentOrtTracker::new();
+        tracker
+            .ensure_unpoisoned()
+            .expect("unloaded tracker must not block");
+        let init_digest = tracker
+            .init_or_verify(&dylib, |_| Ok(()), ok_resident)
+            .unwrap();
+        tracker
+            .ensure_unpoisoned()
+            .expect("healthy loaded tracker must permit warm session reuse");
+        assert_eq!(
+            tracker
+                .init_or_verify(
+                    &dylib,
+                    |_| unreachable!("must not reload after init"),
+                    ok_resident,
+                )
+                .unwrap(),
+            init_digest
+        );
+        let init_obs = observe_ort_file(&dylib).unwrap();
+        tracker
+            .verify_observation(&dylib, &init_obs, ok_resident)
+            .unwrap();
+
+        fs::write(&dylib, b"ORT-RUNTIME-V2").unwrap();
+        fs::File::open(&dylib)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        let err = tracker
+            .init_or_verify(&dylib, |_| Ok(()), ok_resident)
+            .expect_err("disk drift after ORT init must be rejected until restart");
+        assert!(err.to_string().contains("changed on disk"), "{err:#}");
+        assert!(err.to_string().contains("restart"), "{err:#}");
+        let poison_err = tracker
+            .ensure_unpoisoned()
+            .expect_err("poisoned tracker must reject warm session reuse until restart");
+        assert!(poison_err.to_string().contains("restart"), "{poison_err:#}");
+
+        // Verify RwLock synchronization between a concurrent write-locked
+        // poison transition and a racing read-locked run admission.
+        let shared = std::sync::Arc::new(std::sync::RwLock::new(ResidentOrtTracker::new()));
+        let mut init_guard = shared.write().unwrap();
+        let dylib_sync = dir.path().join("libonnxruntime_sync.so");
+        fs::write(&dylib_sync, b"ORT-SYNC-V1").unwrap();
+        let sync_mtime = fs::metadata(&dylib_sync).unwrap().modified().unwrap();
+        #[cfg(target_os = "linux")]
+        let ok_sync = |p: &Path, _: FileDevIno, _: Option<&[u8]>| {
+            Ok(p.as_os_str().as_encoded_bytes().to_vec())
+        };
+        #[cfg(not(target_os = "linux"))]
+        let ok_sync = |_: &Path| Ok(());
+        init_guard
+            .init_or_verify(&dylib_sync, |_| Ok(()), ok_sync)
+            .unwrap();
+        drop(init_guard);
+
+        let write_guard = shared.write().unwrap();
+        let reader_shared = std::sync::Arc::clone(&shared);
+        let reader = std::thread::spawn(move || {
+            let guard = reader_shared.read().unwrap();
+            guard.ensure_unpoisoned()
+        });
+        // Poison while holding the write lock; the waiting reader must observe
+        // the poisoned state once the write lock releases, never slipping past.
+        fs::write(&dylib_sync, b"ORT-SYNC-V2").unwrap();
+        fs::File::open(&dylib_sync)
+            .unwrap()
+            .set_modified(sync_mtime)
+            .unwrap();
+        let mut write_guard = write_guard;
+        let _ = write_guard.init_or_verify(&dylib_sync, |_| Ok(()), ok_sync);
+        drop(write_guard);
+        let racing_err = reader
+            .join()
+            .unwrap()
+            .expect_err("racing run admission must see poison transition");
+        assert!(racing_err.to_string().contains("restart"), "{racing_err:#}");
+
+        // Cancellation/deadline-aware read-guard admission must fail promptly
+        // when a deadline expires while waiting on a write lock (and must also
+        // refuse an already-expired control before entering inference).
+        #[cfg(target_os = "linux")]
+        {
+            let held_lock = std::sync::RwLock::new(ResidentOrtTracker::new());
+            let _held_write = held_lock.write().unwrap();
+            let short_deadline = codesage_protocol::work::WorkControl::new(Some(
+                std::time::Instant::now() + Duration::from_millis(20),
+            ));
+            let started = std::time::Instant::now();
+            let err = acquire_run_guard_from(&held_lock, Some(&short_deadline))
+                .err()
+                .expect("expired deadline while waiting on write lock must stop");
+            assert_eq!(
+                err.downcast_ref::<codesage_protocol::work::WorkStopped>()
+                    .map(|s| s.reason),
+                Some(codesage_protocol::work::StopReason::DeadlineExceeded),
+                "{err:#}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "deadline stop took too long: {:?}",
+                started.elapsed()
+            );
+            drop(_held_write);
+            let expired_err = acquire_run_guard_from(&held_lock, Some(&short_deadline))
+                .err()
+                .expect("already-expired deadline must be rejected even when uncontended");
+            assert_eq!(
+                expired_err
+                    .downcast_ref::<codesage_protocol::work::WorkStopped>()
+                    .map(|s| s.reason),
+                Some(codesage_protocol::work::StopReason::DeadlineExceeded),
+                "{expired_err:#}"
+            );
+
+            // Cold model loads acquiring the write lock must also honor
+            // WorkControl cancellation/deadline while an inference read guard is held.
+            let _held_read = held_lock.read().unwrap();
+            let write_deadline = codesage_protocol::work::WorkControl::new(Some(
+                std::time::Instant::now() + Duration::from_millis(20),
+            ));
+            let write_started = std::time::Instant::now();
+            let write_err = acquire_write_guard_from(&held_lock, Some(&write_deadline))
+                .err()
+                .expect("expired deadline while waiting on read guard must stop");
+            assert_eq!(
+                write_err
+                    .downcast_ref::<codesage_protocol::work::WorkStopped>()
+                    .map(|s| s.reason),
+                Some(codesage_protocol::work::StopReason::DeadlineExceeded),
+                "{write_err:#}"
+            );
+            assert!(
+                write_started.elapsed() < Duration::from_secs(2),
+                "write-lock deadline stop took too long: {:?}",
+                write_started.elapsed()
+            );
+
+            // A detected post-init observation failure under an expired
+            // WorkControl while a read guard is held must STILL publish poison
+            // wait-free (without blocking), blocking subsequent warm pooled runs.
+            let gate = ResidentOrtGate::new();
+            let dylib_gate = dir.path().join("libonnxruntime_gate.so");
+            fs::write(&dylib_gate, b"ORT-GATE-V1").unwrap();
+            // Pre-init observation failure must stay retryable (must not poison).
+            let pre_err = anyhow::anyhow!("transient pre-init read error");
+            assert!(
+                gate.verify_artifact(&dylib_gate, Err(&pre_err), None, ok_sync)
+                    .is_err()
+            );
+            gate.init_or_verify(&dylib_gate, None, |_| Ok(()), ok_sync)
+                .expect("pre-init failure must not poison subsequent init");
+
+            let active_reader = gate.acquire_run_guard(None).unwrap();
+            let expired_ctrl = codesage_protocol::work::WorkControl::new(Some(
+                std::time::Instant::now() - Duration::from_millis(1),
+            ));
+            let io_err = anyhow::anyhow!("simulated read failure on resident dylib");
+            let started_pub = std::time::Instant::now();
+            let pub_err = gate
+                .verify_artifact(&dylib_gate, Err(&io_err), Some(&expired_ctrl), ok_sync)
+                .expect_err("post-init observation failure must error");
+            assert!(pub_err.to_string().contains("restart"), "{pub_err:#}");
+            assert!(
+                started_pub.elapsed() < Duration::from_secs(1),
+                "poison publication must not block on held read guard"
+            );
+            drop(active_reader);
+            let warm_err = gate.acquire_run_guard(None).err().expect(
+                "warm pooled session must be refused after cancelled failure published poison",
+            );
+            assert!(warm_err.to_string().contains("restart"), "{warm_err:#}");
+
+            // Drift detected under `Ok(obs)` while a read guard is held must
+            // also publish poison immediately without blocking on the reader.
+            let gate2 = ResidentOrtGate::new();
+            let dylib_gate2 = dir.path().join("libonnxruntime_gate2.so");
+            fs::write(&dylib_gate2, b"ORT-GATE2-V1").unwrap();
+            gate2
+                .init_or_verify(&dylib_gate2, None, |_| Ok(()), ok_sync)
+                .unwrap();
+            let active_reader2 = gate2.acquire_run_guard(None).unwrap();
+            fs::write(&dylib_gate2, b"ORT-GATE2-V2").unwrap();
+            let drifted_obs = observe_ort_file(&dylib_gate2).unwrap();
+            let drift_err = gate2
+                .verify_artifact(&dylib_gate2, Ok(&drifted_obs), Some(&expired_ctrl), ok_sync)
+                .expect_err("drifted observation must poison immediately");
+            assert!(drift_err.to_string().contains("restart"), "{drift_err:#}");
+            drop(active_reader2);
+            let warm_err2 = gate2
+                .acquire_run_guard(None)
+                .err()
+                .expect("warm pooled session must be refused after drift poison");
+            assert!(warm_err2.to_string().contains("restart"), "{warm_err2:#}");
+
+            // Drift detected under `Ok(obs)` while a concurrent WRITER holds
+            // the tracker write lock and the caller's WorkControl is already
+            // expired must STILL compare lock-free against the immutable loaded
+            // identity and publish poison via single CAS even when a retargeted
+            // symlink is restored to an untouched target (identical inode,
+            // digest, size, mtime, AND ctime).
+            let gate3 = ResidentOrtGate::new();
+            let target_v1 = dir.path().join("libonnxruntime_gate3_v1.so");
+            let target_v2 = dir.path().join("libonnxruntime_gate3_v2.so");
+            let link_gate3 = dir.path().join("libonnxruntime_gate3_link.so");
+            let link_tmp = dir.path().join("libonnxruntime_gate3_link.tmp");
+            fs::write(&target_v1, b"ORT-GATE3-V1").unwrap();
+            fs::write(&target_v2, b"ORT-GATE3-V2").unwrap();
+            std::os::unix::fs::symlink(&target_v1, &link_gate3).unwrap();
+            let orig_obs3 = observe_ort_file(&link_gate3).unwrap();
+            gate3
+                .init_or_verify(&link_gate3, None, |_| Ok(()), ok_sync)
+                .unwrap();
+            let active_writer = gate3.tracker.write().unwrap();
+            std::os::unix::fs::symlink(&target_v2, &link_tmp).unwrap();
+            fs::rename(&link_tmp, &link_gate3).unwrap();
+            let drifted_obs3 = observe_ort_file(&link_gate3).unwrap();
+            // Restore symlink to the untouched original target before submitting
+            // the captured drift so a buggy verifier that rereads disk would see
+            // identical inode, digest, size, mtime, and ctime.
+            std::os::unix::fs::symlink(&target_v1, &link_tmp).unwrap();
+            fs::rename(&link_tmp, &link_gate3).unwrap();
+            let restored_obs3 = observe_ort_file(&link_gate3).unwrap();
+            assert_eq!(restored_obs3.dev_ino, orig_obs3.dev_ino);
+            assert_eq!(restored_obs3.digest, orig_obs3.digest);
+            assert!(
+                restored_obs3.snapshot.matches(&orig_obs3.snapshot),
+                "restored symlink must match original size, mtime, and ctime"
+            );
+            let started_w = std::time::Instant::now();
+            let drift_err3 = gate3
+                .verify_artifact(&link_gate3, Ok(&drifted_obs3), Some(&expired_ctrl), ok_sync)
+                .expect_err("drifted observation under held writer must poison lock-free");
+            assert!(drift_err3.to_string().contains("restart"), "{drift_err3:#}");
+            assert!(
+                started_w.elapsed() < Duration::from_secs(1),
+                "lock-free drift comparison must not block on held writer"
+            );
+            // Second concurrent poison publication must be wait-free and preserve
+            // the first publisher's record atomically.
+            gate3.publish_poison(link_gate3.clone(), "secondary-reason".to_string());
+            let (_, first_reason) = gate3
+                .poison
+                .get()
+                .expect("poison must be atomically visible");
+            assert_ne!(first_reason, "secondary-reason");
+            drop(active_writer);
+            let warm_err3 = gate3
+                .acquire_run_guard(None)
+                .err()
+                .expect("warm inference must stay refused even after restoring the symlink");
+            assert!(warm_err3.to_string().contains("restart"), "{warm_err3:#}");
+            let reinit_err3 = gate3
+                .init_or_verify(&link_gate3, None, |_| Ok(()), ok_sync)
+                .expect_err("subsequent init_or_verify must also observe published poison");
+            assert!(
+                reinit_err3.to_string().contains("restart"),
+                "{reinit_err3:#}"
+            );
+        }
+
+        // Restore exact original bytes + mtime onto the SAME inode: tracker MUST remain poisoned!
+        fs::write(&dylib, b"ORT-RUNTIME-V1").unwrap();
+        fs::File::open(&dylib)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        let restored_obs = observe_ort_file(&dylib).unwrap();
+        assert_eq!(restored_obs.digest, init_obs.digest);
+        let still_poisoned_init = tracker
+            .init_or_verify(&dylib, |_| unreachable!(), ok_resident)
+            .expect_err("restoring original bytes on original inode must NOT unpoison tracker");
+        assert!(
+            still_poisoned_init
+                .to_string()
+                .contains("failed resident verification"),
+            "{still_poisoned_init:#}"
+        );
+        let still_poisoned_verify = tracker
+            .verify_observation(&dylib, &restored_obs, ok_resident)
+            .expect_err("verify_observation must stay permanently poisoned until restart");
+        assert!(
+            still_poisoned_verify
+                .to_string()
+                .contains("failed resident verification"),
+            "{still_poisoned_verify:#}"
+        );
+
+        // 2b. Byte-identical atomic-rename replacement (same SHA-256, different inode) must
+        //     fail post-commit session verification and permanently poison the tracker.
+        #[cfg(target_os = "linux")]
+        {
+            let tok_path = dir.path().join("tokenizer.json");
+            let onnx_path = dir.path().join("model.onnx");
+            let renamed_dylib = dir.path().join("libonnxruntime-rename.so");
+            let replacement_tmp = dir.path().join("libonnxruntime-rename.so.new");
+            fs::write(&tok_path, TEST_WORD_TOKENIZER_JSON).unwrap();
+            fs::write(&onnx_path, tiny_onnx_bytes(4, false, None)).unwrap();
+            fs::write(&renamed_dylib, b"ORT-BYTE-IDENTICAL").unwrap();
+            fs::write(&replacement_tmp, b"ORT-BYTE-IDENTICAL").unwrap();
+
+            let mut rename_tracker = ResidentOrtTracker::new();
+            rename_tracker
+                .init_or_verify(&renamed_dylib, |_| Ok(()), ok_resident)
+                .unwrap();
+            let mut resolve = |_req: ArtifactResolution<'_>| -> Result<ModelArtifacts> {
+                Ok(ModelArtifacts {
+                    tokenizer: tok_path.clone(),
+                    onnx: onnx_path.clone(),
+                    onnx_data: None,
+                    ort_runtime: Some(renamed_dylib.clone()),
+                })
+            };
+            let load_err = load_onnx_session_with_wiring(
+                "sentence-transformers/all-MiniLM-L6-v2",
+                "cpu",
+                SessionWiring {
+                    same_as_requested_arena: false,
+                    register_execution_providers: false,
+                    enforce_platform_gates: false,
+                    verify_pin_digests: false,
+                },
+                &mut resolve,
+                None::<(fn() -> Result<()>, bool)>,
+                &mut |path, obs| match obs {
+                    Ok(o) => rename_tracker.verify_observation(path, o, ok_resident),
+                    Err(e) => rename_tracker.record_observation_failure(path, e),
+                },
+                &mut |_| {
+                    // Replace with byte-identical file on a brand new inode right before commit!
+                    fs::rename(&replacement_tmp, &renamed_dylib).unwrap();
+                },
+            )
+            .err()
+            .expect("byte-identical inode replacement during session load must be rejected");
+            assert!(load_err.to_string().contains("inode"), "{load_err:#}");
+            assert!(
+                rename_tracker
+                    .init_or_verify(&renamed_dylib, |_| unreachable!(), ok_resident)
+                    .is_err(),
+                "inode replacement during session load must poison tracker permanently"
+            );
+
+            // 2c. Mid-session unlink before post-commit check must also permanently poison tracker.
+            let unlinked_dylib = dir.path().join("libonnxruntime-midunlink.so");
+            let unlinked_backup = dir.path().join("libonnxruntime-midunlink.so.bak");
+            fs::write(&unlinked_dylib, b"ORT-MID-UNLINK").unwrap();
+            fs::hard_link(&unlinked_dylib, &unlinked_backup).unwrap();
+            let mut unlink_session_tracker = ResidentOrtTracker::new();
+            unlink_session_tracker
+                .init_or_verify(&unlinked_dylib, |_| Ok(()), ok_resident)
+                .unwrap();
+            let mut resolve_unlinked = |_req: ArtifactResolution<'_>| -> Result<ModelArtifacts> {
+                Ok(ModelArtifacts {
+                    tokenizer: tok_path.clone(),
+                    onnx: onnx_path.clone(),
+                    onnx_data: None,
+                    ort_runtime: Some(unlinked_dylib.clone()),
+                })
+            };
+            let _ = load_onnx_session_with_wiring(
+                "sentence-transformers/all-MiniLM-L6-v2",
+                "cpu",
+                SessionWiring {
+                    same_as_requested_arena: false,
+                    register_execution_providers: false,
+                    enforce_platform_gates: false,
+                    verify_pin_digests: false,
+                },
+                &mut resolve_unlinked,
+                None::<(fn() -> Result<()>, bool)>,
+                &mut |path, obs| match obs {
+                    Ok(o) => unlink_session_tracker.verify_observation(path, o, ok_resident),
+                    Err(e) => unlink_session_tracker.record_observation_failure(path, e),
+                },
+                &mut |_| {
+                    fs::remove_file(&unlinked_dylib).unwrap();
+                },
+            )
+            .err()
+            .expect("unlinking ORT runtime during session load must fail");
+            // Even restoring the exact original hardlink inode must remain rejected!
+            fs::hard_link(&unlinked_backup, &unlinked_dylib).unwrap();
+            let post_unlink_err = unlink_session_tracker
+                .init_or_verify(&unlinked_dylib, |_| unreachable!(), ok_resident)
+                .expect_err("mid-session unlink must permanently poison tracker");
+            assert!(
+                post_unlink_err
+                    .to_string()
+                    .contains("failed resident verification"),
+                "{post_unlink_err:#}"
+            );
+
+            // 2d. Mid-session same-inode overwrite-and-restore (identical bytes, inode, and mtime)
+            //     must be caught via ctime change and permanently poison the tracker.
+            let bounced_dylib = dir.path().join("libonnxruntime-session-bounce.so");
+            fs::write(&bounced_dylib, b"ORT-SESSION-BOUNCE-V1").unwrap();
+            let bounced_mtime = fs::metadata(&bounced_dylib).unwrap().modified().unwrap();
+            let mut bounce_session_tracker = ResidentOrtTracker::new();
+            bounce_session_tracker
+                .init_or_verify(&bounced_dylib, |_| Ok(()), ok_resident)
+                .unwrap();
+            let mut resolve_bounced = |_req: ArtifactResolution<'_>| -> Result<ModelArtifacts> {
+                Ok(ModelArtifacts {
+                    tokenizer: tok_path.clone(),
+                    onnx: onnx_path.clone(),
+                    onnx_data: None,
+                    ort_runtime: Some(bounced_dylib.clone()),
+                })
+            };
+            let bounce_session_err = load_onnx_session_with_wiring(
+                "sentence-transformers/all-MiniLM-L6-v2",
+                "cpu",
+                SessionWiring {
+                    same_as_requested_arena: false,
+                    register_execution_providers: false,
+                    enforce_platform_gates: false,
+                    verify_pin_digests: false,
+                },
+                &mut resolve_bounced,
+                None::<(fn() -> Result<()>, bool)>,
+                &mut |path, obs| match obs {
+                    Ok(o) => bounce_session_tracker.verify_observation(path, o, ok_resident),
+                    Err(e) => bounce_session_tracker.record_observation_failure(path, e),
+                },
+                &mut |_| {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    fs::write(&bounced_dylib, b"ORT-SESSION-BOUNCE-V2").unwrap();
+                    fs::write(&bounced_dylib, b"ORT-SESSION-BOUNCE-V1").unwrap();
+                    fs::File::open(&bounced_dylib)
+                        .unwrap()
+                        .set_modified(bounced_mtime)
+                        .unwrap();
+                },
+            )
+            .err()
+            .expect(
+                "same-inode overwrite-and-restore during session commit must be rejected via ctime",
+            );
+            assert!(
+                bounce_session_err.to_string().contains("changed metadata"),
+                "{bounce_session_err:#}"
+            );
+            assert!(
+                bounce_session_tracker
+                    .init_or_verify(&bounced_dylib, |_| unreachable!(), ok_resident)
+                    .is_err(),
+                "mid-session ctime change must permanently poison tracker"
+            );
+
+            // 2e. Failed session commit (corrupt ONNX bytes) must STILL run post-commit
+            //     runtime verification and permanently poison the tracker if the runtime
+            //     symlink was unlinked during the failed commit, even if restored afterward.
+            let bad_onnx_path = dir.path().join("corrupt.onnx");
+            // Valid protobuf header with unsupported opset/empty graph so inspection passes
+            // but ORT commit fails.
+            fs::write(&bad_onnx_path, b"\x08\x07").unwrap();
+            let fail_target = dir.path().join("libonnxruntime-fail-target.so");
+            let fail_symlink = dir.path().join("libonnxruntime-fail-link.so");
+            fs::write(&fail_target, b"ORT-FAIL-COMMIT").unwrap();
+            std::os::unix::fs::symlink(&fail_target, &fail_symlink).unwrap();
+            let mut fail_commit_tracker = ResidentOrtTracker::new();
+            fail_commit_tracker
+                .init_or_verify(&fail_symlink, |_| Ok(()), ok_resident)
+                .unwrap();
+            let mut resolve_bad_onnx = |_req: ArtifactResolution<'_>| -> Result<ModelArtifacts> {
+                Ok(ModelArtifacts {
+                    tokenizer: tok_path.clone(),
+                    onnx: bad_onnx_path.clone(),
+                    onnx_data: None,
+                    ort_runtime: Some(fail_symlink.clone()),
+                })
+            };
+            let fail_commit_err = load_onnx_session_with_wiring(
+                "sentence-transformers/all-MiniLM-L6-v2",
+                "cpu",
+                SessionWiring {
+                    same_as_requested_arena: false,
+                    register_execution_providers: false,
+                    enforce_platform_gates: false,
+                    verify_pin_digests: false,
+                },
+                &mut resolve_bad_onnx,
+                None::<(fn() -> Result<()>, bool)>,
+                &mut |path, obs| match obs {
+                    Ok(o) => fail_commit_tracker.verify_observation(path, o, ok_resident),
+                    Err(e) => fail_commit_tracker.record_observation_failure(path, e),
+                },
+                &mut |_| {
+                    fs::remove_file(&fail_symlink).unwrap();
+                },
+            )
+            .err()
+            .expect("failed session commit with unlinked ORT symlink must fail");
+            assert!(
+                fail_commit_err
+                    .to_string()
+                    .contains("reading ONNX Runtime shared library"),
+                "failed commit must still run post-commit ORT observation, got: {fail_commit_err:#}"
+            );
+            std::os::unix::fs::symlink(&fail_target, &fail_symlink).unwrap();
+            let post_restore_err = fail_commit_tracker
+                .init_or_verify(&fail_symlink, |_| unreachable!(), ok_resident)
+                .expect_err(
+                    "restoring symlink after failed-commit drift must NOT unpoison tracker",
+                );
+            assert!(
+                post_restore_err
+                    .to_string()
+                    .contains("failed resident verification"),
+                "{post_restore_err:#}"
+            );
+
+            // 2f. CUDA-check failure with CPU fallback enabled must verify ORT BEFORE
+            //     invoking portable fallback resolution, so unlinking the ORT symlink
+            //     during `cuda_check` and restoring it inside fallback resolution cannot
+            //     escape poisoning.
+            let cuda_target = dir.path().join("libonnxruntime-cuda-check-target.so");
+            let cuda_symlink = dir.path().join("libonnxruntime-cuda-check-link.so");
+            fs::write(&cuda_target, b"ORT-CUDA-CHECK").unwrap();
+            std::os::unix::fs::symlink(&cuda_target, &cuda_symlink).unwrap();
+            let mut cuda_check_tracker = ResidentOrtTracker::new();
+            cuda_check_tracker
+                .init_or_verify(&cuda_symlink, |_| Ok(()), ok_resident)
+                .unwrap();
+            let fallback_resolve_calls = std::cell::Cell::new(0usize);
+            let mut resolve_cuda_fallback =
+                |req: ArtifactResolution<'_>| -> Result<ModelArtifacts> {
+                    if req.graph == ONNX_ARTIFACT && fallback_resolve_calls.get() > 0 {
+                        // Would have restored the symlink if fallback were entered!
+                        let _ = std::os::unix::fs::symlink(&cuda_target, &cuda_symlink);
+                    }
+                    fallback_resolve_calls.set(fallback_resolve_calls.get() + 1);
+                    Ok(ModelArtifacts {
+                        tokenizer: tok_path.clone(),
+                        onnx: onnx_path.clone(),
+                        onnx_data: None,
+                        ort_runtime: Some(cuda_symlink.clone()),
+                    })
+                };
+            let cuda_symlink_for_check = cuda_symlink.clone();
+            let cuda_check_err = load_onnx_session_with_wiring(
+                "sentence-transformers/all-MiniLM-L6-v2",
+                "cuda",
+                SessionWiring {
+                    same_as_requested_arena: false,
+                    register_execution_providers: false,
+                    enforce_platform_gates: false,
+                    verify_pin_digests: false,
+                },
+                &mut resolve_cuda_fallback,
+                Some((
+                    move || {
+                        fs::remove_file(&cuda_symlink_for_check).unwrap();
+                        anyhow::bail!("simulated missing CUDA libraries")
+                    },
+                    true,
+                )),
+                &mut |path, obs| match obs {
+                    Ok(o) => cuda_check_tracker.verify_observation(path, o, ok_resident),
+                    Err(e) => cuda_check_tracker.record_observation_failure(path, e),
+                },
+                &mut |_| {},
+            )
+            .err()
+            .expect("drift during cuda_check must fail before entering CPU fallback");
+            assert!(
+                cuda_check_err
+                    .to_string()
+                    .contains("reading ONNX Runtime shared library"),
+                "expected post-cuda_check ORT observation error, got: {cuda_check_err:#}"
+            );
+            assert_eq!(
+                fallback_resolve_calls.get(),
+                1,
+                "portable CPU fallback must never start after post-cuda_check ORT drift"
+            );
+            let _ = std::os::unix::fs::symlink(&cuda_target, &cuda_symlink);
+            assert!(
+                cuda_check_tracker
+                    .init_or_verify(&cuda_symlink, |_| unreachable!(), ok_resident)
+                    .is_err(),
+                "post-cuda_check ORT drift must permanently poison tracker"
+            );
+        }
+
+        // 3. Mid-init content swap poisons the tracker permanently.
+        let dylib2 = dir.path().join("libonnxruntime2.so");
+        fs::write(&dylib2, b"ORT-INIT-A").unwrap();
+        let mut mid_tracker = ResidentOrtTracker::new();
+        let mid_err = mid_tracker
+            .init_or_verify(
+                &dylib2,
+                |p| {
+                    fs::write(p, b"ORT-INIT-B")?;
+                    Ok(())
+                },
+                ok_resident,
+            )
+            .expect_err("mid-init runtime change must fail");
+        assert!(
+            mid_err.to_string().contains("failed resident verification"),
+            "{mid_err:#}"
+        );
+        let follow_err = mid_tracker
+            .init_or_verify(&dylib2, |_| Ok(()), ok_resident)
+            .expect_err("poisoned mid-init tracker must stay failed until restart");
+        assert!(
+            follow_err
+                .to_string()
+                .contains("failed resident verification"),
+            "{follow_err:#}"
+        );
+
+        // 3b. Same-inode overwrite-and-restore (restoring identical bytes and mtime)
+        //     during init MUST still fail via ctime change and poison the tracker.
+        #[cfg(unix)]
+        {
+            let dylib_bounce = dir.path().join("libonnxruntime-bounce.so");
+            fs::write(&dylib_bounce, b"ORT-BOUNCE-V1").unwrap();
+            let bounce_mtime = fs::metadata(&dylib_bounce).unwrap().modified().unwrap();
+            let mut bounce_tracker = ResidentOrtTracker::new();
+            let bounce_err = bounce_tracker
+                .init_or_verify(
+                    &dylib_bounce,
+                    |p| {
+                        // Sleep briefly so kernel coarse/fine ctime advances on overwrite + restore.
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        fs::write(p, b"ORT-BOUNCE-V2")?;
+                        fs::write(p, b"ORT-BOUNCE-V1")?;
+                        fs::File::open(p)?.set_modified(bounce_mtime)?;
+                        Ok(())
+                    },
+                    ok_resident,
+                )
+                .expect_err("same-inode overwrite-and-restore during init must fail via ctime");
+            assert!(
+                bounce_err.to_string().contains("changed metadata"),
+                "{bounce_err:#}"
+            );
+            assert!(
+                bounce_tracker
+                    .init_or_verify(&dylib_bounce, |_| unreachable!(), ok_resident)
+                    .is_err(),
+                "ctime drift during init must leave tracker poisoned"
+            );
+        }
+
+        // 4. Failed post-load read (e.g. file unlinked after load succeeds) must ALSO poison
+        //    the tracker so recreating the file later cannot record a replacement digest.
+        let dylib3 = dir.path().join("libonnxruntime3.so");
+        fs::write(&dylib3, b"ORT-UNLINK-A").unwrap();
+        let mut unlink_tracker = ResidentOrtTracker::new();
+        let unlink_err = unlink_tracker
+            .init_or_verify(
+                &dylib3,
+                |p| {
+                    fs::remove_file(p)?;
+                    Ok(())
+                },
+                ok_resident,
+            )
+            .expect_err("post-load missing file must fail");
+        assert!(
+            unlink_err
+                .to_string()
+                .contains("failed resident verification"),
+            "{unlink_err:#}"
+        );
+        fs::write(&dylib3, b"ORT-REPLACEMENT-B").unwrap();
+        let retry_err = unlink_tracker
+            .init_or_verify(
+                &dylib3,
+                |_| unreachable!("poisoned tracker must never retry load"),
+                ok_resident,
+            )
+            .expect_err("poisoned tracker must reject retries even after file is recreated");
+        assert!(
+            retry_err
+                .to_string()
+                .contains("failed resident verification"),
+            "{retry_err:#}"
+        );
+
+        // 5. Resident mapping mismatch (another ORT already loaded) must poison the tracker.
+        let dylib4 = dir.path().join("libonnxruntime4.so");
+        fs::write(&dylib4, b"ORT-PRELOADED").unwrap();
+        let mut preloaded_tracker = ResidentOrtTracker::new();
+        #[cfg(target_os = "linux")]
+        let mismatch_resident = |_: &Path, _: FileDevIno, _: Option<&[u8]>| -> Result<Vec<u8>> {
+            anyhow::bail!("resident ORT belongs to another library")
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mismatch_resident = |_: &Path| anyhow::bail!("resident ORT belongs to another library");
+        let preload_err = preloaded_tracker
+            .init_or_verify(&dylib4, |_| Ok(()), mismatch_resident)
+            .expect_err("resident library mismatch must fail");
+        assert!(
+            preload_err.to_string().contains("another library"),
+            "{preload_err:#}"
+        );
+        assert!(
+            preloaded_tracker
+                .init_or_verify(&dylib4, |_| unreachable!(), ok_resident)
+                .is_err(),
+            "resident mismatch must leave tracker poisoned"
+        );
+
+        // 6. On Linux, verify raw-byte /proc/self/maps VMA matching directly (using 32-bit-safe
+        //    address literals), including unrelated non-UTF-8 path lines, trailing whitespace,
+        //    procfs newline escaping (\012), live filenames literally ending in " (deleted)",
+        //    tracked post-init resident pathnames, and preloaded hardlink/unlinked conflicts.
+        #[cfg(target_os = "linux")]
+        {
+            let mut maps = Vec::new();
+            maps.extend_from_slice(
+                b"10000000-10000fff r--p 00000000 08:30 1 /tmp/non-utf8-\xff-lib.so\n",
+            );
+            maps.extend_from_slice(
+                b"10001000-10005000 r--p 00000000 08:30 12345 /opt/ort/libonnxruntime.so.1.24.4\n",
+            );
+            maps.extend_from_slice(
+                b"10006000-1000a000 r--p 00000000 08:30 99999 /opt/other/libonnxruntime.so (deleted)\n",
+            );
+            maps.extend_from_slice(
+                b"1000b000-1000f000 r--p 00000000 08:30 77777 /tmp/live-ort.so (deleted)\n",
+            );
+            maps.extend_from_slice(
+                b"10010000-10014000 r--p 00000000 08:30 77778 /tmp/live-ort.so (deleted) (deleted)\n",
+            );
+            maps.extend_from_slice(
+                b"10015000-10019000 r--p 00000000 08:30 88881 /tmp/space-ort.so \n",
+            );
+            maps.extend_from_slice(
+                b"1001a000-1001e000 r--p 00000000 08:30 88882 /tmp/nl\\012ort.so\n",
+            );
+            let ok_id = FileDevIno {
+                major: 0x08,
+                minor: 0x30,
+                ino: 12345,
+            };
+            let recorded_ok = verify_mapped_addr_matches_inode(
+                &maps,
+                0x1000_2000,
+                ok_id,
+                Path::new("/opt/ort/libonnxruntime.so.1.24.4"),
+                None,
+            )
+            .unwrap();
+            assert_eq!(recorded_ok, b"/opt/ort/libonnxruntime.so.1.24.4");
+            verify_mapped_addr_matches_inode(
+                &maps,
+                0x1000_2000,
+                ok_id,
+                Path::new("/opt/ort/libonnxruntime.so.1.24.4"),
+                Some(&recorded_ok),
+            )
+            .unwrap();
+
+            let wrong_ino = FileDevIno {
+                major: 0x08,
+                minor: 0x30,
+                ino: 54321,
+            };
+            assert!(
+                verify_mapped_addr_matches_inode(
+                    &maps,
+                    0x1000_2000,
+                    wrong_ino,
+                    Path::new("/opt/ort/libonnxruntime.so.1.24.4"),
+                    None,
+                )
+                .is_err()
+            );
+
+            let del_id = FileDevIno {
+                major: 0x08,
+                minor: 0x30,
+                ino: 99999,
+            };
+            let del_err = verify_mapped_addr_matches_inode(
+                &maps,
+                0x1000_7000,
+                del_id,
+                Path::new("/opt/other/libonnxruntime.so"),
+                None,
+            )
+            .expect_err("deleted VMA must be rejected");
+            assert!(
+                del_err.to_string().contains("unlinked on disk"),
+                "{del_err:#}"
+            );
+
+            // Post-init check tracks the resident pathname independently of the configured alias:
+            // unlinking /opt/other/libonnxruntime.so so /proc/self/maps shows "... (deleted)"
+            // fails even if expected_path is a hardlink literally named "... (deleted)".
+            let alias_post_err = verify_mapped_addr_matches_inode(
+                &maps,
+                0x1000_7000,
+                del_id,
+                Path::new("/opt/other/libonnxruntime.so (deleted)"),
+                Some(b"/opt/other/libonnxruntime.so"),
+            )
+            .expect_err("post-init check must reject unlinked resident pathname even against hardlink alias");
+            assert!(
+                alias_post_err.to_string().contains("unlinked on disk"),
+                "{alias_post_err:#}"
+            );
+
+            // Pre-init check rejects:
+            // (a) an already-mapped unlinked inode for the expected path,
+            // (b) an inode already mapped under another pathname (hardlink alias),
+            // (c) the expected inode already mapped at the configured path (cannot attest load-time identity),
+            // (d) a DIFFERENT inode already mapped at the configured path (live or unlinked after replacement).
+            let preloaded_del_err = verify_no_conflicting_preloaded_inode(
+                &maps,
+                del_id,
+                Path::new("/opt/other/libonnxruntime.so"),
+            )
+            .expect_err("preloaded unlinked inode must be rejected before load");
+            assert!(
+                preloaded_del_err
+                    .to_string()
+                    .contains("already mapped as unlinked"),
+                "{preloaded_del_err:#}"
+            );
+            let preloaded_same_err = verify_no_conflicting_preloaded_inode(
+                &maps,
+                ok_id,
+                Path::new("/opt/ort/libonnxruntime.so.1.24.4"),
+            )
+            .expect_err("preloaded runtime at configured path must be rejected before load");
+            assert!(
+                preloaded_same_err
+                    .to_string()
+                    .contains("already mapped in /proc/self/maps before initialization"),
+                "{preloaded_same_err:#}"
+            );
+            let preloaded_alias_err = verify_no_conflicting_preloaded_inode(
+                &maps,
+                ok_id,
+                Path::new("/opt/ort/libonnxruntime.so.1.24.4 (deleted)"),
+            )
+            .expect_err("preloaded inode under another pathname must be rejected before load");
+            assert!(
+                preloaded_alias_err
+                    .to_string()
+                    .contains("under another pathname"),
+                "{preloaded_alias_err:#}"
+            );
+            let replaced_new_id = FileDevIno {
+                major: 0x08,
+                minor: 0x30,
+                ino: 99998,
+            };
+            let preloaded_replaced_deleted_err = verify_no_conflicting_preloaded_inode(
+                &maps,
+                replaced_new_id,
+                Path::new("/opt/other/libonnxruntime.so"),
+            )
+            .expect_err(
+                "different-inode deleted mapping at configured path must be rejected before load",
+            );
+            assert!(
+                preloaded_replaced_deleted_err
+                    .to_string()
+                    .contains("different inode"),
+                "{preloaded_replaced_deleted_err:#}"
+            );
+            let preloaded_replaced_live_err = verify_no_conflicting_preloaded_inode(
+                &maps,
+                replaced_new_id,
+                Path::new("/opt/ort/libonnxruntime.so.1.24.4"),
+            )
+            .expect_err(
+                "different-inode live mapping at configured path must be rejected before load",
+            );
+            assert!(
+                preloaded_replaced_live_err
+                    .to_string()
+                    .contains("different inode"),
+                "{preloaded_replaced_live_err:#}"
+            );
+
+            // A live library whose filename literally ends in " (deleted)" must be accepted
+            // on cold load (preflight sees no prior mapping of its path/inode, and post-load
+            // accepts the live "... (deleted)" VMA), while a preloaded mapping at that path
+            // or an unlinked mapping ("... (deleted) (deleted)") must be rejected.
+            let literal_id = FileDevIno {
+                major: 0x08,
+                minor: 0x30,
+                ino: 77777,
+            };
+            let unrelated_maps =
+                b"10000000-10000fff r--p 00000000 08:30 1 /tmp/non-utf8-\xff-lib.so\n";
+            verify_no_conflicting_preloaded_inode(
+                unrelated_maps,
+                literal_id,
+                Path::new("/tmp/live-ort.so (deleted)"),
+            )
+            .expect("preflight must accept cold load of live file literally named '... (deleted)'");
+            let live_literal_maps =
+                b"1000b000-1000f000 r--p 00000000 08:30 77777 /tmp/live-ort.so (deleted)\n";
+            let preloaded_literal_err = verify_no_conflicting_preloaded_inode(
+                live_literal_maps,
+                literal_id,
+                Path::new("/tmp/live-ort.so (deleted)"),
+            )
+            .expect_err(
+                "preflight must reject already-mapped runtime even when filename ends in ' (deleted)'",
+            );
+            assert!(
+                preloaded_literal_err
+                    .to_string()
+                    .contains("already mapped in /proc/self/maps before initialization"),
+                "{preloaded_literal_err:#}"
+            );
+            verify_no_conflicting_preloaded_inode(
+                &maps,
+                literal_id,
+                Path::new("/tmp/live-ort.so (deleted)"),
+            )
+            .expect_err(
+                "preflight must reject when the configured literal '... (deleted)' inode is already mapped",
+            );
+            let recorded_literal = verify_mapped_addr_matches_inode(
+                &maps,
+                0x1000_c000,
+                literal_id,
+                Path::new("/tmp/live-ort.so (deleted)"),
+                None,
+            )
+            .expect("live filename literally ending in ' (deleted)' must not be falsely rejected");
+            assert_eq!(recorded_literal, b"/tmp/live-ort.so (deleted)");
+            let unlinked_literal_id = FileDevIno {
+                major: 0x08,
+                minor: 0x30,
+                ino: 77778,
+            };
+            let unlinked_literal_maps = b"10010000-10014000 r--p 00000000 08:30 77778 /tmp/live-ort.so (deleted) (deleted)\n";
+            let unlinked_literal_preflight_err = verify_no_conflicting_preloaded_inode(
+                unlinked_literal_maps,
+                unlinked_literal_id,
+                Path::new("/tmp/live-ort.so (deleted)"),
+            )
+            .expect_err("preflight must reject unlinked mapping of literal '... (deleted)' file");
+            assert!(
+                unlinked_literal_preflight_err
+                    .to_string()
+                    .contains("already mapped as unlinked"),
+                "{unlinked_literal_preflight_err:#}"
+            );
+
+            // An unrelated live sibling literally named `<configured> (deleted)` with a
+            // different inode on disk must NOT be mistaken for an unlinked old mapping of
+            // `<configured>`, whereas an unlinked mapping (no matching live sibling inode)
+            // is still rejected.
+            let real_ort = dir.path().join("real-ort.so");
+            let real_deleted_sibling = dir.path().join("real-ort.so (deleted)");
+            fs::write(&real_ort, b"REAL-ORT").unwrap();
+            fs::write(&real_deleted_sibling, b"UNRELATED-LIVE-SIBLING").unwrap();
+            let real_ort_id = dev_ino_from_metadata(&fs::metadata(&real_ort).unwrap());
+            let sibling_id = dev_ino_from_metadata(&fs::metadata(&real_deleted_sibling).unwrap());
+            let sibling_maps = format!(
+                "10020000-10024000 r--p 00000000 {:02x}:{:02x} {} {}\n",
+                sibling_id.major,
+                sibling_id.minor,
+                sibling_id.ino,
+                real_deleted_sibling.canonicalize().unwrap().display()
+            );
+            verify_no_conflicting_preloaded_inode(sibling_maps.as_bytes(), real_ort_id, &real_ort)
+                .expect(
+                    "live unrelated sibling literally named '<configured> (deleted)' must not fail preflight",
+                );
+            fs::remove_file(&real_deleted_sibling).unwrap();
+            verify_no_conflicting_preloaded_inode(sibling_maps.as_bytes(), real_ort_id, &real_ort)
+                .expect_err(
+                    "once no live sibling with that inode exists, '<configured> (deleted)' must be rejected as an unlinked mapping",
+                );
+            let unlinked_literal_err = verify_mapped_addr_matches_inode(
+                &maps,
+                0x1001_1000,
+                unlinked_literal_id,
+                Path::new("/tmp/live-ort.so (deleted)"),
+                None,
+            )
+            .expect_err("unlinked file literally ending in ' (deleted)' must be rejected");
+            assert!(
+                unlinked_literal_err
+                    .to_string()
+                    .contains("unlinked on disk"),
+                "{unlinked_literal_err:#}"
+            );
+            let unlinked_literal_post_err = verify_mapped_addr_matches_inode(
+                &maps,
+                0x1001_1000,
+                unlinked_literal_id,
+                Path::new("/tmp/live-ort.so (deleted)"),
+                Some(&recorded_literal),
+            )
+            .expect_err("post-init unlink of literal ' (deleted)' filename must be rejected");
+            assert!(
+                unlinked_literal_post_err
+                    .to_string()
+                    .contains("unlinked on disk"),
+                "{unlinked_literal_post_err:#}"
+            );
+
+            // Trailing spaces in mapped pathnames are preserved, never trimmed.
+            let space_id = FileDevIno {
+                major: 0x08,
+                minor: 0x30,
+                ino: 88881,
+            };
+            let recorded_space = verify_mapped_addr_matches_inode(
+                &maps,
+                0x1001_6000,
+                space_id,
+                Path::new("/tmp/space-ort.so "),
+                None,
+            )
+            .expect("exact trailing-space filename must match");
+            assert_eq!(recorded_space, b"/tmp/space-ort.so ");
+            assert!(
+                verify_mapped_addr_matches_inode(
+                    &maps,
+                    0x1001_6000,
+                    space_id,
+                    Path::new("/tmp/space-ort.so"),
+                    None,
+                )
+                .is_err(),
+                "trailing space must not be stripped during VMA pathname comparison"
+            );
+
+            // Embedded newlines use Linux procfs \012 escaping.
+            let nl_id = FileDevIno {
+                major: 0x08,
+                minor: 0x30,
+                ino: 88882,
+            };
+            let recorded_nl = verify_mapped_addr_matches_inode(
+                &maps,
+                0x1001_b000,
+                nl_id,
+                Path::new("/tmp/nl\nort.so"),
+                None,
+            )
+            .expect("procfs \\012-escaped newline pathname must match raw path with newline");
+            assert_eq!(recorded_nl, b"/tmp/nl\\012ort.so");
+
+            assert!(
+                verify_mapped_addr_matches_inode(
+                    &maps,
+                    0x100f_f000,
+                    ok_id,
+                    Path::new("/opt/ort/libonnxruntime.so.1.24.4"),
+                    None,
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn embedder_fingerprint_stays_bound_to_load_time_digest_after_in_place_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let tok_path = dir.path().join("tokenizer.json");
+        let onnx_path = dir.path().join("model.onnx");
+        fs::write(&tok_path, b"tok-v1").unwrap();
+        fs::write(&onnx_path, tiny_onnx_bytes(2, false, None)).unwrap();
+        let artifacts = ModelArtifacts {
+            tokenizer: tok_path.clone(),
+            onnx: onnx_path.clone(),
+            onnx_data: None,
+            ort_runtime: None,
+        };
+        let embedder = test_support::tiny_embedder(artifacts.clone(), "cpu", "cpu:0", 4);
+        let load_digest = embedder.loaded_artifact_digest().to_string();
+        let cfg = EmbeddingConfig {
+            model: "test-org/bound-digest".into(),
+            device: "cpu".into(),
+            ..EmbeddingConfig::default()
+        };
+        let before = embedder.fingerprint(&cfg).unwrap();
+        assert_eq!(before.artifact_digest(), load_digest);
+
+        // Mutate the on-disk ONNX bytes in place after load; session fingerprint must keep digest A.
+        fs::write(&onnx_path, b"replaced-bytes-after-load").unwrap();
+        let live_digest = crate::fingerprint::model_artifact_digest(&artifacts).unwrap();
+        assert_ne!(live_digest, load_digest);
+        let after = embedder.fingerprint(&cfg).unwrap();
+        assert_eq!(after.artifact_digest(), load_digest);
     }
 }

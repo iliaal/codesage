@@ -341,7 +341,15 @@ fn run_statewatcher_with_admission(
                             DirScan::Files(files) => {
                                 let now = Instant::now();
                                 for rel in files {
-                                    let rel_str = rel.to_string_lossy().to_string();
+                                    let Some(rel_str) =
+                                        codesage_protocol::Handle::normalize_relative_path(&rel)
+                                    else {
+                                        tracing::warn!(
+                                            path = %rel.to_string_lossy().escape_debug(),
+                                            "skipping unsupported path during directory adoption"
+                                        );
+                                        continue;
+                                    };
                                     removed_paths.retain(|p| *p != rel_str);
                                     if let std::collections::hash_map::Entry::Vacant(e) =
                                         pending.entry(rel)
@@ -380,9 +388,15 @@ fn run_statewatcher_with_admission(
                         && !path.exists()
                         && !filter.is_ignored(path, true)
                     {
-                        let rel_str = rel.to_string_lossy().to_string();
-                        if !removed_prefixes.contains(&rel_str) {
-                            removed_prefixes.push(rel_str);
+                        if let Some(rel_str) = removed_prefix_key(&rel) {
+                            if !removed_prefixes.contains(&rel_str) {
+                                removed_prefixes.push(rel_str);
+                            }
+                        } else {
+                            tracing::warn!(
+                                path = %rel.to_string_lossy().escape_debug(),
+                                "routing non-UTF-8 vanished path through bulk reconciliation"
+                            );
                         }
                         bulk_retry_at = Some(
                             bulk_cooldown_until.map_or(Instant::now() + debounce, |until| {
@@ -411,7 +425,31 @@ fn run_statewatcher_with_admission(
                         continue;
                     }
 
-                    let rel_str = rel.to_string_lossy().to_string();
+                    let Some(rel_str) = codesage_protocol::Handle::normalize_relative_path(&rel)
+                    else {
+                        if matches!(event.kind, EventKind::Remove(_)) {
+                            if let Some(raw) = removed_prefix_key(&rel) {
+                                removed_paths.push(raw);
+                            } else {
+                                tracing::warn!(
+                                    path = %rel.to_string_lossy().escape_debug(),
+                                    "routing non-UTF-8 removed source path through bulk reconciliation"
+                                );
+                                bulk_retry_at = Some(
+                                    bulk_cooldown_until
+                                        .map_or(Instant::now() + debounce, |until| {
+                                            until.max(Instant::now() + debounce)
+                                        }),
+                                );
+                            }
+                        } else {
+                            tracing::warn!(
+                                path = %rel.to_string_lossy().escape_debug(),
+                                "skipping unsupported path in watcher event"
+                            );
+                        }
+                        continue;
+                    };
                     if matches!(
                         event.kind,
                         EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
@@ -1117,7 +1155,13 @@ fn reindex_one_with(
     before_parse: impl FnOnce(),
 ) -> WorkOutcome {
     *stale_semantic = None;
-    let rel_str = rel.to_string_lossy().to_string();
+    let Some(rel_str) = codesage_protocol::Handle::normalize_relative_path(rel) else {
+        tracing::warn!(
+            path = %rel.to_string_lossy().escape_debug(),
+            "skipping unsupported path during incremental reindex"
+        );
+        return WorkOutcome::Done;
+    };
 
     let source = match read_indexable_file(&config.project_root, rel) {
         Ok(Some(source)) => source,
@@ -2020,6 +2064,7 @@ fn scan_dir_source_files(
             } else if let Ok(rel) = path.strip_prefix(root)
                 && is_source_file(rel)
                 && !filter.is_ignored(&path, false)
+                && codesage_protocol::Handle::normalize_relative_path(rel).is_some()
             {
                 found.push(rel.to_path_buf());
                 if found.len() >= file_threshold {
@@ -2029,6 +2074,27 @@ fn scan_dir_source_files(
         }
     }
     DirScan::Files(found)
+}
+
+/// Normalize a removed relative path into the slash-delimited prefix used by
+/// [`expand_removed_prefixes`], preserving exact UTF-8 legacy rows and returning
+/// `None` for non-UTF-8 paths so they route through bulk reconciliation instead
+/// of matching unrelated paths containing U+FFFD.
+fn removed_prefix_key(rel: &Path) -> Option<String> {
+    if let Some(normalized) = codesage_protocol::Handle::normalize_relative_path(rel) {
+        return Some(normalized);
+    }
+    legacy_utf8_prefix_from_str(rel.to_str()?, cfg!(windows))
+}
+
+fn legacy_utf8_prefix_from_str(raw: &str, windows_separators: bool) -> Option<String> {
+    let normalized = if windows_separators {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_string()
+    };
+    let trimmed = normalized.trim_end_matches('/');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Resolve indexed descendants. None retains prefixes for retry; a missing DB is
@@ -5726,5 +5792,108 @@ mod tests {
         assert_eq!(canonical_root(&link), std::fs::canonicalize(&real).unwrap());
         let gone = tmp.path().join("gone");
         assert_eq!(canonical_root(&gone), gone);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_and_reindex_one_reject_unsupported_posix_filenames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".codesage")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/good.rs"), "pub fn good() {}\n").unwrap();
+        std::fs::write(root.join("src/a\\b.rs"), "pub fn bad() {}\n").unwrap();
+        let config = test_config(root);
+        let filter = WatchFilter::new(root, &[]).unwrap();
+
+        assert_eq!(
+            scan_dir_source_files(root, &root.join("src"), &filter, BATCH_THRESHOLD),
+            DirScan::Files(vec![PathBuf::from("src/good.rs")])
+        );
+
+        let _db = Database::open(&config.db_path).unwrap();
+        let mut stale = None;
+        assert_eq!(
+            reindex_one(&config, Path::new("src/a\\b.rs"), true, false, &mut stale),
+            WorkOutcome::Done
+        );
+        assert!(stale.is_none());
+        let db = Database::open_existing(&config.db_path).unwrap();
+        assert!(
+            db.all_file_paths().unwrap().is_empty(),
+            "unsupported POSIX filename must never be inserted by reindex_one"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removed_prefix_key_handles_normalized_windows_legacy_and_non_utf8_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        // Supported paths normalize cleanly.
+        assert_eq!(
+            removed_prefix_key(Path::new("./src/sub/")),
+            Some("src/sub".to_string())
+        );
+        // Legacy Unix UTF-8 path with literal backslash retains its exact spelling.
+        assert_eq!(
+            removed_prefix_key(Path::new("src/a\\b")),
+            Some("src/a\\b".to_string())
+        );
+        // Windows separator fallback normalizes backslashes so slash-delimited DB paths match.
+        assert_eq!(
+            legacy_utf8_prefix_from_str("src\\sub\\dir\\", true),
+            Some("src/sub/dir".to_string())
+        );
+
+        // Non-UTF-8 path returns None rather than queuing a lossy U+FFFD prefix.
+        let non_utf8 = Path::new(OsStr::from_bytes(b"src/bad\xffdir"));
+        assert_eq!(removed_prefix_key(non_utf8), None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("index.db");
+        let db = Database::open(&db_path).unwrap();
+        for path in [
+            "src/bad\u{FFFD}dir/keep.rs",
+            "src/sub/dir/gone.rs",
+            "src/a\\b/legacy.rs",
+        ] {
+            db.upsert_file(&FileInfo {
+                path: path.to_string(),
+                language: codesage_protocol::Language::Rust,
+                content_hash: "h".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        }
+        drop(db);
+
+        let mut prefixes = Vec::new();
+        if let Some(p) = removed_prefix_key(non_utf8) {
+            prefixes.push(p);
+        }
+        assert!(
+            prefixes.is_empty(),
+            "non-UTF-8 removal must not enqueue a lossy prefix"
+        );
+        assert!(
+            expand_removed_prefixes(&db_path, &prefixes)
+                .unwrap()
+                .is_empty(),
+            "a real U+FFFD path must not be matched when a non-UTF-8 path vanishes"
+        );
+
+        let win_prefix = legacy_utf8_prefix_from_str("src\\sub\\dir", true).unwrap();
+        let legacy_prefix = removed_prefix_key(Path::new("src/a\\b")).unwrap();
+        let mut matched = expand_removed_prefixes(&db_path, &[win_prefix, legacy_prefix]).unwrap();
+        matched.sort();
+        assert_eq!(
+            matched,
+            vec![
+                "src/a\\b/legacy.rs".to_string(),
+                "src/sub/dir/gone.rs".to_string(),
+            ]
+        );
     }
 }

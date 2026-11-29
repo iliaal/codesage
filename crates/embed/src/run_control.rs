@@ -42,10 +42,14 @@ fn run_session_inner<T>(
         return if let Some(arenas) = shrink_arenas {
             let mut options = RunOptions::new()?;
             options.set("memory.enable_memory_arena_shrinkage", arenas)?;
+            let run_guard = crate::model::acquire_ort_runtime_run_guard()?;
             let outputs = session.run_with_options(inputs, &options)?;
+            drop(run_guard);
             read(&outputs)
         } else {
+            let run_guard = crate::model::acquire_ort_runtime_run_guard()?;
             let outputs = session.run(inputs)?;
+            drop(run_guard);
             read(&outputs)
         };
     };
@@ -62,7 +66,11 @@ fn run_session_inner<T>(
                 tracing::warn!(%error, "could not set the ONNX Runtime terminate flag");
             }
         },
-        || Ok(session.run_with_options(inputs, &*options)?),
+        || {
+            let _run_guard = crate::model::acquire_ort_runtime_run_guard_for(Some(&control))?;
+            control.check()?;
+            Ok(session.run_with_options(inputs, &*options)?)
+        },
     )?;
     read(&outputs)
 }
