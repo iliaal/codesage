@@ -175,14 +175,17 @@ fn check_db(root: &Path) -> Check {
     // Inspection must also work on read-only checkouts without chmod or migrations.
     match Database::open_read_only(&db_path) {
         Ok(db) => {
-            let f = db.file_count().unwrap_or(0);
-            let s = db.symbol_count().unwrap_or(0);
-            let r = db.reference_count().unwrap_or(0);
-            Check::new(
-                "db",
-                Status::Pass,
-                format!("schema OK; files={f} symbols={s} refs={r}"),
-            )
+            let counts = (|| -> anyhow::Result<_> {
+                Ok((db.file_count()?, db.symbol_count()?, db.reference_count()?))
+            })();
+            match counts {
+                Ok((f, s, r)) => Check::new(
+                    "db",
+                    Status::Pass,
+                    format!("schema OK; files={f} symbols={s} refs={r}"),
+                ),
+                Err(e) => Check::new("db", Status::Fail, format!("schema/query failed: {e}")),
+            }
         }
         Err(e) => Check::new("db", Status::Fail, format!("failed to open: {e}")),
     }
@@ -191,17 +194,36 @@ fn check_db(root: &Path) -> Check {
 fn check_disk(root: &Path) -> Check {
     let db_path = root.join(PROJECT_DIR).join(DB_FILE);
     // lstat protects only the leaf; reject a symlinked .codesage parent separately.
-    let size = crate::fsguard::reject_symlinked_project_dir(&db_path)
-        .ok()
-        .and_then(|()| std::fs::symlink_metadata(&db_path).ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .unwrap_or(0);
-    Check::new(
-        "disk",
-        Status::Pass,
-        format!("index.db {}", format_bytes(size)),
-    )
+    if let Err(e) = crate::fsguard::reject_symlinked_project_dir(&db_path) {
+        return Check::new("disk", Status::Fail, format!("unsafe index path: {e}"));
+    }
+    match std::fs::symlink_metadata(&db_path) {
+        Ok(meta) if meta.file_type().is_symlink() => Check::new(
+            "disk",
+            Status::Fail,
+            format!("{} is a symlink", db_path.display()),
+        ),
+        Ok(meta) if !meta.is_file() => Check::new(
+            "disk",
+            Status::Fail,
+            format!("{} is not a regular file", db_path.display()),
+        ),
+        Ok(meta) => Check::new(
+            "disk",
+            Status::Pass,
+            format!("index.db {}", format_bytes(meta.len())),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Check::new(
+            "disk",
+            Status::Skip,
+            "no index.db yet (run `codesage index`)".to_string(),
+        ),
+        Err(e) => Check::new(
+            "disk",
+            Status::Fail,
+            format!("failed to stat {}: {e}", db_path.display()),
+        ),
+    }
 }
 
 fn check_coreml(project: Option<&Path>) -> Check {
@@ -641,7 +663,7 @@ fn check_git_history(root: &Path) -> Check {
     if codesage_graph::hook_health::inspect(root).is_none() {
         return Check::new(NAME, Status::Skip, "not a git repository".to_string());
     }
-    let db = match Database::open_existing_read(&db_path) {
+    let db = match Database::open_read_only(&db_path) {
         Ok(db) => db,
         Err(e) => return Check::new(NAME, Status::Fail, format!("failed to open index: {e}")),
     };
@@ -881,8 +903,8 @@ fn check_index_drift(root: &Path) -> Check {
             "no index.db yet (run `codesage index`)".to_string(),
         );
     }
-    // A newer binary may have migrated the DB; inspection must not attempt migrations.
-    let db = match Database::open_existing_read(&db_path) {
+    // A newer binary may have migrated the DB; inspection must not attempt migrations or chmod.
+    let db = match Database::open_read_only(&db_path) {
         Ok(db) => db,
         Err(e) => {
             return Check::new(
@@ -933,7 +955,7 @@ fn check_semantic_freshness(root: &Path) -> Check {
     };
     let emb_config = config.embedding.unwrap_or_default();
     let model = emb_config.model.clone();
-    let db = match Database::open_for_existing_model(&db_path, &model) {
+    let db = match Database::open_read_only_for_existing_model(&db_path, &model) {
         Ok(db) => db,
         Err(e) => {
             return Check::new(
@@ -951,17 +973,38 @@ fn check_semantic_freshness(root: &Path) -> Check {
         );
     }
     // Check cached model identity without loading/downloading a model.
-    // Unavailable artifacts skip this gate; the models check reports cache misses.
-    if let Ok(Some(dim)) = db.recorded_semantic_dim()
-        && let Ok(Some(expected)) = codesage_graph::resolve_semantic_fingerprint(
+    // Unavailable artifacts (`Ok(None)`) skip this gate; the models check reports cache misses.
+    let recorded_dim = match db.recorded_semantic_dim() {
+        Ok(dim) => dim,
+        Err(e) => {
+            return Check::new(
+                "semantic",
+                Status::Fail,
+                format!("failed to read semantic model metadata: {e:#}"),
+            );
+        }
+    };
+    if let Some(dim) = recorded_dim {
+        match codesage_graph::resolve_semantic_fingerprint(
             &db,
             &emb_config,
             dim,
             codesage_graph::ArtifactLookup::CachedOnly,
-        )
-        && let Some(check) = fingerprint_gate(&db, expected.as_str())
-    {
-        return check;
+        ) {
+            Ok(Some(expected)) => {
+                if let Some(check) = fingerprint_gate(&db, expected.as_str()) {
+                    return check;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Check::new(
+                    "semantic",
+                    Status::Fail,
+                    format!("failed to resolve cached semantic fingerprint: {e:#}"),
+                );
+            }
+        }
     }
 
     match db.semantic_freshness() {
@@ -1002,6 +1045,23 @@ fn check_mcp() -> Check {
     let Ok(out) = out else {
         return Check::new("mcp", Status::Skip, "claude CLI not in PATH".to_string());
     };
+    check_mcp_output(&out)
+}
+
+fn check_mcp_output(out: &std::process::Output) -> Check {
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exit {}", out.status)
+        } else {
+            format!("exit {}: {stderr}", out.status)
+        };
+        return Check::new(
+            "mcp",
+            Status::Warn,
+            format!("`claude mcp list` failed ({detail})"),
+        );
+    }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let registered = stdout.lines().any(|l| {
         let l = l.trim_start();
@@ -1917,8 +1977,28 @@ mod tests {
 
     #[test]
     fn check_models_fails_on_non_allowlisted_model() {
-        // Skip when the operator has disabled model allowlist enforcement.
+        const CHILD: &str = "CODESAGE_TEST_DOCTOR_ALLOWLIST_CHILD";
         if codesage_embed::model::allow_any_model_from_env() {
+            assert!(
+                std::env::var_os(CHILD).is_none(),
+                "child process must run without CODESAGE_ALLOW_ANY_MODEL"
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "doctor::tests::check_models_fails_on_non_allowlisted_model",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env_remove("CODESAGE_ALLOW_ANY_MODEL")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
             return;
         }
         let dir = init_codesage_project(); // model = codesage-test/model (not allowlisted)
@@ -1927,6 +2007,196 @@ mod tests {
         assert!(
             check.message.contains("CODESAGE_ALLOW_ANY_MODEL"),
             "message should name the override env var: {}",
+            check.message
+        );
+    }
+
+    #[test]
+    fn check_db_fails_on_empty_sqlite_file() {
+        let dir = init_codesage_project();
+        let db_path = dir.path().join(PROJECT_DIR).join(DB_FILE);
+        std::fs::write(&db_path, b"").unwrap();
+
+        let check = check_db(dir.path());
+        assert_eq!(
+            check.status,
+            Status::Fail,
+            "an empty SQLite file lacks required tables and must fail: {}",
+            check.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_checks_do_not_chmod_readonly_index() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerms {
+            dir: PathBuf,
+            db: PathBuf,
+            shm_blocker: PathBuf,
+        }
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::set_permissions(&self.db, std::fs::Permissions::from_mode(0o600));
+                let _ = std::fs::remove_file(&self.shm_blocker);
+            }
+        }
+
+        let dir = init_git_repo();
+        let cs_dir = dir.path().join(PROJECT_DIR);
+        std::fs::create_dir_all(&cs_dir).unwrap();
+        std::fs::write(
+            cs_dir.join("config.toml"),
+            "[embedding]\nmodel = \"codesage-test/model\"\ndevice = \"cpu\"\n",
+        )
+        .unwrap();
+        let db_path = cs_dir.join(DB_FILE);
+        let shm_blocker = cs_dir.join(format!("{DB_FILE}-shm"));
+        let keeper = Database::open_for_model(
+            &db_path,
+            "codesage-test/model",
+            codesage_storage::db::DEFAULT_EMBEDDING_DIM,
+        )
+        .unwrap();
+        keeper
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "src/lib.rs".to_string(),
+                language: codesage_protocol::Language::Rust,
+                content_hash: "abc".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        keeper
+            .upsert_semantic_file_hash("src/lib.rs", "abc")
+            .unwrap();
+        let _restore = RestorePerms {
+            dir: cs_dir.clone(),
+            db: db_path.clone(),
+            shm_blocker: shm_blocker.clone(),
+        };
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&cs_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        // Case 1: initialized WAL sidecars (kept alive by `keeper`) allow all 4 checks to read
+        // cleanly without chmodding permissions, returning the fixture's exact statuses.
+        let db_check = check_db(dir.path());
+        let hist_check = check_git_history(dir.path());
+        let drift_check = check_index_drift(dir.path());
+        let sem_check = check_semantic_freshness(dir.path());
+        assert_eq!(db_check.status, Status::Pass, "{}", db_check.message);
+        assert_eq!(hist_check.status, Status::Warn, "{}", hist_check.message);
+        assert_eq!(drift_check.status, Status::Skip, "{}", drift_check.message);
+        assert_eq!(sem_check.status, Status::Pass, "{}", sem_check.message);
+
+        assert_eq!(
+            std::fs::metadata(&cs_dir).unwrap().permissions().mode() & 0o777,
+            0o555,
+            "doctor must not widen .codesage directory permissions"
+        );
+        assert_eq!(
+            std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+            0o444,
+            "doctor must not widen index.db file permissions"
+        );
+
+        // Case 2: block WAL `-shm` sidecar creation deterministically with a dangling symlink
+        // so both read-write and read-only `O_NOFOLLOW` opens fail even under root privileges.
+        std::fs::set_permissions(&cs_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(keeper);
+        std::os::unix::fs::symlink(cs_dir.join("missing-shm-target"), &shm_blocker).unwrap();
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&cs_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        for check in [
+            check_db(dir.path()),
+            check_git_history(dir.path()),
+            check_index_drift(dir.path()),
+            check_semantic_freshness(dir.path()),
+        ] {
+            assert_eq!(
+                check.status,
+                Status::Fail,
+                "{}: {}",
+                check.name,
+                check.message
+            );
+            assert!(
+                check.message.contains("failed to open"),
+                "expected SQLite open failure for {}: {}",
+                check.name,
+                check.message
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(&cs_dir).unwrap().permissions().mode() & 0o777,
+            0o555,
+            "failed read-only doctor checks must not widen .codesage permissions"
+        );
+        assert_eq!(
+            std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+            0o444,
+            "failed read-only doctor checks must not widen index.db permissions"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_disk_reports_missing_as_skip_and_symlink_as_fail() {
+        let dir = init_codesage_project();
+        let missing = check_disk(dir.path());
+        assert_eq!(missing.status, Status::Skip, "{}", missing.message);
+
+        let target = dir.path().join("other.db");
+        std::fs::write(&target, b"1234").unwrap();
+        let db_path = dir.path().join(PROJECT_DIR).join(DB_FILE);
+        std::os::unix::fs::symlink(&target, &db_path).unwrap();
+        let linked = check_disk(dir.path());
+        assert_eq!(linked.status, Status::Fail, "{}", linked.message);
+        assert!(linked.message.contains("symlink"), "{}", linked.message);
+    }
+
+    #[test]
+    fn check_semantic_freshness_fails_when_semantic_metadata_query_errors() {
+        let dir = init_codesage_project();
+        let db_path = dir.path().join(PROJECT_DIR).join(DB_FILE);
+        let db = Database::open_for_model(
+            &db_path,
+            "codesage-test/model",
+            codesage_storage::db::DEFAULT_EMBEDDING_DIM,
+        )
+        .unwrap();
+        // Corrupt the `dim` column type in `semantic_models` so `recorded_semantic_dim()` errors.
+        db.execute_raw_for_tests("UPDATE semantic_models SET dim = 'not-an-int';")
+            .unwrap();
+        drop(db);
+
+        let check = check_semantic_freshness(dir.path());
+        assert_eq!(
+            check.status,
+            Status::Fail,
+            "metadata read failure must fail instead of being silently ignored: {}",
+            check.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_mcp_output_warns_on_nonzero_exit_instead_of_claiming_not_registered() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let failed = std::process::Output {
+            status: std::process::ExitStatus::from_raw(2 << 8),
+            stdout: b"codesage: ok\n".to_vec(),
+            stderr: b"auth expired".to_vec(),
+        };
+        let check = check_mcp_output(&failed);
+        assert_eq!(check.status, Status::Warn, "{}", check.message);
+        assert!(
+            check.message.contains("failed") && check.message.contains("auth expired"),
+            "nonzero exit must report command failure, not registration state: {}",
             check.message
         );
     }

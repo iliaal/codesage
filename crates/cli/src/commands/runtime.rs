@@ -309,6 +309,88 @@ fn resolve_watch_root(project: Option<PathBuf>) -> Result<PathBuf> {
     }
 }
 
+/// Identity of a foreground watch embedder session: invalidating when either
+/// authorization policy or resolved model artifact bytes/location change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ForegroundSessionKey {
+    cache_key: String,
+    artifact_digest: String,
+}
+
+fn foreground_embedder_key(
+    root: &std::path::Path,
+    cfg: &codesage_embed::config::EmbeddingConfig,
+) -> Result<ForegroundSessionKey> {
+    codesage_embed::model::ModelAuthorization::for_project(root).scope(|| {
+        let policy = codesage_embed::model::ModelAuthorization::current().pool_key(&cfg.model)?;
+        // For unpinned bypasses, prefer `cached_model_artifacts` (fresh `refs/main`
+        // read, matching `resolve_semantic_fingerprint`) before falling back to
+        // `resolve_model_artifacts`, so advancing an unpinned HF ref invalidates
+        // the cached foreground session. Pinned allowlisted models always go
+        // through `resolve_model_artifacts` so required sidecars are fetched and
+        // undeclared sidecars are rejected.
+        let artifacts = if policy != "pinned"
+            && let Some(artifacts) =
+                codesage_embed::model::cached_model_artifacts(&cfg.model, &cfg.device)
+        {
+            artifacts
+        } else {
+            codesage_embed::model::resolve_model_artifacts(&cfg.model, &cfg.device)
+                .with_context(|| format!("resolving model files for {:?}", cfg.model))?
+        };
+        let artifact_digest = codesage_embed::fingerprint::model_artifact_digest(&artifacts)?;
+        let stat_key = artifacts.stat_key().unwrap_or_default();
+        Ok(ForegroundSessionKey {
+            cache_key: format!("{policy}|{artifact_digest}|{stat_key}"),
+            artifact_digest,
+        })
+    })
+}
+
+type ForegroundEmbedderProvider<T> = std::sync::Arc<
+    dyn Fn() -> Result<(std::sync::Arc<crate::shared_model::FairMutex<T>>, String)> + Send + Sync,
+>;
+
+/// Memoize a private embedder across debounced foreground watch passes,
+/// invalidating and reloading whenever authorization or model artifact identity
+/// changes, and binding the returned handle to the artifact digest captured at load.
+fn foreground_embedder_provider<T, K, F>(resolve_key: K, load: F) -> ForegroundEmbedderProvider<T>
+where
+    T: Send + 'static,
+    K: Fn() -> Result<ForegroundSessionKey> + Send + Sync + 'static,
+    F: Fn(&str) -> Result<(T, String)> + Send + Sync + 'static,
+{
+    type Slot<T> = Option<(
+        ForegroundSessionKey,
+        std::sync::Arc<crate::shared_model::FairMutex<T>>,
+        String,
+    )>;
+    let cached: std::sync::Arc<parking_lot::Mutex<Slot<T>>> =
+        std::sync::Arc::new(parking_lot::Mutex::new(None));
+    std::sync::Arc::new(move || {
+        let mut slot = cached.lock();
+        let key = match resolve_key() {
+            Ok(key) => key,
+            Err(err) => {
+                // Evict any cached session when authorization or artifact resolution fails.
+                *slot = None;
+                return Err(err);
+            }
+        };
+        if let Some((cached_key, existing, loaded_digest)) = slot.as_ref()
+            && *cached_key == key
+        {
+            return Ok((std::sync::Arc::clone(existing), loaded_digest.clone()));
+        }
+        // Drop any stale session before loading the replacement.
+        *slot = None;
+        let (model, loaded_digest) = load(&key.artifact_digest)?;
+        let created = std::sync::Arc::new(crate::shared_model::FairMutex::new(model));
+        *slot = Some((key, std::sync::Arc::clone(&created), loaded_digest.clone()));
+        Ok((created, loaded_digest))
+    })
+}
+
 pub(crate) fn cmd_watch_run(project: Option<PathBuf>, debounce_ms: Option<u64>) -> Result<()> {
     let root = resolve_watch_root(project)?;
     let config = load_project_config(&root)?;
@@ -336,9 +418,38 @@ pub(crate) fn cmd_watch_run(project: Option<PathBuf>, debounce_ms: Option<u64>) 
     let embedder: Option<statewatcher::EmbedderProvider> = if emb_config.model.is_empty() {
         None
     } else {
-        let cfg = emb_config.clone();
+        let key_root = root.clone();
+        let key_cfg = emb_config.clone();
+        let load_root = root.clone();
+        let load_cfg = emb_config.clone();
+        let memo = foreground_embedder_provider(
+            move || foreground_embedder_key(&key_root, &key_cfg),
+            move |expected_digest| {
+                codesage_embed::model::ModelAuthorization::for_project(&load_root).scope(|| {
+                    let embedder = Embedder::new(&load_cfg)?;
+                    let loaded_digest =
+                        codesage_embed::fingerprint::model_artifact_digest(embedder.artifacts())?;
+                    if embedder.execution_provider()
+                        == codesage_embed::fingerprint::configured_execution_provider(
+                            &load_cfg.device,
+                        )
+                    {
+                        anyhow::ensure!(
+                            loaded_digest == expected_digest,
+                            "model artifacts changed while loading foreground watch embedder \
+                             (expected {expected_digest}, loaded {loaded_digest})"
+                        );
+                    }
+                    Ok((embedder, loaded_digest))
+                })
+            },
+        );
         Some(std::sync::Arc::new(move || {
-            Embedder::new(&cfg).map(|e| std::sync::Arc::new(parking_lot::Mutex::new(e)))
+            let (model, artifact_digest) = memo()?;
+            Ok(statewatcher::ProvidedEmbedder {
+                model,
+                artifact_digest,
+            })
         }))
     };
 
@@ -470,5 +581,237 @@ mod tests {
             assert!(init_root_refusal(&home.join(".sshfs")).is_none());
         }
         assert!(init_root_refusal(std::path::Path::new("/tmp/some/project")).is_none());
+    }
+
+    #[test]
+    fn foreground_embedder_provider_reuses_single_loaded_instance() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let key_state: Arc<
+            parking_lot::Mutex<std::result::Result<ForegroundSessionKey, &'static str>>,
+        > = Arc::new(parking_lot::Mutex::new(Ok(ForegroundSessionKey {
+            cache_key: "policy-a|digest-v1|stat-1".to_string(),
+            artifact_digest: "digest-v1".to_string(),
+        })));
+        let loads = Arc::new(AtomicUsize::new(0));
+
+        let key_for_fn = Arc::clone(&key_state);
+        let loads_for_factory = Arc::clone(&loads);
+        let provider = foreground_embedder_provider(
+            move || {
+                key_for_fn
+                    .lock()
+                    .clone()
+                    .map_err(|msg| anyhow::anyhow!("{msg}"))
+            },
+            move |digest| {
+                let n = loads_for_factory.fetch_add(1, Ordering::SeqCst);
+                Ok(((n + 100, digest.to_string()), digest.to_string()))
+            },
+        );
+
+        let (first, d1) = provider().unwrap();
+        let (second, d2) = provider().unwrap();
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            1,
+            "foreground watch must initialize its embedder once when artifact identity is unchanged"
+        );
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "subsequent passes with identical key must receive the memoized embedder"
+        );
+        assert_eq!(d1, "digest-v1");
+        assert_eq!(d2, "digest-v1");
+        assert_eq!(*first.lock(), (100, "digest-v1".to_string()));
+
+        // Changing the cached revision / artifact digest invalidates and reloads a fresh session.
+        *key_state.lock() = Ok(ForegroundSessionKey {
+            cache_key: "policy-a|digest-v2|stat-2".to_string(),
+            artifact_digest: "digest-v2".to_string(),
+        });
+        let (reloaded, d3) = provider().unwrap();
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        assert!(
+            !Arc::ptr_eq(&first, &reloaded),
+            "artifact revision change must evict the stale session and reload"
+        );
+        assert_eq!(d3, "digest-v2");
+        assert_eq!(*reloaded.lock(), (101, "digest-v2".to_string()));
+
+        // Authorization / artifact resolution failure must evict the cached session rather than
+        // returning a stale handle, and recovery must reload cleanly.
+        *key_state.lock() = Err("model authorization revoked");
+        assert!(provider().is_err());
+        *key_state.lock() = Ok(ForegroundSessionKey {
+            cache_key: "policy-a|digest-v2|stat-2".to_string(),
+            artifact_digest: "digest-v2".to_string(),
+        });
+        let (after_revoke, _) = provider().unwrap();
+        assert_eq!(loads.load(Ordering::SeqCst), 3);
+        assert!(!Arc::ptr_eq(&reloaded, &after_revoke));
+
+        // A transient load failure must remain retryable until a load succeeds.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_for_factory = Arc::clone(&attempts);
+        let retry_provider = foreground_embedder_provider(
+            || {
+                Ok(ForegroundSessionKey {
+                    cache_key: "policy|digest|stat".to_string(),
+                    artifact_digest: "digest".to_string(),
+                })
+            },
+            move |digest| {
+                let attempt = attempts_for_factory.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    anyhow::bail!("transient load error");
+                }
+                Ok((attempt, digest.to_string()))
+            },
+        );
+        assert!(retry_provider().is_err());
+        let (recovered, _) = retry_provider().unwrap();
+        let (reused, _) = retry_provider().unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(Arc::ptr_eq(&recovered, &reused));
+        assert_eq!(*recovered.lock(), 1);
+    }
+
+    #[test]
+    fn foreground_embedder_provider_stores_and_returns_actual_loaded_digest() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let loads = Arc::new(AtomicUsize::new(0));
+        let loads_for_factory = Arc::clone(&loads);
+        // Simulate CUDA-to-CPU fallback: the key hashes the configured CUDA graph
+        // while the loader opens and digests the portable CPU graph instead.
+        let provider = foreground_embedder_provider(
+            || {
+                Ok(ForegroundSessionKey {
+                    cache_key: "pinned|cuda-graph-digest|stat-1".to_string(),
+                    artifact_digest: "cuda-graph-digest".to_string(),
+                })
+            },
+            move |_expected| {
+                let n = loads_for_factory.fetch_add(1, Ordering::SeqCst);
+                Ok((n, "cpu-fallback-digest".to_string()))
+            },
+        );
+
+        let (cold, cold_digest) = provider().unwrap();
+        let (warm, warm_digest) = provider().unwrap();
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&cold, &warm));
+        assert_eq!(
+            cold_digest, "cpu-fallback-digest",
+            "cold load must return the session's actual loaded digest, not the key's pre-load digest"
+        );
+        assert_eq!(
+            warm_digest, "cpu-fallback-digest",
+            "warm cache hits must keep returning the stored actual loaded digest"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_embedder_key_and_provider_invalidate_when_unpinned_hf_ref_advances() {
+        const CHILD: &str = "CODESAGE_TEST_FG_WATCH_REF_ADVANCE_CHILD";
+        const MODEL: &str = "custom/watch-ref-advance";
+        if std::env::var_os(CHILD).is_none() {
+            let scratch = tempfile::tempdir().unwrap();
+            let project = scratch.path().join("project");
+            let hf_home = scratch.path().join("hf");
+            let xdg = scratch.path().join("xdg");
+            std::fs::create_dir_all(project.join(".codesage")).unwrap();
+            std::fs::create_dir_all(xdg.join("codesage")).unwrap();
+            let canonical_project = project.canonicalize().unwrap();
+            std::fs::write(
+                xdg.join("codesage/allowed-models"),
+                format!("{}\n", canonical_project.display()),
+            )
+            .unwrap();
+            let fake_ort = scratch.path().join("libonnxruntime.so");
+            std::fs::write(&fake_ort, b"fake-ort-dylib").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "commands::runtime::tests::foreground_embedder_key_and_provider_invalidate_when_unpinned_hf_ref_advances",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("CODESAGE_ALLOW_ANY_MODEL", "1")
+                .env("HF_HOME", &hf_home)
+                .env("XDG_CONFIG_HOME", &xdg)
+                .env("ORT_DYLIB_PATH", &fake_ort)
+                .env("FG_WATCH_PROJECT", &canonical_project)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let project = PathBuf::from(std::env::var_os("FG_WATCH_PROJECT").unwrap());
+        let hf_home = PathBuf::from(std::env::var_os("HF_HOME").unwrap());
+        let repo_dir = hf_home
+            .join("hub")
+            .join(format!("models--{}", MODEL.replace('/', "--")));
+        let refs_dir = repo_dir.join("refs");
+        let snap_a = repo_dir.join("snapshots/rev-a");
+        let snap_b = repo_dir.join("snapshots/rev-b");
+        std::fs::create_dir_all(&refs_dir).unwrap();
+        std::fs::create_dir_all(snap_a.join("onnx")).unwrap();
+        std::fs::create_dir_all(snap_b.join("onnx")).unwrap();
+        std::fs::write(snap_a.join("tokenizer.json"), b"{\"rev\":\"a\"}").unwrap();
+        std::fs::write(snap_a.join("onnx/model.onnx"), b"onnx-graph-a").unwrap();
+        std::fs::write(snap_b.join("tokenizer.json"), b"{\"rev\":\"b\"}").unwrap();
+        std::fs::write(snap_b.join("onnx/model.onnx"), b"onnx-graph-b-longer").unwrap();
+        std::fs::write(refs_dir.join("main"), b"rev-a").unwrap();
+
+        let cfg = codesage_embed::config::EmbeddingConfig {
+            model: MODEL.to_string(),
+            device: "cpu".to_string(),
+            ..Default::default()
+        };
+        let loads = Arc::new(AtomicUsize::new(0));
+        let loads_for_factory = Arc::clone(&loads);
+        let key_project = project.clone();
+        let key_cfg = cfg.clone();
+        let provider = foreground_embedder_provider(
+            move || foreground_embedder_key(&key_project, &key_cfg),
+            move |digest| {
+                let n = loads_for_factory.fetch_add(1, Ordering::SeqCst);
+                Ok(((n, digest.to_string()), digest.to_string()))
+            },
+        );
+
+        let (first, digest_a) = provider().unwrap();
+        let (reused, digest_a2) = provider().unwrap();
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&first, &reused));
+        assert_eq!(digest_a, digest_a2);
+
+        // Advance `refs/main` from `rev-a` to `rev-b` while BOTH snapshots remain on disk.
+        std::fs::write(refs_dir.join("main"), b"rev-b").unwrap();
+        assert!(snap_a.join("onnx/model.onnx").is_file());
+        assert!(snap_b.join("onnx/model.onnx").is_file());
+
+        let (second, digest_b) = provider().unwrap();
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            2,
+            "advancing unpinned refs/main with snapshot A still present must invalidate and reload"
+        );
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_ne!(digest_a, digest_b);
     }
 }

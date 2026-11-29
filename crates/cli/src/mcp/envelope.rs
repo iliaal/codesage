@@ -435,13 +435,17 @@ pub(crate) struct IndexFactsCache {
 
 impl IndexFactsCache {
     fn get(&self, root: &Path, generation: Option<u64>) -> Option<IndexFacts> {
+        let generation = generation?;
         let entries = self.entries.lock();
         let facts = entries.get(root)?;
-        (facts.generation == generation && facts.computed_at.elapsed() < INDEX_FACTS_TTL)
+        (facts.generation == Some(generation) && facts.computed_at.elapsed() < INDEX_FACTS_TTL)
             .then(|| facts.clone())
     }
 
     fn put(&self, root: &Path, facts: IndexFacts) {
+        if facts.generation.is_none() {
+            return;
+        }
         let mut entries = self.entries.lock();
         if entries.len() >= INDEX_FACTS_MAX_PROJECTS && !entries.contains_key(root) {
             let victim = entries
@@ -493,6 +497,34 @@ fn coverage_of(semantic: usize, files: usize) -> Option<&'static str> {
     }
 }
 
+/// Result of resolving a project's configured embedding model for envelope facts.
+enum ConfiguredModel {
+    Named(String),
+    None,
+    Invalid,
+}
+
+use super::overview_cache::GenerationProbeResult;
+
+fn configured_model_from_config_bytes(bytes: Option<&[u8]>) -> ConfiguredModel {
+    let Some(bytes) = bytes else {
+        let model = codesage_embed::config::EmbeddingConfig::default().model;
+        return if model.is_empty() {
+            ConfiguredModel::None
+        } else {
+            ConfiguredModel::Named(model)
+        };
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return ConfiguredModel::Invalid;
+    };
+    match super::state::parse_embedding_config(text) {
+        Ok(loaded) if loaded.config.model.is_empty() => ConfiguredModel::None,
+        Ok(loaded) => ConfiguredModel::Named(loaded.config.model),
+        Err(_) => ConfiguredModel::Invalid,
+    }
+}
+
 impl CodeSageServer {
     /// Measure drift and semantic coverage once per generation (or per TTL),
     /// so the per-call envelope costs a stat and a `PRAGMA data_version`.
@@ -500,12 +532,42 @@ impl CodeSageServer {
         &self,
         root: &Path,
         db_path: &Path,
-        generation: Option<u64>,
+        probe: &GenerationProbeResult,
         read_only: bool,
     ) -> IndexFacts {
+        self.index_facts_with_hooks(root, db_path, probe, read_only, || {}, || {}, || {}, || {})
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn index_facts_with_hooks(
+        &self,
+        root: &Path,
+        db_path: &Path,
+        probe: &GenerationProbeResult,
+        read_only: bool,
+        after_probe: impl FnOnce(),
+        before_scoped_open: impl FnOnce(),
+        after_scoped_open: impl FnOnce(),
+        after_measure: impl FnOnce(),
+    ) -> IndexFacts {
+        let generation = match probe {
+            GenerationProbeResult::Available(g, _) => Some(g.id()),
+            GenerationProbeResult::ConfigRejected | GenerationProbeResult::Unavailable => None,
+        };
         if let Some(cached) = self.state.index_facts.get(root, generation) {
             return cached;
         }
+        after_probe();
+        // Propagate guarded config rejections (symlinks, dangling symlinks,
+        // FIFOs, oversized files) directly rather than falling back to cached
+        // project state where a dangling symlink could be masked as missing.
+        let configured_model = match probe {
+            GenerationProbeResult::Available(_, config_snapshot) => {
+                configured_model_from_config_bytes(config_snapshot.bytes.as_deref())
+            }
+            GenerationProbeResult::ConfigRejected => ConfiguredModel::Invalid,
+            GenerationProbeResult::Unavailable => self.configured_model(root, read_only),
+        };
         // An index this call cannot read is an undetermined index, not a
         // fresh one; the arms below narrow it.
         let mut facts = IndexFacts {
@@ -514,14 +576,19 @@ impl CodeSageServer {
             structural: Structural::Unknown,
             files_behind: None,
             files_behind_bounded: false,
-            semantic: None,
+            semantic: matches!(configured_model, ConfiguredModel::Invalid).then_some("unknown"),
             computed_at: Instant::now(),
+        };
+        let expected_identity = match probe {
+            GenerationProbeResult::Available(g, _) => Some(g.file_identity()),
+            GenerationProbeResult::ConfigRejected | GenerationProbeResult::Unavailable => None,
         };
         let opened = if read_only {
             codesage_storage::Database::open_read_only(db_path)
         } else {
             codesage_storage::Database::open_existing(db_path)
         };
+        let mut generation_verified = false;
         match opened {
             Ok(db) => {
                 let drift = codesage_graph::drift::check_drift(root, &db);
@@ -529,13 +596,43 @@ impl CodeSageServer {
                 facts.files_behind = drift.indexed_files_behind;
                 facts.files_behind_bounded = drift.indexed_files_behind_bounded;
                 facts.structural = structural_from_drift(&drift);
-                facts.semantic = self.semantic_state(root, db_path, &db, read_only);
+                let (semantic, scoped_matches) = self.semantic_state_with_model(
+                    db_path,
+                    &db,
+                    configured_model,
+                    read_only,
+                    expected_identity,
+                    before_scoped_open,
+                    after_scoped_open,
+                );
+                facts.semantic = semantic;
+                after_measure();
+                if let GenerationProbeResult::Available(expected_gen, _) = probe {
+                    let (expected_dev, expected_ino) = expected_gen.file_identity();
+                    generation_verified = scoped_matches
+                        && db
+                            .matches_open_file_identity(db_path, expected_dev, expected_ino)
+                            .unwrap_or(false)
+                        && self
+                            .index_generation_snapshot(root, db_path)
+                            .is_some_and(|current| current == *expected_gen);
+                }
             }
             Err(error) => {
+                before_scoped_open();
+                after_scoped_open();
+                after_measure();
                 tracing::debug!(error = %error, "envelope index facts skipped");
             }
         }
-        if !read_only {
+        // Omit the stale generation from the response as well as skipping cache
+        // insertion whenever verification failed (e.g. concurrent DB swap/write).
+        if !generation_verified {
+            facts.generation = None;
+        }
+        // Never cache unverified measurements: require a concrete generation
+        // that still matches the measured DB/config snapshot and a resolved semantic state.
+        if generation_verified && facts.semantic != Some("unknown") {
             self.state.index_facts.put(root, facts.clone());
         }
         facts
@@ -545,31 +642,69 @@ impl CodeSageServer {
     /// switch leaves the previous model's rows in place, so a count across
     /// every chunk table would report coverage that `search` cannot use, and a
     /// file reindexed structurally but not semantically would stay invisible.
-    fn semantic_state(
+    #[allow(clippy::too_many_arguments)]
+    fn semantic_state_with_model(
         &self,
-        root: &Path,
         db_path: &Path,
         db: &codesage_storage::Database,
+        configured_model: ConfiguredModel,
         read_only: bool,
-    ) -> Option<&'static str> {
-        let files = db.file_count().unwrap_or(0);
-        if files == 0 {
-            return None;
+        expected_identity: Option<(u64, u64)>,
+        before_scoped_open: impl FnOnce(),
+        after_scoped_open: impl FnOnce(),
+    ) -> (Option<&'static str>, bool) {
+        if matches!(configured_model, ConfiguredModel::Invalid) {
+            return (Some("unknown"), true);
         }
-        let Some(model) = self.configured_model(root, read_only) else {
-            // Nothing to scope by: every chunk table is equally plausible.
-            return match db.semantic_file_count() {
-                Ok(count) => coverage_of(count, files),
-                Err(_) if read_only => Some("unknown"),
-                Err(_) => Some("none"),
-            };
+        let files = match db.file_count() {
+            Ok(0) => return (None, true),
+            Ok(files) => files,
+            Err(error) => {
+                tracing::debug!(error = %error, "envelope file count unavailable");
+                return (Some("unknown"), true);
+            }
         };
+        let model = match configured_model {
+            ConfiguredModel::Invalid => unreachable!("handled before zero-file shortcut"),
+            ConfiguredModel::None => {
+                // Nothing to scope by: every chunk table is equally plausible.
+                return (
+                    match db.semantic_file_count() {
+                        Ok(count) => coverage_of(count, files),
+                        Err(error) => {
+                            tracing::debug!(
+                                error = %error,
+                                "envelope semantic file count unavailable"
+                            );
+                            Some("unknown")
+                        }
+                    },
+                    true,
+                );
+            }
+            ConfiguredModel::Named(model) => model,
+        };
+        before_scoped_open();
         let scoped = if read_only {
             codesage_storage::Database::open_read_only_for_existing_model(db_path, &model)
         } else {
             codesage_storage::Database::open_for_existing_model(db_path, &model)
         };
-        match scoped.and_then(|scoped| scoped.semantic_freshness()) {
+        let mut scoped_matches = true;
+        let freshness = scoped.and_then(|scoped| {
+            let freshness = scoped.semantic_freshness();
+            after_scoped_open();
+            scoped_matches = match expected_identity {
+                Some((dev, ino)) => scoped
+                    .matches_open_file_identity(db_path, dev, ino)
+                    .unwrap_or(false),
+                None => scoped
+                    .path_still_matches_open_file(db_path)
+                    .unwrap_or(false),
+            };
+            freshness
+        });
+        let state = match freshness {
             Ok(None) => Some("none"),
             Ok(Some(freshness)) if freshness.indexed_files == 0 => Some("none"),
             Ok(Some(freshness)) if !freshness.is_fresh() => Some("partial"),
@@ -577,40 +712,70 @@ impl CodeSageServer {
             Err(error) => {
                 if read_only {
                     tracing::debug!(error = %error, "read-only semantic freshness unavailable");
-                    return Some("unknown");
+                    return (Some("unknown"), scoped_matches);
                 }
                 // Ambiguous or pre-registry chunk tables: the fallback count is
                 // coarser but stays scoped to the configured model.
                 tracing::debug!(error = %error, "envelope semantic freshness fell back to a count");
-                coverage_of(db.semantic_file_count_for_model(&model).unwrap_or(0), files)
+                match db.semantic_file_count_for_model(&model) {
+                    Ok(count) => coverage_of(count, files),
+                    Err(count_err) => {
+                        tracing::debug!(
+                            error = %count_err,
+                            "envelope semantic model file count unavailable"
+                        );
+                        Some("unknown")
+                    }
+                }
             }
-        }
+        };
+        (state, scoped_matches)
     }
 
     /// The project's configured embedding model, without the watcher side
     /// effect `resolve_project` carries: `edit_check` is enveloped too.
-    fn configured_model(&self, root: &Path, read_only: bool) -> Option<String> {
+    fn configured_model(&self, root: &Path, read_only: bool) -> ConfiguredModel {
         let state = if read_only {
             self.resolve_project_read_only(&root.to_string_lossy())
         } else {
             self.resolve_project_inner(&root.to_string_lossy())
         };
-        state
+        match state {
+            Ok(state) if state.embedding_config_error.is_some() => ConfiguredModel::Invalid,
+            Ok(state) if state.embedding_config.model.is_empty() => ConfiguredModel::None,
+            Ok(state) => ConfiguredModel::Named(state.embedding_config.model),
+            Err(error) => {
+                tracing::debug!(error = %error, "envelope project config unavailable");
+                ConfiguredModel::Invalid
+            }
+        }
+    }
+
+    fn index_generation_snapshot(
+        &self,
+        root: &Path,
+        db_path: &Path,
+    ) -> Option<super::overview_cache::Generation> {
+        let control = codesage_protocol::work::WorkControl::new(None);
+        self.state
+            .overview_cache
+            .generation_in_execution(root, db_path, &control)
             .ok()
-            .map(|state| state.embedding_config.model)
-            .filter(|model| !model.is_empty())
+    }
+
+    fn index_generation_with_config(&self, root: &Path, db_path: &Path) -> GenerationProbeResult {
+        let control = codesage_protocol::work::WorkControl::new(None);
+        // The probe stats the index, reads `config.toml` once with symlink guards,
+        // and reads `PRAGMA data_version` on the cache's own read-only connection.
+        self.state
+            .overview_cache
+            .probe_generation_with_config_in_execution(root, db_path, &control)
     }
 
     /// Index generation. Equal values mean two responses describe the same
     /// index state, and are only meaningful within one daemon's lifetime.
     pub(super) fn index_generation(&self, root: &Path, db_path: &Path) -> Option<u64> {
-        let control = codesage_protocol::work::WorkControl::new(None);
-        // The probe stats the index and reads `PRAGMA data_version` on the
-        // cache's own read-only connection; it holds no execution lease.
-        self.state
-            .overview_cache
-            .generation_in_execution(root, db_path, &control)
-            .ok()
+        self.index_generation_snapshot(root, db_path)
             .map(|generation| generation.id())
     }
 
@@ -625,10 +790,10 @@ impl CodeSageServer {
         if !db_path.is_file() {
             return None;
         }
-        let generation = self.index_generation(&root, &db_path);
-        let facts = self.index_facts(&root, &db_path, generation, read_only);
+        let probe = self.index_generation_with_config(&root, &db_path);
+        let facts = self.index_facts(&root, &db_path, &probe, read_only);
         let mut out = Map::new();
-        if let Some(generation) = generation {
+        if let Some(generation) = facts.generation {
             out.insert("generation".into(), json!(generation));
         }
         if let Some(head) = &facts.head {
@@ -1928,5 +2093,570 @@ mod tests {
         let parsed: Value = serde_json::from_str(text).unwrap();
         assert_eq!(parsed["tool"], "search");
         assert_eq!(parsed["cost"]["ms"], 3);
+    }
+
+    #[test]
+    fn read_only_tools_populate_index_facts_cache_without_calling_search() {
+        let (_dir, project) = indexed_git_project(&[("src/a.rs", "fn a() {}")]);
+        let srv = server(true);
+        let root = crate::evidence_root(Path::new(&project)).unwrap();
+        let db_path = crate::db_path(&root);
+        let generation = srv.index_generation(&root, &db_path);
+        assert!(
+            srv.state.index_facts.get(&root, generation).is_none(),
+            "cache starts empty before any tool runs"
+        );
+
+        let out = enveloped(
+            &srv,
+            "find_symbol",
+            &project,
+            json!({"results": [{"file_path": "src/a.rs", "line": 1}]}),
+        );
+        assert_eq!(out["tool"], "find_symbol");
+        assert!(out["index"]["generation"].is_u64(), "{out}");
+        assert!(
+            srv.state.index_facts.get(&root, generation).is_some(),
+            "read-only tool `find_symbol` must populate IndexFactsCache on first call"
+        );
+    }
+
+    #[test]
+    fn read_only_unknown_semantic_does_not_poison_index_facts_cache() {
+        let (dir, project) = indexed_project(&[("src/a.rs", "fn a() {}")]);
+        let root = crate::evidence_root(Path::new(&project)).unwrap();
+        let db_path = crate::db_path(&root);
+        // Drop `semantic_models` and create a legacy chunk table so read-only
+        // `open_read_only_for_existing_model` errors and reports `semantic = "unknown"`.
+        let db = codesage_storage::Database::open_for_model(
+            &db_path,
+            &codesage_embed::config::EmbeddingConfig::default().model,
+            4,
+        )
+        .unwrap();
+        db.insert_chunks("src/a.rs", "rust", &[("fn a() {}", 1, 1, &[0.25; 4])])
+            .unwrap();
+        db.execute_raw_for_tests("DROP TABLE semantic_models;")
+            .unwrap();
+        drop(db);
+        let _ = dir;
+
+        let srv = server(true);
+        let generation = srv.index_generation(&root, &db_path);
+        let out = enveloped(
+            &srv,
+            "find_symbol",
+            &project,
+            json!({"results": [{"file_path": "src/a.rs", "line": 1}]}),
+        );
+        assert_eq!(out["index"]["semantic"], "unknown", "{out}");
+        assert!(
+            srv.state.index_facts.get(&root, generation).is_none(),
+            "read-only `unknown` semantic state must not poison IndexFactsCache for later `search`"
+        );
+    }
+
+    #[test]
+    fn missing_generation_put_and_get_guards_are_independent() {
+        let (_dir, project) = indexed_git_project(&[("src/a.rs", "fn a() {}")]);
+        let root = crate::evidence_root(Path::new(&project)).unwrap();
+        let db_path = crate::db_path(&root);
+        let srv = server(true);
+
+        // Insertion guard tested directly against the backing map so `get` cannot mask it.
+        srv.state.index_facts.put(
+            &root,
+            IndexFacts {
+                generation: None,
+                head: None,
+                structural: Structural::Fresh,
+                files_behind: None,
+                files_behind_bounded: false,
+                semantic: None,
+                computed_at: Instant::now(),
+            },
+        );
+        assert!(
+            srv.state.index_facts.entries.lock().is_empty(),
+            "put must refuse to store entries with generation = None"
+        );
+
+        let _ = srv.index_facts(&root, &db_path, &GenerationProbeResult::Unavailable, true);
+        let _ = srv.index_facts(&root, &db_path, &GenerationProbeResult::Unavailable, false);
+        assert!(
+            srv.state.index_facts.entries.lock().is_empty(),
+            "index_facts without a concrete generation must never insert into the cache"
+        );
+
+        // Lookup guard tested independently by pre-seeding a `generation: None` entry directly
+        // into the backing map so `put` cannot mask `get`.
+        srv.state.index_facts.entries.lock().insert(
+            root.clone(),
+            IndexFacts {
+                generation: None,
+                head: None,
+                structural: Structural::Fresh,
+                files_behind: None,
+                files_behind_bounded: false,
+                semantic: None,
+                computed_at: Instant::now(),
+            },
+        );
+        assert!(
+            srv.state.index_facts.get(&root, None).is_none(),
+            "get(None) must never match even if a None-generation entry exists"
+        );
+    }
+
+    #[test]
+    fn malformed_config_reports_unknown_semantic_and_is_not_cached() {
+        const BODY: &str = "fn a() {}";
+        let (_dir, project) = indexed_project(&[("src/a.rs", BODY)]);
+        let root = crate::evidence_root(Path::new(&project)).unwrap();
+        let db_path = crate::db_path(&root);
+        // Populate the default model so ignoring `embedding_config_error` would falsely
+        // report fresh coverage for the fallback default model.
+        let default_model = codesage_embed::config::EmbeddingConfig::default().model;
+        let populated = Database::open_for_model(&db_path, &default_model, 4).unwrap();
+        populated
+            .upsert_semantic_file_hash(
+                "src/a.rs",
+                &codesage_parser::discover::content_hash(BODY.as_bytes()),
+            )
+            .unwrap();
+        drop(populated);
+        std::fs::write(root.join(".codesage/config.toml"), "[embedding\nbroken = ").unwrap();
+
+        let srv = server(true);
+        let generation = srv.index_generation(&root, &db_path);
+        assert!(generation.is_some());
+
+        let out = enveloped(&srv, "find_symbol", &project, json!({"results": []}));
+        assert_eq!(
+            out["index"]["semantic"], "unknown",
+            "malformed config.toml must report unknown semantic state, not fallback model coverage: {out}"
+        );
+        assert!(
+            srv.state.index_facts.get(&root, generation).is_none(),
+            "malformed-config unknown semantic state must not be cached"
+        );
+
+        // Empty index (0 files) must still check malformed config before the zero-file shortcut.
+        let (_empty_dir, empty_project) = indexed_project(&[]);
+        let empty_root = crate::evidence_root(Path::new(&empty_project)).unwrap();
+        let empty_db_path = crate::db_path(&empty_root);
+        std::fs::write(
+            empty_root.join(".codesage/config.toml"),
+            "[embedding\nbroken = ",
+        )
+        .unwrap();
+
+        let empty_srv = server(true);
+        let empty_gen = empty_srv.index_generation(&empty_root, &empty_db_path);
+        assert!(empty_gen.is_some());
+
+        let empty_out = enveloped(
+            &empty_srv,
+            "find_symbol",
+            &empty_project,
+            json!({"results": []}),
+        );
+        assert_eq!(
+            empty_out["index"]["semantic"], "unknown",
+            "empty index with malformed config.toml must report unknown semantic state: {empty_out}"
+        );
+        assert!(
+            empty_srv
+                .state
+                .index_facts
+                .get(&empty_root, empty_gen)
+                .is_none(),
+            "empty index with malformed config.toml must not be cached"
+        );
+    }
+
+    #[test]
+    fn index_facts_uses_single_config_snapshot_and_verifies_db_generation_before_caching() {
+        const BODY: &str = "fn a() {}";
+        let (_dir, project) = indexed_project(&[("src/a.rs", BODY)]);
+        let root = crate::evidence_root(Path::new(&project)).unwrap();
+        let db_path = crate::db_path(&root);
+        let config_path = root.join(".codesage/config.toml");
+
+        // Model A is fully embedded (semantic = None); Model B has no semantic coverage ("none").
+        let model_a = "codesage-test/model-a";
+        let model_b = "codesage-test/model-b";
+        let db_a = Database::open_for_model(&db_path, model_a, 4).unwrap();
+        db_a.upsert_semantic_file_hash(
+            "src/a.rs",
+            &codesage_parser::discover::content_hash(BODY.as_bytes()),
+        )
+        .unwrap();
+        drop(db_a);
+        std::fs::write(
+            &config_path,
+            format!("[embedding]\nmodel = {model_a:?}\ndevice = \"cpu\"\n"),
+        )
+        .unwrap();
+
+        // Case 1: Config changes A -> B right after the generation probe. Measurement must
+        // parse the probed snapshot (Model A -> fresh `None`, NOT Model B's `"none"`), and
+        // post-measurement generation verification must reject caching the now-stale snapshot.
+        let srv = server(true);
+        let probe_a = srv.index_generation_with_config(&root, &db_path);
+        assert!(matches!(probe_a, GenerationProbeResult::Available(_, _)));
+        let facts = srv.index_facts_with_hooks(
+            &root,
+            &db_path,
+            &probe_a,
+            true,
+            || {
+                std::fs::write(
+                    &config_path,
+                    format!("[embedding]\nmodel = {model_b:?}\ndevice = \"cpu\"\n"),
+                )
+                .unwrap();
+            },
+            || {},
+            || {},
+            || {},
+        );
+        assert_eq!(
+            facts.semantic, None,
+            "measurement must use the probed config snapshot (Model A), not re-read Model B"
+        );
+        assert_eq!(
+            facts.generation, None,
+            "failed post-measurement verification must omit the stale generation"
+        );
+        assert!(
+            srv.state.index_facts.entries.lock().is_empty(),
+            "config change after generation probe must prevent caching"
+        );
+
+        // Restore Model A and verify an uncontended probe caches cleanly.
+        std::fs::write(
+            &config_path,
+            format!("[embedding]\nmodel = {model_a:?}\ndevice = \"cpu\"\n"),
+        )
+        .unwrap();
+        let probe_stable = srv.index_generation_with_config(&root, &db_path);
+        let stable_gen_id = match &probe_stable {
+            GenerationProbeResult::Available(g, _) => g.id(),
+            _ => panic!("expected available generation probe"),
+        };
+        let stable_facts = srv.index_facts(&root, &db_path, &probe_stable, true);
+        assert_eq!(stable_facts.semantic, None);
+        assert_eq!(stable_facts.generation, Some(stable_gen_id));
+        assert!(
+            srv.state
+                .index_facts
+                .get(&root, Some(stable_gen_id))
+                .is_some(),
+            "matching post-measurement generation must populate the cache"
+        );
+
+        // Case 2: DB mutates right after the generation probe (advancing `PRAGMA data_version`).
+        // Post-measurement generation check must refuse to poison the cache.
+        let srv2 = server(true);
+        let probe_before_db_write = srv2.index_generation_with_config(&root, &db_path);
+        assert!(matches!(
+            probe_before_db_write,
+            GenerationProbeResult::Available(_, _)
+        ));
+        let facts_after_write = srv2.index_facts_with_hooks(
+            &root,
+            &db_path,
+            &probe_before_db_write,
+            true,
+            || {
+                let writer = Database::open_existing(&db_path).unwrap();
+                writer
+                    .upsert_file(&codesage_protocol::FileInfo {
+                        path: "src/b.rs".to_string(),
+                        language: codesage_protocol::Language::Rust,
+                        content_hash: "deadbeef".to_string(),
+                        is_test: false,
+                    })
+                    .unwrap();
+            },
+            || {},
+            || {},
+            || {},
+        );
+        assert_eq!(facts_after_write.generation, None);
+        assert!(
+            srv2.state.index_facts.entries.lock().is_empty(),
+            "DB write after generation probe must prevent caching under the stale generation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn index_facts_rejects_db_and_scoped_handle_aba_swaps_independently() {
+        const BODY: &str = "fn a() {}";
+
+        // Subtest 1: `db` handle ONLY (`model = ""` -> `ConfiguredModel::None`, so `scoped`
+        // is never opened). Swap A -> B before `db` opens and restore B -> A before final
+        // verification. Only `db`'s open-handle `(dev, ino)` can catch this.
+        {
+            let (_dir, project) = indexed_project(&[("src/a.rs", BODY)]);
+            let root = crate::evidence_root(Path::new(&project)).unwrap();
+            let db_path = crate::db_path(&root);
+            let config_path = root.join(".codesage/config.toml");
+            std::fs::write(
+                &config_path,
+                "[embedding]\nmodel = \"\"\ndevice = \"cpu\"\n",
+            )
+            .unwrap();
+
+            let db_a = Database::open_for_model(&db_path, "codesage-test/any", 4).unwrap();
+            db_a.insert_chunks("src/a.rs", "rust", &[("fn a() {}", 1, 1, &[0.25; 4])])
+                .unwrap();
+            drop(db_a);
+
+            let db_b_path = root.join(".codesage/index-b.db");
+            let db_saved_a = root.join(".codesage/index-a-saved.db");
+            let db_b = Database::open(&db_b_path).unwrap();
+            db_b.upsert_file(&codesage_protocol::FileInfo {
+                path: "src/a.rs".to_string(),
+                language: codesage_protocol::Language::Rust,
+                content_hash: codesage_parser::discover::content_hash(BODY.as_bytes()),
+                is_test: false,
+            })
+            .unwrap();
+            drop(db_b);
+
+            let srv = server(true);
+            let probe_a = srv.index_generation_with_config(&root, &db_path);
+            assert!(matches!(probe_a, GenerationProbeResult::Available(_, _)));
+            let facts = srv.index_facts_with_hooks(
+                &root,
+                &db_path,
+                &probe_a,
+                true,
+                || {
+                    std::fs::rename(&db_path, &db_saved_a).unwrap();
+                    std::fs::rename(&db_b_path, &db_path).unwrap();
+                },
+                || {},
+                || {},
+                || {
+                    std::fs::rename(&db_path, &db_b_path).unwrap();
+                    std::fs::rename(&db_saved_a, &db_path).unwrap();
+                },
+            );
+            assert_eq!(facts.semantic, Some("none"));
+            assert_eq!(
+                facts.generation, None,
+                "db-only A -> B -> A swap must omit the stale generation"
+            );
+            assert!(
+                srv.state.index_facts.entries.lock().is_empty(),
+                "db-only A -> B -> A swap must never cache B's facts under A"
+            );
+        }
+
+        // Subtest 2: `scoped` handle ONLY (`db` genuinely opens A!). Swap A -> B right before
+        // `scoped` opens, and restore B -> A immediately after `scoped` reads BEFORE `scoped`
+        // is attested. Now `db` holds A, `db_path` is A, and the final probe sees A — only
+        // `scoped`'s own open-fd `(dev, ino)` can catch that `scoped` measured B.
+        {
+            let (_dir, project) = indexed_project(&[("src/a.rs", BODY)]);
+            let root = crate::evidence_root(Path::new(&project)).unwrap();
+            let db_path = crate::db_path(&root);
+            let config_path = root.join(".codesage/config.toml");
+            let model = "codesage-test/aba-model";
+            std::fs::write(
+                &config_path,
+                format!("[embedding]\nmodel = {model:?}\ndevice = \"cpu\"\n"),
+            )
+            .unwrap();
+
+            let db_a = Database::open_for_model(&db_path, model, 4).unwrap();
+            db_a.upsert_semantic_file_hash(
+                "src/a.rs",
+                &codesage_parser::discover::content_hash(BODY.as_bytes()),
+            )
+            .unwrap();
+            drop(db_a);
+
+            let db_b_path = root.join(".codesage/index-b.db");
+            let db_saved_a = root.join(".codesage/index-a-saved.db");
+            let db_b = Database::open(&db_b_path).unwrap();
+            db_b.upsert_file(&codesage_protocol::FileInfo {
+                path: "src/a.rs".to_string(),
+                language: codesage_protocol::Language::Rust,
+                content_hash: codesage_parser::discover::content_hash(BODY.as_bytes()),
+                is_test: false,
+            })
+            .unwrap();
+            drop(db_b);
+
+            let srv = server(true);
+            let probe_a = srv.index_generation_with_config(&root, &db_path);
+            assert!(matches!(probe_a, GenerationProbeResult::Available(_, _)));
+            let facts = srv.index_facts_with_hooks(
+                &root,
+                &db_path,
+                &probe_a,
+                true,
+                || {},
+                || {
+                    std::fs::rename(&db_path, &db_saved_a).unwrap();
+                    std::fs::rename(&db_b_path, &db_path).unwrap();
+                },
+                || {
+                    std::fs::rename(&db_path, &db_b_path).unwrap();
+                    std::fs::rename(&db_saved_a, &db_path).unwrap();
+                },
+                || {},
+            );
+            assert_eq!(facts.semantic, Some("none"));
+            assert_eq!(
+                facts.generation, None,
+                "scoped-only A -> B -> A swap must omit the stale generation even when db holds A"
+            );
+            assert!(
+                srv.state.index_facts.entries.lock().is_empty(),
+                "scoped-only A -> B -> A swap must never cache B's facts under A"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_config_reports_unknown_semantic_and_is_not_cached() {
+        const BODY: &str = "fn a() {}";
+        let (dir, project) = indexed_project(&[("src/a.rs", BODY)]);
+        let root = crate::evidence_root(Path::new(&project)).unwrap();
+        let db_path = crate::db_path(&root);
+        let config_path = root.join(".codesage/config.toml");
+        let default_model = codesage_embed::config::EmbeddingConfig::default().model;
+        let populated = Database::open_for_model(&db_path, &default_model, 4).unwrap();
+        populated
+            .upsert_semantic_file_hash(
+                "src/a.rs",
+                &codesage_parser::discover::content_hash(BODY.as_bytes()),
+            )
+            .unwrap();
+        drop(populated);
+
+        // Warm BOTH `ProjectCache` and `IndexFactsCache` while `config.toml` is absent,
+        // so a subsequent dangling symlink cannot be masked by cached missing-config defaults.
+        let srv = server(true);
+        let _ = srv.resolve_project_inner(&project).unwrap();
+        let warm_out = enveloped(&srv, "find_symbol", &project, json!({"results": []}));
+        assert!(
+            warm_out["index"].get("semantic").is_none(),
+            "missing config.toml should report fresh default coverage: {warm_out}"
+        );
+        assert!(
+            warm_out["index"].get("generation").is_some(),
+            "warm call must record generation: {warm_out}"
+        );
+        assert!(
+            !srv.state.index_facts.entries.lock().is_empty(),
+            "IndexFactsCache must be warm before planting symlinks"
+        );
+
+        // Case 1: dangling symlink planted over a previously missing `config.toml`
+        // must defeat BOTH warm `ProjectCache` and warm `IndexFactsCache`.
+        std::os::unix::fs::symlink(dir.path().join("missing-config.toml"), &config_path).unwrap();
+        let out_dangling = enveloped(&srv, "find_symbol", &project, json!({"results": []}));
+        assert_eq!(
+            out_dangling["index"]["semantic"], "unknown",
+            "dangling symlink after warm cache must report unknown semantic state: {out_dangling}"
+        );
+        assert!(
+            out_dangling["index"].get("generation").is_none(),
+            "dangling symlink config.toml must not emit a generation: {out_dangling}"
+        );
+
+        // Case 2: symlink pointing to a valid config file outside `.codesage/`.
+        std::fs::remove_file(&config_path).unwrap();
+        let target = dir.path().join("external-config.toml");
+        std::fs::write(
+            &target,
+            format!("[embedding]\nmodel = {default_model:?}\ndevice = \"cpu\"\n"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target, &config_path).unwrap();
+
+        let out_valid_link = enveloped(&srv, "find_symbol", &project, json!({"results": []}));
+        assert_eq!(
+            out_valid_link["index"]["semantic"], "unknown",
+            "valid-target symlink config.toml must report unknown semantic state: {out_valid_link}"
+        );
+        assert!(
+            out_valid_link["index"].get("generation").is_none(),
+            "rejected symlink config.toml must not emit a generation: {out_valid_link}"
+        );
+
+        // Case 3: rejected config symlink alongside an unreadable DB must STILL report
+        // `semantic = "unknown"` even when `Database::open_read_only` fails.
+        std::fs::remove_file(&db_path).unwrap();
+        std::fs::write(&db_path, b"not-a-sqlite-database").unwrap();
+        assert!(
+            Database::open_read_only(&db_path).is_err(),
+            "test precondition: DB open must fail on corrupt/unreadable index.db"
+        );
+
+        let out_valid_unreadable = enveloped(&srv, "find_symbol", &project, json!({"results": []}));
+        assert_eq!(
+            out_valid_unreadable["index"]["semantic"], "unknown",
+            "valid-target config symlink with unreadable DB must still report unknown semantic: {out_valid_unreadable}"
+        );
+        assert!(
+            out_valid_unreadable["index"].get("generation").is_none(),
+            "rejected config symlink with unreadable DB must omit generation: {out_valid_unreadable}"
+        );
+
+        std::fs::remove_file(&config_path).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing-config.toml"), &config_path).unwrap();
+        let out_dangling_unreadable =
+            enveloped(&srv, "find_symbol", &project, json!({"results": []}));
+        assert_eq!(
+            out_dangling_unreadable["index"]["semantic"], "unknown",
+            "dangling config symlink with unreadable DB must still report unknown semantic: {out_dangling_unreadable}"
+        );
+        assert!(
+            out_dangling_unreadable["index"].get("generation").is_none(),
+            "dangling config symlink with unreadable DB must omit generation: {out_dangling_unreadable}"
+        );
+        assert!(
+            srv.state.index_facts.entries.lock().len() <= 1,
+            "rejected config symlink responses must never overwrite or add cache entries"
+        );
+    }
+
+    #[test]
+    fn file_count_error_reports_unknown_semantic_and_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let codesage = root.join(".codesage");
+        std::fs::create_dir_all(&codesage).unwrap();
+        let db_path = codesage.join("index.db");
+        // Valid empty SQLite database: open_read_only and generation probe succeed,
+        // while `db.file_count()` fails with `no such table: files`.
+        std::fs::write(&db_path, b"").unwrap();
+        let project = root.to_str().unwrap().to_owned();
+
+        let srv = server(true);
+        let generation = srv.index_generation(&root, &db_path);
+        assert!(
+            generation.is_some(),
+            "empty SQLite file still probes generation"
+        );
+
+        let out = enveloped(&srv, "find_symbol", &project, json!({"results": []}));
+        assert_eq!(
+            out["index"]["semantic"], "unknown",
+            "file_count failure must surface as unknown rather than fresh: {out}"
+        );
+        assert!(
+            srv.state.index_facts.get(&root, generation).is_none(),
+            "failed file_count measurement must not be cached"
+        );
     }
 }

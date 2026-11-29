@@ -104,7 +104,7 @@ pub(crate) const MAX_STATE_BYTES: u64 = 1 << 20;
 
 /// Read bounded regular state files only; symlinked devices can stream forever
 /// and FIFOs can block before a read.
-pub(crate) fn read_state_to_string(path: &Path) -> io::Result<String> {
+pub(crate) fn read_state_bytes(path: &Path) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
 
     #[cfg(not(unix))]
@@ -126,8 +126,8 @@ pub(crate) fn read_state_to_string(path: &Path) -> io::Result<String> {
         ));
     }
     // A file may grow after stat; bound the read itself.
-    let mut buf = String::new();
-    file.take(MAX_STATE_BYTES + 1).read_to_string(&mut buf)?;
+    let mut buf = Vec::new();
+    file.take(MAX_STATE_BYTES + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_STATE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -138,6 +138,13 @@ pub(crate) fn read_state_to_string(path: &Path) -> io::Result<String> {
         ));
     }
     Ok(buf)
+}
+
+/// Read bounded regular UTF-8 state files only; symlinked devices can stream
+/// forever and FIFOs can block before a read.
+pub(crate) fn read_state_to_string(path: &Path) -> io::Result<String> {
+    let bytes = read_state_bytes(path)?;
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// Unlinking a leaf symlink leaves its target intact; guard only the project parent.

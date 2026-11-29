@@ -870,6 +870,29 @@ pub(crate) fn open_context_db_for_existing_model(root: &Path, model: &str) -> Re
         .context("failed to open index database")
 }
 
+/// Read-only handle for a model's single existing chunk table.
+/// Avoids SQL write transactions, migrations, FTS repair, and `chmod`; on
+/// WAL-mode databases SQLite still requires initialized WAL/SHM sidecars and
+/// fails closed without mutating permissions when sidecars cannot be created.
+pub(crate) fn open_db_read_only_for_existing_model(root: &Path, model: &str) -> Result<Database> {
+    Database::open_read_only_for_existing_model(&db_path(root), model)
+        .context("failed to open index database")
+}
+
+/// Read-only handle for an exact `(model, dim)` chunk table.
+/// Avoids SQL write transactions, migrations, FTS repair, `chmod`, and
+/// `semantic_models.indexed_at` updates; on WAL-mode databases SQLite still
+/// requires initialized WAL/SHM sidecars and fails closed without mutating
+/// permissions when sidecars cannot be created.
+pub(crate) fn open_db_read_only_for_model(
+    root: &Path,
+    model: &str,
+    dim: usize,
+) -> Result<Database> {
+    Database::open_read_only_for_model(&db_path(root), model, dim)
+        .context("failed to open index database")
+}
+
 /// EX_TEMPFAIL distinguishes lock contention from failure so hooks retry without stamping success.
 pub(crate) const EXIT_LOCK_HELD: i32 = 75;
 
@@ -1005,21 +1028,53 @@ fn with_query_stack_with<T>(
         Option<&mut query_reranker::QueryReranker>,
     ) -> Result<T>,
 ) -> Result<T> {
+    with_query_stack_inner(
+        root,
+        embedder_for,
+        fingerprint_for,
+        query_reranker::QueryReranker::new,
+        consume,
+    )
+}
+
+fn with_query_stack_inner<T>(
+    root: &Path,
+    embedder_for: impl FnOnce(
+        &Path,
+        &EmbeddingConfig,
+    ) -> Result<(Box<dyn codesage_graph::TextEmbedder>, usize)>,
+    fingerprint_for: impl FnOnce(
+        &Database,
+        &EmbeddingConfig,
+        usize,
+    ) -> Result<codesage_graph::SemanticFingerprint>,
+    reranker_for: impl FnOnce(&Path, &str, &str) -> Result<query_reranker::QueryReranker>,
+    consume: impl FnOnce(
+        &Database,
+        &mut dyn codesage_graph::TextEmbedder,
+        Option<&mut query_reranker::QueryReranker>,
+    ) -> Result<T>,
+) -> Result<T> {
     codesage_embed::model::ModelAuthorization::for_project(root).scope(|| {
         let config = load_project_config(root)?;
         let emb_config = config.embedding.unwrap_or_default();
         let (mut embedder, dim) = embedder_for(root, &emb_config)?;
-        let db = open_db_for_model(root, &emb_config.model, dim)?;
+        let db = open_db_read_only_for_model(root, &emb_config.model, dim)?;
+        if db.chunk_table_name().is_empty() {
+            return Err(codesage_graph::StaleSemanticTable {
+                state: codesage_graph::SemanticTableState::Unrecorded,
+                current: format!("model={} dim={dim}", emb_config.model),
+            }
+            .into());
+        }
         let fingerprint = fingerprint_for(&db, &emb_config, dim)?;
         let mut reranker = emb_config
             .reranker
             .as_ref()
-            .map(|model| query_reranker::QueryReranker::new(root, model, &emb_config.device))
+            .map(|model| reranker_for(root, model, &emb_config.device))
             .transpose()?;
-        if let Some(reranker) = reranker.as_mut() {
-            reranker.prepare()?;
-        }
-        // Model initialization, including private reranker fallback, must precede pinning.
+        // Eager model initialization (embedder, daemon reranker probe, or private reranker)
+        // precedes snapshot pinning; daemon-backed oversized reranker fallback stays lazy.
         let _snapshot = db.read_snapshot()?;
         // Mismatched or unattested vectors cannot produce trustworthy neighbours.
         codesage_graph::require_current_semantic_table(&db, &fingerprint)?;
@@ -1050,7 +1105,7 @@ pub(crate) fn query_embedder(
 pub(crate) fn load_symbol_context_db(root: &Path) -> Result<Database> {
     let config = load_project_config(root)?;
     let emb_config = config.embedding.unwrap_or_default();
-    open_context_db_for_existing_model(root, &emb_config.model)
+    open_db_read_only_for_existing_model(root, &emb_config.model)
 }
 
 fn print_version_info() {
@@ -1643,6 +1698,396 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*bound.lock().unwrap(), vec![fp_a().as_str().to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_query_stack_daemon_reranker_skips_private_load_on_normal_input() {
+        use daemon_embed::tests::{FakeDaemon, fp_a, spawn_fake};
+        use query_reranker::daemon::tests::{
+            FakeDaemon as FakeRerankerDaemon, spawn_fake as spawn_fake_reranker,
+        };
+
+        let root = attested_root(&fp_a(), 4);
+        // Use a non-allowlisted reranker model name so any eager private Reranker::new fails immediately.
+        std::fs::write(
+            root.path().join(PROJECT_DIR).join("config.toml"),
+            format!(
+                "[embedding]\nmodel = {:?}\ndevice = \"cpu\"\nreranker = \"missing-private-reranker\"\n",
+                EmbeddingConfig::default().model
+            ),
+        )
+        .unwrap();
+
+        let emb_daemon = FakeDaemon::new(4, &EmbeddingConfig::default().model);
+        let (_emb_dir, emb_socket, emb_handle) = spawn_fake(emb_daemon);
+
+        let rr_daemon = FakeRerankerDaemon::for_project_and_model(
+            root.path().to_str().unwrap(),
+            "missing-private-reranker",
+        );
+        let rr_batches = rr_daemon.batches.clone();
+        let (_rr_dir, rr_socket, rr_handle) = spawn_fake_reranker(rr_daemon);
+
+        {
+            with_query_stack_inner(
+                root.path(),
+                |_root, config| {
+                    let daemon =
+                        daemon_embed::DaemonEmbedder::connect_to(&emb_socket, "/p", &config.model)?;
+                    let dim = daemon.dim();
+                    Ok((
+                        Box::new(daemon) as Box<dyn codesage_graph::TextEmbedder>,
+                        dim,
+                    ))
+                },
+                |_db, _config, _dim| Ok(fp_a()),
+                |r, model, device| {
+                    query_reranker::QueryReranker::connect_daemon_for_test(
+                        &rr_socket, r, model, device,
+                    )
+                },
+                |_db, _embedder, reranker| {
+                    let reranker = reranker.expect("configured reranker");
+                    assert!(
+                        !reranker.has_private_fallback(),
+                        "with_query_stack must not eagerly load a private reranker when daemon-backed"
+                    );
+                    let scores = reranker.score_pairs("q", &["abc"])?;
+                    assert_eq!(scores, vec![3.0]);
+                    assert!(
+                        !reranker.has_private_fallback(),
+                        "normal-sized inputs must stay on the daemon without loading a private reranker"
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(*rr_batches.lock().unwrap(), vec![vec!["abc".to_string()]]);
+        emb_handle.join().unwrap();
+        rr_handle.join().unwrap();
+    }
+
+    #[test]
+    fn with_query_stack_reads_without_write_lock_or_mutating_indexed_at() {
+        use daemon_embed::tests::fp_a;
+
+        struct ConstEmbedder;
+        impl codesage_graph::TextEmbedder for ConstEmbedder {
+            fn bind_fingerprint(
+                &mut self,
+                _expected: &codesage_graph::SemanticFingerprint,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+                Ok(texts.iter().map(|_| vec![0.25; 4]).collect())
+            }
+        }
+
+        let root = attested_root(&fp_a(), 4);
+        let model = EmbeddingConfig::default().model;
+        let writer = open_db_for_model(root.path(), &model, 4).unwrap();
+        writer
+            .insert_chunks(
+                "locked.rs",
+                "rust",
+                &[("fn locked_target() {}", 1, 1, &[0.25; 4])],
+            )
+            .unwrap();
+        // Pin `indexed_at` to a sentinel timestamp so any write-side upsert is immediately visible.
+        writer
+            .execute_raw_for_tests("UPDATE semantic_models SET indexed_at = 1;")
+            .unwrap();
+        // Hold a SQLite write lock across the entire CLI query stack call.
+        writer.execute_raw_for_tests("BEGIN IMMEDIATE;").unwrap();
+
+        let started = std::time::Instant::now();
+        let page = with_query_stack_with(
+            root.path(),
+            |_root, _config| {
+                Ok((
+                    Box::new(ConstEmbedder) as Box<dyn codesage_graph::TextEmbedder>,
+                    4,
+                ))
+            },
+            |_db, _config, _dim| Ok(fp_a()),
+            |db, embedder, _reranker| {
+                let query = embedder.embed_one("locked_target")?;
+                let req = codesage_protocol::SearchRequest {
+                    query: "locked_target".into(),
+                    limit: Some(5),
+                    offset: None,
+                    languages: None,
+                    paths: None,
+                    explain: false,
+                    adaptive_limit: false,
+                };
+                codesage_graph::search_page(db, &query, None, &req)
+            },
+        )
+        .expect("CLI query stack must succeed without waiting on a SQLite write lock");
+        let elapsed = started.elapsed();
+
+        writer.execute_raw_for_tests("ROLLBACK;").unwrap();
+        assert_eq!(page.results.len(), 1);
+        assert!(page.results[0].content.contains("locked_target"));
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "read-only query stack should not block on busy_timeout: {elapsed:?}"
+        );
+        // Verify semantic_models.indexed_at stayed untouched at the sentinel value.
+        writer
+            .execute_raw_for_tests(
+                "CREATE TEMP TABLE indexed_at_check(val INTEGER NOT NULL CHECK(val = 1));
+                 INSERT INTO indexed_at_check SELECT indexed_at FROM semantic_models;",
+            )
+            .expect("CLI query stack must not mutate semantic_models.indexed_at");
+    }
+
+    #[test]
+    fn with_query_stack_selects_exact_dimension_and_handles_pre_0016_schema() {
+        use daemon_embed::tests::fp_a;
+
+        struct ConstEmbedder;
+        impl codesage_graph::TextEmbedder for ConstEmbedder {
+            fn bind_fingerprint(
+                &mut self,
+                _expected: &codesage_graph::SemanticFingerprint,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+                Ok(texts.iter().map(|_| vec![0.25; 4]).collect())
+            }
+        }
+
+        let root = attested_root(&fp_a(), 4);
+        let model = EmbeddingConfig::default().model;
+        // Retain a second chunk table for the same model with a different dimension.
+        {
+            let old = open_db_for_model(root.path(), &model, 2).unwrap();
+            old.insert_chunks("old.rs", "rust", &[("fn old() {}", 1, 1, &[0.5, 0.5])])
+                .unwrap();
+        }
+        // Populate dim=4 and downgrade semantic_models to a pre-0016 shape (no artifact columns).
+        {
+            let cur = open_db_for_model(root.path(), &model, 4).unwrap();
+            let table4 = cur.chunk_table_name().to_string();
+            let table2 = codesage_storage::schema::model_table_name(&model, 2);
+            cur.insert_chunks("cur.rs", "rust", &[("fn cur() {}", 1, 1, &[0.25; 4])])
+                .unwrap();
+            cur.execute_raw_for_tests(&format!(
+                "DROP TABLE semantic_models;
+                 CREATE TABLE semantic_models (
+                     chunk_table TEXT PRIMARY KEY,
+                     model TEXT NOT NULL,
+                     dim INTEGER NOT NULL,
+                     indexed_at INTEGER NOT NULL,
+                     fingerprint TEXT
+                 );
+                 INSERT INTO semantic_models VALUES ('{table2}', '{model}', 2, 1, 'old-fp');
+                 INSERT INTO semantic_models VALUES ('{table4}', '{model}', 4, 2, '{}');",
+                fp_a().as_str()
+            ))
+            .unwrap();
+        }
+
+        let found = with_query_stack_with(
+            root.path(),
+            |_root, _config| {
+                Ok((
+                    Box::new(ConstEmbedder) as Box<dyn codesage_graph::TextEmbedder>,
+                    4,
+                ))
+            },
+            |db, _config, _dim| {
+                let att = db.semantic_attestation()?.expect("pre-0016 attestation");
+                assert_eq!(att.fingerprint, fp_a().as_str());
+                assert!(att.artifact_digest.is_none());
+                assert!(att.artifact_stat_key.is_none());
+                Ok(fp_a())
+            },
+            |db, embedder, _reranker| {
+                let query = embedder.embed_one("cur")?;
+                let req = codesage_protocol::SearchRequest {
+                    query: "cur".into(),
+                    limit: Some(5),
+                    offset: None,
+                    languages: None,
+                    paths: None,
+                    explain: false,
+                    adaptive_limit: false,
+                };
+                codesage_graph::search_page(db, &query, None, &req)
+            },
+        )
+        .expect("exact (model, dim) selection must succeed across retained dim tables and pre-0016 schema");
+        assert_eq!(found.results.len(), 1);
+        assert!(found.results[0].content.contains("fn cur()"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_query_stack_handles_initialized_wal_and_fails_closed_without_sidecars() {
+        use daemon_embed::tests::fp_a;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ConstEmbedder;
+        impl codesage_graph::TextEmbedder for ConstEmbedder {
+            fn bind_fingerprint(
+                &mut self,
+                _expected: &codesage_graph::SemanticFingerprint,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+                Ok(texts.iter().map(|_| vec![0.25; 4]).collect())
+            }
+        }
+        struct RestorePerms {
+            dir: PathBuf,
+            db: PathBuf,
+            shm_blocker: PathBuf,
+        }
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::set_permissions(&self.db, std::fs::Permissions::from_mode(0o600));
+                let _ = std::fs::remove_file(&self.shm_blocker);
+            }
+        }
+
+        let root = attested_root(&fp_a(), 4);
+        let model = EmbeddingConfig::default().model;
+        let cs_dir = root.path().join(PROJECT_DIR);
+        let db_file = cs_dir.join(DB_FILE);
+        let shm_blocker = cs_dir.join(format!("{DB_FILE}-shm"));
+        let keeper = open_db_for_model(root.path(), &model, 4).unwrap();
+        keeper
+            .insert_chunks("wal.rs", "rust", &[("fn wal_ok() {}", 1, 1, &[0.25; 4])])
+            .unwrap();
+        let _restore = RestorePerms {
+            dir: cs_dir.clone(),
+            db: db_file.clone(),
+            shm_blocker: shm_blocker.clone(),
+        };
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&cs_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        // Case 1: initialized WAL sidecars (kept alive by `keeper`) allow read-only search without chmod.
+        let count = with_query_stack_with(
+            root.path(),
+            |_root, _config| {
+                Ok((
+                    Box::new(ConstEmbedder) as Box<dyn codesage_graph::TextEmbedder>,
+                    4,
+                ))
+            },
+            |_db, _config, _dim| Ok(fp_a()),
+            |db, _embedder, _reranker| Ok(db.chunks_for_file("wal.rs")?.len()),
+        )
+        .expect("initialized WAL must serve read-only queries on 0555/0444 index");
+        assert_eq!(count, 1);
+        assert_eq!(
+            std::fs::metadata(&cs_dir).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(
+            std::fs::metadata(&db_file).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+
+        // Case 2: once WAL sidecars are unavailable (blocked deterministically by a dangling
+        // symlink at `index.db-shm` so `O_NOFOLLOW` fails even under root privileges), open
+        // fails closed with a SQLite error without widening permissions.
+        std::fs::set_permissions(&cs_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(keeper);
+        std::os::unix::fs::symlink(cs_dir.join("missing-shm-target"), &shm_blocker).unwrap();
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&cs_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = with_query_stack_with(
+            root.path(),
+            |_root, _config| {
+                Ok((
+                    Box::new(ConstEmbedder) as Box<dyn codesage_graph::TextEmbedder>,
+                    4,
+                ))
+            },
+            |_db, _config, _dim| Ok(fp_a()),
+            |_db, _embedder, _reranker| Ok(()),
+        )
+        .expect_err("unavailable WAL sidecars must fail closed");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("failed to open index database"),
+            "unexpected error: {rendered}"
+        );
+        assert!(
+            err.chain().any(|cause| cause.is::<rusqlite::Error>()),
+            "unavailable WAL sidecar must fail with a SQLite error: {rendered}"
+        );
+        assert_eq!(
+            std::fs::metadata(&cs_dir).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(
+            std::fs::metadata(&db_file).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+    }
+
+    #[test]
+    fn with_query_stack_unindexed_model_returns_stale_index_before_fingerprint_or_reranker() {
+        struct ConstEmbedder;
+        impl codesage_graph::TextEmbedder for ConstEmbedder {
+            fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+                Ok(texts.iter().map(|_| vec![0.25; 4]).collect())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cs_dir = dir.path().join(PROJECT_DIR);
+        std::fs::create_dir_all(&cs_dir).unwrap();
+        std::fs::write(
+            cs_dir.join("config.toml"),
+            format!(
+                "[embedding]\nmodel = {:?}\ndevice = \"cpu\"\nreranker = \"missing-reranker\"\n",
+                EmbeddingConfig::default().model
+            ),
+        )
+        .unwrap();
+        // Structural-only DB: no chunk table for the configured (model, dim).
+        drop(open_db(dir.path()).unwrap());
+
+        let result = with_query_stack_inner(
+            dir.path(),
+            |_root, _config| {
+                Ok((
+                    Box::new(ConstEmbedder) as Box<dyn codesage_graph::TextEmbedder>,
+                    4,
+                ))
+            },
+            |_db, _config, _dim| anyhow::bail!("fingerprint must not run for an unindexed model"),
+            |_root, _model, _device| panic!("reranker must not initialize for an unindexed model"),
+            |_db, _embedder, _reranker| -> Result<()> {
+                panic!("unindexed model must not reach retrieval")
+            },
+        );
+        assert_eq!(exit_code_for(&result), EXIT_STALE_INDEX);
+        let err = result.unwrap_err();
+        assert!(
+            err.downcast_ref::<codesage_graph::StaleSemanticTable>()
+                .is_some(),
+            "expected StaleSemanticTable: {err:#}"
+        );
+        assert!(
+            err.to_string().contains("codesage index --full"),
+            "missing rebuild guidance: {err:#}"
+        );
     }
 
     struct ReindexDuringQueryEmbedding {

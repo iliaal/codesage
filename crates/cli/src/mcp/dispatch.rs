@@ -552,7 +552,11 @@ impl CodeSageServer {
             || !cached.stable
             || before.as_ref() != Some(&cached.generation)
             || before != after
-            || !db.path_still_matches_open_file(&state.db_path)?;
+            || !super::overview_cache::attest_database_for_generation(
+                &db,
+                &state.db_path,
+                &cached.generation,
+            )?;
         let ranking = if changed {
             if request.class == WorkClass::Interactive {
                 return Err(NeedsAnalysis.into());
@@ -1487,6 +1491,98 @@ mod tests {
             .collect();
         snapshot_files.sort();
         assert_eq!(snapshot_files, expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn with_cached_snapshot_rejects_device_mismatch_with_identical_inode() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        index_fixture(&root.join(".codesage"), "cached", 2);
+        let server = CodeSageServer::new();
+        server
+            .resolve_project_inner(root.to_str().unwrap())
+            .unwrap();
+        let request = fixture_request(&server, &root, "project_overview");
+        let cached = server.ranking_for(&request).await.unwrap();
+        assert!(cached.stable);
+
+        let db_path = root.join(".codesage/index.db");
+        let (dev, ino) = cached.generation.file_identity();
+
+        // Positive path: exact `(dev, ino)` reuses `cached.ranking`, and `Database::matches_open_file_identity`
+        // directly rejects `dev ^ 1` with the same inode while `HAS_MOVED` still returns `true`.
+        server
+            .with_cached_snapshot(
+                &request,
+                &cached,
+                &SnapshotHooks::default(),
+                |_root, db, ranking, changed| {
+                    assert!(!changed, "exact (dev, ino) match must reuse cached ranking");
+                    assert!(std::ptr::eq(ranking, cached.ranking.as_ref()));
+                    assert_eq!(db.open_file_identity(), Some((dev, ino)));
+                    assert!(
+                        db.path_still_matches_open_file(&db_path).unwrap(),
+                        "precondition: HAS_MOVED alone accepts the open handle"
+                    );
+                    assert!(
+                        !db.matches_open_file_identity(&db_path, dev ^ 1, ino)
+                            .unwrap(),
+                        "Database::matches_open_file_identity must reject device mismatch with identical inode"
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        // Keep `cached.generation == before == after` so earlier generation equality checks
+        // do NOT short-circuit, and inject `dev ^ 1` into the open-handle identity only
+        // (inode unchanged). Both Analysis and Interactive lanes must fail strictly on
+        // `(dev, ino)` attestation even though `path_still_matches_open_file` returns `true`.
+        super::super::overview_cache::with_test_open_handle_device_xor(1, || {
+            server
+                .with_cached_snapshot(
+                    &request,
+                    &cached,
+                    &SnapshotHooks::default(),
+                    |snap_root, db, ranking, changed| {
+                        assert_eq!(
+                            server
+                                .snapshot_generation(snap_root, &db_path, &request.control)
+                                .unwrap()
+                                .as_ref(),
+                            Some(&cached.generation),
+                            "generations must stay equal so attestation is the failing gate"
+                        );
+                        assert!(
+                            db.path_still_matches_open_file(&db_path).unwrap(),
+                            "inode-only HAS_MOVED would have accepted this open handle"
+                        );
+                        assert!(
+                            changed,
+                            "Analysis lane must recompute when open-handle device mismatches"
+                        );
+                        assert!(!std::ptr::eq(ranking, cached.ranking.as_ref()));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+
+            let mut interactive = (*request).clone();
+            interactive.class = WorkClass::Interactive;
+            let err = server
+                .with_cached_snapshot(
+                    &interactive,
+                    &cached,
+                    &SnapshotHooks::default(),
+                    |_root, _db, _ranking, _changed| Ok(()),
+                )
+                .unwrap_err();
+            assert!(
+                err.is::<NeedsAnalysis>(),
+                "Interactive lane must return NeedsAnalysis on open-handle device mismatch, got: {err:#}"
+            );
+        });
     }
 
     #[tokio::test]

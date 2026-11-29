@@ -19,7 +19,6 @@ use codesage_protocol::FileInfo;
 use codesage_storage::Database;
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::lockfile;
@@ -45,8 +44,16 @@ const DEFAULT_IDLE_SECS: u64 = 1800;
 /// Lock contention does not count toward this limit.
 const MAX_REMOVAL_FAILURES: u32 = 10;
 
+/// An embedder session paired with the artifact digest captured when it loaded,
+/// so an in-place artifact replacement cannot masquerade as the cached session.
+#[derive(Clone)]
+pub(crate) struct ProvidedEmbedder {
+    pub(crate) model: Arc<crate::shared_model::FairMutex<Embedder>>,
+    pub(crate) artifact_digest: String,
+}
+
 /// Lazy model lookup: daemon watchers share the pool; standalone watchers load privately.
-pub type EmbedderProvider = Arc<dyn Fn() -> Result<Arc<Mutex<Embedder>>> + Send + Sync>;
+pub(crate) type EmbedderProvider = Arc<dyn Fn() -> Result<ProvidedEmbedder> + Send + Sync>;
 
 /// Foreground PIDs may be signalled; daemon threads must stop through the disabled marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,7 +109,7 @@ impl EmbedderHandle {
 enum EmbedderLookup {
     /// Semantic indexing is off for this watcher: nothing to embed.
     Disabled,
-    Loaded(Arc<Mutex<Embedder>>),
+    Loaded(ProvidedEmbedder),
     /// Semantic indexing is on and the model did not load; the semantic rows
     /// of every path in the pass are stale until a retry.
     LoadFailed,
@@ -995,7 +1002,7 @@ fn semantic_reindex_batch_authorized(
     embedder: &mut EmbedderHandle,
     files: &[FileInfo],
 ) -> Result<Vec<String>, WorkOutcome> {
-    let emb_arc = match embedder.get() {
+    let provided = match embedder.get() {
         EmbedderLookup::Loaded(emb) => emb,
         // A missing model must not attest unwritten semantic rows as current.
         EmbedderLookup::Disabled | EmbedderLookup::LoadFailed => return Err(WorkOutcome::Failed),
@@ -1014,9 +1021,13 @@ fn semantic_reindex_batch_authorized(
             return Err(WorkOutcome::Failed);
         }
     };
-    let dim = emb_arc.lock().dim();
+    let dim = provided.model.lock().dim();
     let batch_size = config.embed_config.effective_batch_size().ok();
-    let mut emb = crate::shared_model::SharedEmbedder::new(emb_arc, batch_size);
+    let mut emb = crate::shared_model::SharedEmbedder::with_loaded_artifact_digest(
+        provided.model,
+        batch_size,
+        provided.artifact_digest,
+    );
     let db = match Database::open_for_model(&config.db_path, &config.embed_config.model, dim) {
         Ok(db) => db,
         Err(e) => {
@@ -1778,7 +1789,7 @@ fn run_bulk_incremental_authorized(
         }
     }
 
-    let emb_arc = match embedder.get() {
+    let provided = match embedder.get() {
         EmbedderLookup::Disabled => return WorkOutcome::Done,
         EmbedderLookup::Loaded(emb) => emb,
         EmbedderLookup::LoadFailed => {
@@ -1788,9 +1799,13 @@ fn run_bulk_incremental_authorized(
         }
     };
     {
-        let dim = emb_arc.lock().dim();
+        let dim = provided.model.lock().dim();
         let batch_size = config.embed_config.effective_batch_size().ok();
-        let mut emb = crate::shared_model::SharedEmbedder::new(emb_arc, batch_size);
+        let mut emb = crate::shared_model::SharedEmbedder::with_loaded_artifact_digest(
+            provided.model,
+            batch_size,
+            provided.artifact_digest,
+        );
         let db = match Database::open_for_model(&config.db_path, &config.embed_config.model, dim) {
             Ok(db) => db,
             Err(e) => {
@@ -2828,8 +2843,15 @@ mod tests {
         let mut config = test_config(root);
         config.embed_config.model = "jinaai/jina-embeddings-v2-base-code".into();
         config.embed_config.device = "gpu".into();
-        let model = Arc::new(Mutex::new(Embedder::new(&config.embed_config).unwrap()));
-        let shared = model.clone();
+        let model = Arc::new(crate::shared_model::FairMutex::new(
+            Embedder::new(&config.embed_config).unwrap(),
+        ));
+        let artifact_digest =
+            codesage_embed::fingerprint::model_artifact_digest(model.lock().artifacts()).unwrap();
+        let shared = ProvidedEmbedder {
+            model: model.clone(),
+            artifact_digest: artifact_digest.clone(),
+        };
         let provider: EmbedderProvider = Arc::new(move || Ok(shared.clone()));
         assert_eq!(
             run_bulk_incremental(&config, &mut EmbedderHandle::new(Some(provider.clone()))),
@@ -2871,7 +2893,10 @@ mod tests {
                 )?;
                 saturate_admission(&producer);
             }
-            Ok(model.clone())
+            Ok(ProvidedEmbedder {
+                model: model.clone(),
+                artifact_digest: artifact_digest.clone(),
+            })
         }));
         let mut fresh_config = test_config(root);
         fresh_config.db_path = root.join(".codesage/fresh.db");

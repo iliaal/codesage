@@ -2,6 +2,11 @@
 
 ### Fixed
 
+- CLI semantic `search` and `export` skip eager private `Reranker` loading when backed by the daemon, open indexes read-only by exact `(model, dim)` without SQLite write locks or permission hardening, handle pre-0016 `semantic_models` schemas cleanly, and return actionable stale-index guidance before fingerprint/reranker setup.
+- MCP `IndexFactsCache` populates on read-only enveloped tools using a single symlink-guarded config snapshot and exact open-handle `(st_dev, st_ino)` database attestation across `envelope`, `overview_cache`, and `dispatch`.
+- `shared_model::FairMutex` preserves FIFO waiter turns across 25 ms cancellation checkpoints; `DaemonEmbedder` forcibly tears down stalled Unix sockets on timeout and forwards explicit `--batch-size` / `CODESAGE_BATCH_SIZE` overrides (including on initial probes) without overriding daemon defaults on unflagged CLI runs.
+- Foreground `watch run` memoizes its embedder session keyed on authorization and artifact identity with load-time digest verification (matching pooled MCP/daemon watchers).
+- `codesage doctor` opens all index checks read-only without `chmod` mutations and reports database count, disk metadata, semantic freshness, and MCP exit errors cleanly instead of swallowing them.
 - Feature mapping honors directory-shaped `[index].exclude_patterns` and root-anchored `.gitignore`/`.ignore` rules across all language mappers (bumping `MAPPER_OUTPUT_VERSION` to 13), propagates walk/read/ignore-file errors and exact cap truncations to skip stale-feature GC and preserve existing ownership/trust boundaries, and still purges explicitly excluded features on partial passes.
 - C++ trust-boundary detection matches `boost/asio/`, `asio/`, and `pqxx/` subheader prefixes (bumping structural `trust-boundaries` version to 10).
 - `Handle` validates relative paths losslessly (`Handle::normalize_relative_path` / `Handle::relative_path`, rejecting raw `#` and Unix literal `\`), omits unparseable handles from wire serialization and optional JSON schemas, escapes rejected-path diagnostics, and discloses `unsupported_paths` in coverage surveys and coverage fractions.

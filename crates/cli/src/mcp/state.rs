@@ -13,25 +13,33 @@ use parking_lot::Mutex;
 
 use super::CodeSageServer;
 use super::error::{DOCTOR_COMMAND, ErrorCode, McpError, ONBOARD_COMMAND};
-use super::params::{EmbedTextsResult, RerankPairsParams, RerankPairsResult};
+use super::params::{EmbedTextsParams, EmbedTextsResult, RerankPairsParams, RerankPairsResult};
 
 const MCP_TEST_QUERY_EMBEDDING_ENV: &str = "CODESAGE_MCP_TEST_QUERY_EMBEDDING";
 
 /// Bound debug-override dimensions before selecting a chunk table.
 const MAX_TEST_QUERY_EMBEDDING_DIM: usize = 4096;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigStamp {
+    Missing,
+    Regular(Option<std::time::SystemTime>),
+    Rejected,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ProjectState {
     pub(super) db_path: PathBuf,
     pub(super) embedding_config: EmbeddingConfig,
-    embedding_config_error: Option<String>,
+    pub(super) embedding_config_error: Option<String>,
     /// `[index] watch` from the project config: `Some(true)` asks for a live
     /// watcher on the first call of any kind, `Some(false)` refuses one, and
     /// `None` (the default) starts it on the first semantic query only.
     watch: Option<bool>,
     exclude_patterns: Vec<String>,
-    /// Revalidate each resolution so config edits, creation, and deletion invalidate cached state.
-    config_mtime: Option<std::time::SystemTime>,
+    /// Revalidate each resolution so config edits, creation, deletion, and
+    /// symlink replacements (including dangling symlinks) invalidate cached state.
+    config_stamp: ConfigStamp,
 }
 
 impl ProjectState {
@@ -50,7 +58,7 @@ impl ProjectState {
 
     fn config_changed(&self) -> bool {
         match self.config_path() {
-            Some(path) => config_toml_mtime(&path) != self.config_mtime,
+            Some(path) => config_toml_stamp(&path) != self.config_stamp,
             None => true,
         }
     }
@@ -61,13 +69,21 @@ impl ProjectState {
     }
 }
 
-fn config_toml_mtime(path: &Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+fn config_toml_stamp(path: &Path) -> ConfigStamp {
+    if crate::fsguard::reject_symlinked_project_dir(path).is_err() {
+        return ConfigStamp::Rejected;
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ConfigStamp::Missing,
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => ConfigStamp::Rejected,
+        Ok(meta) => ConfigStamp::Regular(meta.modified().ok()),
+        Err(_) => ConfigStamp::Rejected,
+    }
 }
 
 #[derive(Debug)]
-struct LoadedEmbeddingConfig {
-    config: EmbeddingConfig,
+pub(super) struct LoadedEmbeddingConfig {
+    pub(super) config: EmbeddingConfig,
     semantic_error: Option<String>,
     watch: Option<bool>,
     exclude_patterns: Vec<String>,
@@ -83,8 +99,23 @@ fn watcher_start_wanted(config_watch: Option<bool>, semantic_query: bool) -> boo
     }
 }
 
+/// A pooled model paired with the artifact digest verified at load time.
+struct LoadedModel<T> {
+    model: Arc<FairMutex<T>>,
+    artifact_digest: Option<String>,
+}
+
+impl<T> Clone for LoadedModel<T> {
+    fn clone(&self) -> Self {
+        Self {
+            model: Arc::clone(&self.model),
+            artifact_digest: self.artifact_digest.clone(),
+        }
+    }
+}
+
 /// Per-key locks serialize cold loads without blocking unrelated model keys.
-type ModelSlot<T> = Arc<Mutex<Option<Arc<Mutex<T>>>>>;
+type ModelSlot<T> = Arc<FairMutex<Option<LoadedModel<T>>>>;
 
 /// The enclosing map mutex protects `last_used`.
 struct ModelEntry<T> {
@@ -94,30 +125,57 @@ struct ModelEntry<T> {
 
 type ModelMap<T> = Mutex<HashMap<String, ModelEntry<T>>>;
 
-use crate::shared_model::{model_lock, run_encoded_plan_fairly};
+use crate::shared_model::{FairMutex, model_lock, run_encoded_plan_fairly};
 
 /// Hold the map lock only for lookup; load under the per-key lock to prevent duplicate sessions.
-fn get_or_load_slot<T, F>(map: &ModelMap<T>, key: String, load: F) -> Result<Arc<Mutex<T>>>
+fn get_or_load_slot_with_digest<T, F>(
+    map: &ModelMap<T>,
+    key: String,
+    load: F,
+) -> Result<(Arc<FairMutex<T>>, Option<String>)>
 where
-    F: FnOnce() -> Result<T>,
+    F: FnOnce() -> Result<(T, Option<String>)>,
 {
     let slot = {
         let mut guard = map.lock();
         let entry = guard.entry(key).or_insert_with(|| ModelEntry {
-            slot: Arc::new(Mutex::new(None)),
+            slot: Arc::new(FairMutex::new(None)),
             last_used: Instant::now(),
         });
         entry.last_used = Instant::now();
         entry.slot.clone()
     };
     let mut slot_guard = model_lock(&slot)?;
-    if let Some(arc) = slot_guard.as_ref() {
-        return Ok(arc.clone());
+    if let Some(loaded) = slot_guard.as_ref() {
+        return Ok((Arc::clone(&loaded.model), loaded.artifact_digest.clone()));
     }
-    let value = load()?;
-    let arc = Arc::new(Mutex::new(value));
-    *slot_guard = Some(arc.clone());
-    Ok(arc)
+    let (value, artifact_digest) = load()?;
+    let model = Arc::new(FairMutex::new(value));
+    *slot_guard = Some(LoadedModel {
+        model: Arc::clone(&model),
+        artifact_digest: artifact_digest.clone(),
+    });
+    Ok((model, artifact_digest))
+}
+
+#[cfg(test)]
+fn get_or_load_slot<T, F>(map: &ModelMap<T>, key: String, load: F) -> Result<Arc<FairMutex<T>>>
+where
+    F: FnOnce() -> Result<T>,
+{
+    get_or_load_slot_with_digest(map, key, || Ok((load()?, None))).map(|(model, _)| model)
+}
+
+/// Authorization runs before the slot lookup, not merely inside the cold loader.
+fn get_or_load_authorized_slot_with_digest<T, I>(
+    map: &ModelMap<T>,
+    model: &str,
+    identity: impl FnOnce() -> Result<(String, I)>,
+    load: impl FnOnce(I) -> Result<(T, Option<String>)>,
+) -> Result<(Arc<FairMutex<T>>, Option<String>)> {
+    let policy = codesage_embed::model::ModelAuthorization::current().pool_key(model)?;
+    let (id, context) = identity()?;
+    get_or_load_slot_with_digest(map, format!("{policy}|{id}"), || load(context))
 }
 
 /// Authorization runs before the slot lookup, not merely inside the cold loader.
@@ -126,9 +184,14 @@ fn get_or_load_authorized_slot<T>(
     model: &str,
     identity: impl FnOnce() -> Result<String>,
     load: impl FnOnce() -> Result<T>,
-) -> Result<Arc<Mutex<T>>> {
-    let policy = codesage_embed::model::ModelAuthorization::current().pool_key(model)?;
-    get_or_load_slot(map, format!("{policy}|{}", identity()?), load)
+) -> Result<Arc<FairMutex<T>>> {
+    get_or_load_authorized_slot_with_digest(
+        map,
+        model,
+        || Ok((identity()?, ())),
+        |()| Ok((load()?, None)),
+    )
+    .map(|(model, _)| model)
 }
 
 /// Shrink arenas only for idle entries whose pool slot holds the sole
@@ -160,15 +223,15 @@ fn shrink_idle_from_map_with_hook<T>(
     mut shrink: impl FnMut(&mut T) -> Result<bool>,
     between_scan_and_shrink: impl FnOnce(),
 ) -> usize {
-    let candidates: Vec<(Arc<Mutex<T>>, Instant)> = {
+    let candidates: Vec<(Arc<FairMutex<T>>, Instant)> = {
         let guard = map.lock();
         guard
             .values()
             .filter_map(|entry| {
                 let slot = entry.slot.try_lock()?;
                 match slot.as_ref() {
-                    Some(arc) if Arc::strong_count(arc) == 1 => {
-                        Some((arc.clone(), entry.last_used))
+                    Some(loaded) if Arc::strong_count(&loaded.model) == 1 => {
+                        Some((Arc::clone(&loaded.model), entry.last_used))
                     }
                     _ => None,
                 }
@@ -239,7 +302,7 @@ fn evict_idle_from_map_with<T>(
     timeout: Duration,
     mut last_activity: impl FnMut(&T) -> Option<Instant>,
 ) -> usize {
-    let mut taken: Vec<Arc<Mutex<T>>> = Vec::new();
+    let mut taken: Vec<LoadedModel<T>> = Vec::new();
     {
         let mut guard = map.lock();
         guard.retain(|_key, entry| {
@@ -250,8 +313,8 @@ fn evict_idle_from_map_with<T>(
                 return true; // busy (loading or cloning); leave it
             };
             match slot_guard.as_ref() {
-                Some(arc) if Arc::strong_count(arc) == 1 => {
-                    let Some(model) = arc.try_lock() else {
+                Some(loaded) if Arc::strong_count(&loaded.model) == 1 => {
+                    let Some(model) = loaded.model.try_lock() else {
                         return true;
                     };
                     if let Some(at) = last_activity(&model)
@@ -722,25 +785,38 @@ fn model_error(context: &str, error: anyhow::Error) -> anyhow::Error {
         .into()
 }
 
-/// [`embedder_pool_key`] over the model files a load would open, resolving
-/// them (downloading on a cache miss) exactly as `Embedder::new` is about to.
-fn resolved_embedder_pool_key(config: &EmbeddingConfig) -> Result<String> {
+/// Resolve the pool key and artifact digest over the model files a load would
+/// open, resolving them (downloading on a cache miss) as `Embedder::new` is
+/// about to.
+fn resolved_embedder_identity(config: &EmbeddingConfig) -> Result<(String, String)> {
     config.effective_batch_size()?;
     codesage_embed::config::validate_device(&config.device)?;
     let artifacts = codesage_embed::model::resolve_model_artifacts(&config.model, &config.device)
         .with_context(|| format!("resolving model files for {:?}", config.model))?;
     let digest = codesage_embed::fingerprint::model_artifact_digest(&artifacts)?;
-    embedder_pool_key(config, &digest)
+    let key = embedder_pool_key(config, &digest)?;
+    Ok((key, digest))
 }
 
-/// Derive the fingerprint from the session's actual loaded artifacts and
-/// execution provider so a CUDA-to-CPU fallback digests the portable graph it
-/// runs rather than the configured CUDA graph.
+#[cfg(test)]
+fn resolved_embedder_pool_key(config: &EmbeddingConfig) -> Result<String> {
+    resolved_embedder_identity(config).map(|(key, _)| key)
+}
+
+/// Derive the fingerprint from the session's load-time verified artifact digest
+/// and actual execution provider so post-lookup file replacements cannot relabel
+/// a resident session and CUDA-to-CPU fallbacks attest the portable graph they run.
 fn session_fingerprint(
     config: &EmbeddingConfig,
     embedder: &Embedder,
-) -> Result<codesage_graph::SemanticFingerprint> {
-    embedder.fingerprint(config)
+    artifact_digest: &str,
+) -> codesage_graph::SemanticFingerprint {
+    codesage_graph::SemanticFingerprint::with_artifact_digest(
+        config,
+        embedder.dim(),
+        artifact_digest,
+    )
+    .with_execution_provider(embedder.execution_provider())
 }
 
 /// Keep the final compatibility check, inference, and every retrieval read on one generation.
@@ -1036,7 +1112,7 @@ impl CodeSageServer {
         let db_path = codesage_dir.join("index.db");
         let config_path = codesage_dir.join("config.toml");
         // Stat before reading so a racing replacement leaves an old stamp and forces a reload.
-        let config_mtime = config_toml_mtime(&config_path);
+        let config_stamp = config_toml_stamp(&config_path);
         let embedding_config = load_embedding_config(&config_path);
         let state = ProjectState {
             db_path: db_path.clone(),
@@ -1044,7 +1120,7 @@ impl CodeSageServer {
             embedding_config_error: embedding_config.semantic_error,
             watch: embedding_config.watch,
             exclude_patterns: embedding_config.exclude_patterns,
-            config_mtime,
+            config_stamp,
         };
         // Keep structural calls available, but never cache errors that a config repair can fix.
         if read_only || state.embedding_config_error.is_some() {
@@ -1119,8 +1195,14 @@ impl CodeSageServer {
                 let cfg = state.embedding_config.clone();
                 let root = root.to_path_buf();
                 Some(Arc::new(move || {
-                    codesage_embed::model::ModelAuthorization::for_project(&root)
-                        .scope(|| server.get_or_load_embedder(&cfg))
+                    codesage_embed::model::ModelAuthorization::for_project(&root).scope(|| {
+                        let (model, artifact_digest) =
+                            server.get_or_load_embedder_with_digest(&cfg)?;
+                        Ok(crate::statewatcher::ProvidedEmbedder {
+                            model,
+                            artifact_digest,
+                        })
+                    })
                 }))
             };
 
@@ -1168,30 +1250,60 @@ impl CodeSageServer {
         }
     }
 
-    fn get_or_load_embedder(&self, config: &EmbeddingConfig) -> Result<Arc<Mutex<Embedder>>> {
-        let load = || -> Result<Arc<Mutex<Embedder>>> {
-            get_or_load_authorized_slot(
+    fn get_or_load_embedder_with_digest(
+        &self,
+        config: &EmbeddingConfig,
+    ) -> Result<(Arc<FairMutex<Embedder>>, String)> {
+        let load = || -> Result<(Arc<FairMutex<Embedder>>, String)> {
+            let (model, digest) = get_or_load_authorized_slot_with_digest(
                 &self.state.embedders,
                 &config.model,
-                || resolved_embedder_pool_key(config),
-                || {
-                    Embedder::new(config).with_context(|| {
+                || resolved_embedder_identity(config),
+                |expected_digest| {
+                    let embedder = Embedder::new(config).with_context(|| {
                         format!(
                             "loading embedding model '{}' on device '{}'",
                             config.model, config.device
                         )
-                    })
+                    })?;
+                    let loaded_digest =
+                        codesage_embed::fingerprint::model_artifact_digest(embedder.artifacts())?;
+                    if embedder.execution_provider()
+                        == codesage_embed::fingerprint::configured_execution_provider(
+                            &config.device,
+                        )
+                    {
+                        anyhow::ensure!(
+                            loaded_digest == expected_digest,
+                            "model artifacts changed while loading pooled embedder '{}' \
+                             (expected {expected_digest}, loaded {loaded_digest})",
+                            config.model
+                        );
+                    }
+                    Ok((embedder, Some(loaded_digest)))
                 },
-            )
+            )?;
+            let artifact_digest = digest.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "pooled embedding session for '{}' is missing its load-time artifact digest",
+                    config.model
+                )
+            })?;
+            Ok((model, artifact_digest))
         };
         load().map_err(|error| model_error("embedding model unavailable", error))
+    }
+
+    fn get_or_load_embedder(&self, config: &EmbeddingConfig) -> Result<Arc<FairMutex<Embedder>>> {
+        self.get_or_load_embedder_with_digest(config)
+            .map(|(model, _)| model)
     }
 
     fn get_or_load_reranker(
         &self,
         reranker_model: &str,
         device: &str,
-    ) -> Result<Arc<Mutex<Reranker>>> {
+    ) -> Result<Arc<FairMutex<Reranker>>> {
         get_or_load_authorized_slot(
             &self.state.rerankers,
             reranker_model,
@@ -1459,62 +1571,56 @@ impl CodeSageServer {
     /// Embed with the configured resident model; empty texts probe its identity.
     /// Non-empty requests must supply the full fingerprint, since model name and
     /// dimension alone cannot detect pooling, device, or artifact changes.
-    pub(super) fn embed_texts_for(
-        &self,
-        project: &str,
-        model: &str,
-        expected_fingerprint: Option<&str>,
-        texts: &[String],
-    ) -> Result<EmbedTextsResult> {
+    pub(super) fn embed_texts_for(&self, params: &EmbedTextsParams) -> Result<EmbedTextsResult> {
         let started = Instant::now();
         let mut stats = codesage_embed::model::EmbedStats::default();
         let mut timing = EmbedTiming::default();
-        let result = self.embed_texts_inner(
-            project,
-            model,
-            expected_fingerprint,
-            texts,
-            &mut stats,
-            &mut timing,
+        let result = self.embed_texts_inner(params, &mut stats, &mut timing);
+        log_embed_execution(
+            &params.project,
+            &params.model,
+            &params.texts,
+            &stats,
+            &timing,
+            started,
+            &result,
         );
-        log_embed_execution(project, model, texts, &stats, &timing, started, &result);
         result
     }
 
     fn embed_texts_inner(
         &self,
-        project: &str,
-        model: &str,
-        expected_fingerprint: Option<&str>,
-        texts: &[String],
+        params: &EmbedTextsParams,
         stats: &mut codesage_embed::model::EmbedStats,
         timing: &mut EmbedTiming,
     ) -> Result<EmbedTextsResult> {
-        let state = self.resolve_project(project)?;
+        let state = self.resolve_project(&params.project)?;
         state.model_authorization().scope(|| {
             let config = self.semantic_embedding_config(&state)?;
-            if config.model != model {
+            if config.model != params.model {
                 bail!(
                     "daemon serves model {:?} for this project, caller asked for {:?}; \
                  re-run after the config change settles or embed privately",
                     config.model,
-                    model
+                    params.model
                 );
             }
-            let batch_size = config.effective_batch_size()?;
-            let embedder_arc = self.get_or_load_embedder(config)?;
-            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let batch_size = resolve_embed_texts_batch_size(config, params.batch_size)?;
+            let mut request_config = config.clone();
+            request_config.set_batch_size_override(batch_size);
+            let (embedder_arc, artifact_digest) =
+                self.get_or_load_embedder_with_digest(&request_config)?;
+            let refs: Vec<&str> = params.texts.iter().map(String::as_str).collect();
             let embedder = model_lock(&embedder_arc)?;
             timing.ready = Some(Instant::now());
             let dim = embedder.dim();
-            let fingerprint = session_fingerprint(config, &embedder);
+            let fingerprint = session_fingerprint(&request_config, &embedder, &artifact_digest);
             let planner = embedder.planner_with_limit(batch_size);
-            parking_lot::MutexGuard::unlock_fair(embedder);
-            let fingerprint = fingerprint?;
+            drop(embedder);
             check_expected_fingerprint(
-                expected_fingerprint,
+                params.fingerprint.as_deref(),
                 fingerprint.as_str(),
-                texts.is_empty(),
+                params.texts.is_empty(),
             )?;
             let plan = planner.plan(&refs)?;
             // Every batch locks this same `Arc`. Eviction only removes a pool
@@ -1524,7 +1630,7 @@ impl CodeSageServer {
             let embeddings =
                 run_encoded_plan_fairly(&embedder_arc, &plan, stats, &mut timing.batch_lock_wait)?;
             Ok(EmbedTextsResult {
-                model: config.model.clone(),
+                model: request_config.model.clone(),
                 dim,
                 fingerprint: fingerprint.as_str().to_string(),
                 embeddings,
@@ -1555,17 +1661,15 @@ impl CodeSageServer {
         } else {
             let reranker = self.get_or_load_reranker(&params.model, &params.device)?;
             let deadline = std::time::Instant::now() + Duration::from_secs(120);
-            loop {
+            let mut guard = reranker.lock_while(|| {
                 anyhow::ensure!(!cancelled(), "rerank_pairs request cancelled");
                 anyhow::ensure!(
                     std::time::Instant::now() < deadline,
                     "rerank_pairs timed out waiting for the pooled reranker"
                 );
-                if let Some(mut guard) = reranker.try_lock_for(Duration::from_millis(25)) {
-                    anyhow::ensure!(!cancelled(), "rerank_pairs request cancelled");
-                    break guard.score_pairs(&params.query, &documents)?;
-                }
-            }
+                Ok(())
+            })?;
+            guard.score_pairs(&params.query, &documents)?
         };
         crate::query_reranker::check_scores(&scores, documents.len())?;
         Ok(RerankPairsResult {
@@ -1593,7 +1697,7 @@ impl CodeSageServer {
                 });
             }
             let db = self.open_db_for(&state)?;
-            let embedder_arc = self.get_or_load_embedder(config)?;
+            let (embedder_arc, artifact_digest) = self.get_or_load_embedder_with_digest(config)?;
             let reranker_arc = config
                 .reranker
                 .as_deref()
@@ -1607,8 +1711,9 @@ impl CodeSageServer {
             });
 
             let mut guard = model_lock(&embedder_arc)?;
-            // Config compatibility is insufficient: verify the resident execution provider too.
-            let produces = session_fingerprint(config, &guard)?;
+            // Config compatibility is insufficient: verify the resident execution provider
+            // and load-time artifact digest rather than re-hashing live paths.
+            let produces = session_fingerprint(config, &guard, &artifact_digest);
             with_query_snapshot(
                 &db,
                 &produces,
@@ -1616,6 +1721,29 @@ impl CodeSageServer {
                 |db, embedding| f(db, embedding, rerank_fn),
             )
         })
+    }
+}
+
+fn resolve_embed_texts_batch_size(
+    config: &EmbeddingConfig,
+    requested: Option<usize>,
+) -> Result<std::num::NonZeroUsize> {
+    match requested {
+        Some(n) => {
+            let max = codesage_embed::config::MAX_BATCH_SIZE;
+            let nz = std::num::NonZeroUsize::new(n).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid embed_texts batch_size {n}: expected a positive integer (1..={max})"
+                )
+            })?;
+            anyhow::ensure!(
+                nz.get() <= max,
+                "embed_texts batch_size {} exceeds max supported batch size {max}",
+                nz.get()
+            );
+            Ok(nz)
+        }
+        None => config.effective_batch_size(),
     }
 }
 
@@ -1698,6 +1826,28 @@ fn log_embed_execution(
 
 /// Config failures disable semantic tools but preserve structural queries.
 /// CLI indexing still rejects the malformed config.
+pub(super) fn parse_embedding_config(
+    content: &str,
+) -> std::result::Result<LoadedEmbeddingConfig, toml::de::Error> {
+    #[derive(serde::Deserialize)]
+    struct IndexSection {
+        watch: Option<bool>,
+        #[serde(default)]
+        exclude_patterns: Vec<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Config {
+        embedding: Option<EmbeddingConfig>,
+        index: Option<IndexSection>,
+    }
+    toml::from_str::<Config>(content).map(|parsed| LoadedEmbeddingConfig {
+        config: parsed.embedding.unwrap_or_default(),
+        semantic_error: None,
+        watch: parsed.index.as_ref().and_then(|i| i.watch),
+        exclude_patterns: parsed.index.map(|i| i.exclude_patterns).unwrap_or_default(),
+    })
+}
+
 fn load_embedding_config(path: &Path) -> LoadedEmbeddingConfig {
     let content = match crate::fsguard::read_state_to_string(path) {
         Ok(c) => c,
@@ -1726,24 +1876,8 @@ fn load_embedding_config(path: &Path) -> LoadedEmbeddingConfig {
             };
         }
     };
-    #[derive(serde::Deserialize)]
-    struct IndexSection {
-        watch: Option<bool>,
-        #[serde(default)]
-        exclude_patterns: Vec<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Config {
-        embedding: Option<EmbeddingConfig>,
-        index: Option<IndexSection>,
-    }
-    match toml::from_str::<Config>(&content) {
-        Ok(parsed) => LoadedEmbeddingConfig {
-            config: parsed.embedding.unwrap_or_default(),
-            semantic_error: None,
-            watch: parsed.index.as_ref().and_then(|i| i.watch),
-            exclude_patterns: parsed.index.map(|i| i.exclude_patterns).unwrap_or_default(),
-        },
+    match parse_embedding_config(&content) {
+        Ok(loaded) => loaded,
         Err(e) => {
             tracing::warn!(
                 path = %path.display(),
@@ -1896,9 +2030,16 @@ mod tests {
         }
     }
 
+    fn loaded_slot<T>(value: T) -> ModelSlot<T> {
+        Arc::new(FairMutex::new(Some(LoadedModel {
+            model: Arc::new(FairMutex::new(value)),
+            artifact_digest: None,
+        })))
+    }
+
     fn loaded_entry(value: i32, age: Duration) -> ModelEntry<i32> {
         ModelEntry {
-            slot: Arc::new(Mutex::new(Some(Arc::new(Mutex::new(value))))),
+            slot: loaded_slot(value),
             last_used: Instant::now().checked_sub(age).expect("test clock"),
         }
     }
@@ -1913,7 +2054,13 @@ mod tests {
         map.lock()
             .insert("idle".into(), loaded_entry(2, Duration::from_secs(1200)));
         let idle_busy = loaded_entry(3, Duration::from_secs(1200));
-        let in_flight = idle_busy.slot.lock().as_ref().expect("loaded").clone();
+        let in_flight = idle_busy
+            .slot
+            .lock()
+            .as_ref()
+            .expect("loaded")
+            .model
+            .clone();
         map.lock().insert("idle_busy".into(), idle_busy);
 
         let evicted = evict_idle_from_map(&map, timeout);
@@ -1944,7 +2091,7 @@ mod tests {
         let map: ModelMap<(bool, usize)> = Mutex::new(HashMap::new());
 
         let make = |dirty: bool, age: Duration| ModelEntry {
-            slot: Arc::new(Mutex::new(Some(Arc::new(Mutex::new((dirty, 0usize)))))),
+            slot: loaded_slot((dirty, 0usize)),
             last_used: Instant::now().checked_sub(age).expect("test clock"),
         };
 
@@ -1956,7 +2103,7 @@ mod tests {
             .insert("idle_dirty".into(), make(true, Duration::from_secs(60)));
         // Active watcher / caller clone (strong_count == 2): must not shrink mid-pass!
         let active = make(true, Duration::from_secs(60));
-        let active_clone = active.slot.lock().as_ref().unwrap().clone();
+        let active_clone = active.slot.lock().as_ref().unwrap().model.clone();
         map.lock().insert("active_watcher".into(), active);
         // Locked model mutex: must be skipped without blocking.
         let locked_entry = make(true, Duration::from_secs(60));
@@ -1980,6 +2127,7 @@ mod tests {
                 .lock()
                 .as_ref()
                 .unwrap()
+                .model
                 .lock(),
             (false, 1)
         );
@@ -1989,7 +2137,13 @@ mod tests {
             "active watcher holder must not have its arena shrunk mid-pass"
         );
         assert_eq!(
-            *map.lock()["fresh"].slot.lock().as_ref().unwrap().lock(),
+            *map.lock()["fresh"]
+                .slot
+                .lock()
+                .as_ref()
+                .unwrap()
+                .model
+                .lock(),
             (true, 0)
         );
         drop(_held_slot);
@@ -2002,8 +2156,7 @@ mod tests {
 
         let timeout = Duration::from_secs(30);
         let map: Arc<ModelMap<(bool, usize)>> = Arc::new(Mutex::new(HashMap::new()));
-        let slot: ModelSlot<(bool, usize)> =
-            Arc::new(Mutex::new(Some(Arc::new(Mutex::new((true, 0usize))))));
+        let slot: ModelSlot<(bool, usize)> = loaded_slot((true, 0usize));
         map.lock().insert(
             "busy_model".into(),
             ModelEntry {
@@ -2039,7 +2192,7 @@ mod tests {
                     let tx = locked_tx.clone();
                     locker_handle = Some(std::thread::spawn(move || {
                         let slot_guard = slot.lock();
-                        let _model_guard = slot_guard.as_ref().unwrap().lock();
+                        let _model_guard = slot_guard.as_ref().unwrap().model.lock();
                         tx.send(()).unwrap();
                         let _ = release_rx.recv();
                     }));
@@ -2060,7 +2213,7 @@ mod tests {
 
         assert_eq!(shrunk, 0, "busy model mutex must be skipped");
         assert_eq!(
-            *slot.lock().as_ref().unwrap().lock(),
+            *slot.lock().as_ref().unwrap().model.lock(),
             (true, 0),
             "shrink closure must not run on a busy model"
         );
@@ -2070,8 +2223,7 @@ mod tests {
     fn shrink_idle_rechecks_in_use_strong_count_after_dropping_map_lock() {
         let timeout = Duration::from_secs(30);
         let map: ModelMap<(bool, usize)> = Mutex::new(HashMap::new());
-        let slot: ModelSlot<(bool, usize)> =
-            Arc::new(Mutex::new(Some(Arc::new(Mutex::new((true, 0usize))))));
+        let slot: ModelSlot<(bool, usize)> = loaded_slot((true, 0usize));
         map.lock().insert(
             "claimed_after_scan".into(),
             ModelEntry {
@@ -2082,7 +2234,7 @@ mod tests {
             },
         );
 
-        let mut late_claim: Option<Arc<Mutex<(bool, usize)>>> = None;
+        let mut late_claim: Option<Arc<FairMutex<(bool, usize)>>> = None;
         let shrunk = shrink_idle_from_map_with_hook(
             &map,
             timeout,
@@ -2097,7 +2249,7 @@ mod tests {
                 // dropped the map lock, leaving the model mutex unlocked so
                 // `arc.try_lock()` succeeds and only the strong_count > 2
                 // recheck prevents shrinking mid-pass.
-                late_claim = Some(slot.lock().as_ref().unwrap().clone());
+                late_claim = Some(slot.lock().as_ref().unwrap().model.clone());
             },
         );
 
@@ -2129,11 +2281,11 @@ mod tests {
         map.lock().insert(
             "long_pass_just_finished".into(),
             ModelEntry {
-                slot: Arc::new(Mutex::new(Some(Arc::new(Mutex::new(TimedModel {
+                slot: loaded_slot(TimedModel {
                     dirty: true,
                     shrinks: 0,
                     last_inference: Some(now.checked_sub(Duration::from_secs(5)).unwrap()),
-                }))))),
+                }),
                 last_used: now.checked_sub(Duration::from_secs(60)).unwrap(),
             },
         );
@@ -2143,11 +2295,11 @@ mod tests {
         map.lock().insert(
             "probed_recently_idle_since_inference".into(),
             ModelEntry {
-                slot: Arc::new(Mutex::new(Some(Arc::new(Mutex::new(TimedModel {
+                slot: loaded_slot(TimedModel {
                     dirty: true,
                     shrinks: 0,
                     last_inference: Some(now.checked_sub(Duration::from_secs(60)).unwrap()),
-                }))))),
+                }),
                 last_used: now.checked_sub(Duration::from_secs(5)).unwrap(),
             },
         );
@@ -2170,7 +2322,7 @@ mod tests {
         {
             let guard = map.lock();
             let just_finished_slot = guard["long_pass_just_finished"].slot.lock();
-            let just_finished = just_finished_slot.as_ref().unwrap().lock();
+            let just_finished = just_finished_slot.as_ref().unwrap().model.lock();
             assert!(
                 just_finished.dirty && just_finished.shrinks == 0,
                 "model whose inference finished 5s ago must not shrink on a 30s idle window"
@@ -2178,7 +2330,7 @@ mod tests {
             drop(just_finished);
             drop(just_finished_slot);
             let probed_slot = guard["probed_recently_idle_since_inference"].slot.lock();
-            let probed = probed_slot.as_ref().unwrap().lock();
+            let probed = probed_slot.as_ref().unwrap().model.lock();
             assert!(
                 !probed.dirty && probed.shrinks == 1,
                 "model idle for 60s since inference must shrink even after a recent lookup"
@@ -2190,11 +2342,11 @@ mod tests {
         evict_map.lock().insert(
             "long_watcher_pass".into(),
             ModelEntry {
-                slot: Arc::new(Mutex::new(Some(Arc::new(Mutex::new(TimedModel {
+                slot: loaded_slot(TimedModel {
                     dirty: false,
                     shrinks: 0,
                     last_inference: Some(now.checked_sub(Duration::from_secs(5)).unwrap()),
-                }))))),
+                }),
                 last_used: now.checked_sub(Duration::from_secs(1000)).unwrap(),
             },
         );
@@ -2324,7 +2476,10 @@ mod tests {
                     ..gpu_config.clone()
                 };
 
-                let actual = session_fingerprint(&gpu_config, &embedder).unwrap();
+                let loaded_digest =
+                    codesage_embed::fingerprint::model_artifact_digest(embedder.artifacts())
+                        .unwrap();
+                let actual = session_fingerprint(&gpu_config, &embedder, &loaded_digest);
                 let native_cpu =
                     codesage_graph::SemanticFingerprint::compute(&cpu_config, embedder.dim())
                         .unwrap();
@@ -2409,7 +2564,7 @@ mod tests {
             embedders.insert(
                 "just_inferred".into(),
                 ModelEntry {
-                    slot: Arc::new(Mutex::new(Some(Arc::new(Mutex::new(just_inferred))))),
+                    slot: loaded_slot(just_inferred),
                     last_used: now.checked_sub(Duration::from_secs(60)).unwrap(),
                 },
             );
@@ -2417,7 +2572,7 @@ mod tests {
             embedders.insert(
                 "idle_since_inference".into(),
                 ModelEntry {
-                    slot: Arc::new(Mutex::new(Some(Arc::new(Mutex::new(idle_since_inference))))),
+                    slot: loaded_slot(idle_since_inference),
                     last_used: now.checked_sub(Duration::from_secs(5)).unwrap(),
                 },
             );
@@ -2429,12 +2584,17 @@ mod tests {
         let embedders = state.embedders.lock();
         let still_dirty = embedders["just_inferred"].slot.lock();
         assert!(
-            still_dirty.as_ref().unwrap().lock().needs_arena_shrink(),
+            still_dirty
+                .as_ref()
+                .unwrap()
+                .model
+                .lock()
+                .needs_arena_shrink(),
             "shrink_idle_arenas must not shrink a model whose inference just finished"
         );
         let cleared = embedders["idle_since_inference"].slot.lock();
         assert!(
-            !cleared.as_ref().unwrap().lock().needs_arena_shrink(),
+            !cleared.as_ref().unwrap().model.lock().needs_arena_shrink(),
             "shrink_idle_arenas must shrink a model idle for 60s since inference completion"
         );
     }
@@ -2973,6 +3133,76 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("no fingerprint"), "{err}");
+    }
+
+    #[test]
+    fn embed_texts_batch_size_override_applies_to_planning_and_rejects_out_of_range() {
+        use codesage_embed::config::{EmbeddingConfig, MAX_BATCH_SIZE};
+        use codesage_embed::model::{BatchPlanner, EmbedStats, Tokenizer};
+
+        let cfg = EmbeddingConfig {
+            batch_size: std::num::NonZeroUsize::new(64),
+            ..Default::default()
+        };
+
+        // Explicit request override beats the daemon's cached config batch size.
+        let params: super::super::params::EmbedTextsParams =
+            serde_json::from_value(serde_json::json!({
+                "project": "/proj",
+                "model": cfg.model,
+                "batch_size": 2,
+                "texts": ["a", "b", "c", "d", "e"]
+            }))
+            .unwrap();
+        let resolved = resolve_embed_texts_batch_size(&cfg, params.batch_size).unwrap();
+        assert_eq!(resolved.get(), 2);
+
+        // Planning with the resolved override produces ceil(5 / 2) = 3 batches instead of 1.
+        let tokenizer = Arc::new(
+            Tokenizer::from_bytes(
+                br#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"a":1,"b":2,"c":3,"d":4,"e":5},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
+            )
+            .unwrap(),
+        );
+        let refs: Vec<&str> = params.texts.iter().map(String::as_str).collect();
+        let plan = BatchPlanner::for_dim(tokenizer, 384, resolved)
+            .plan(&refs)
+            .unwrap();
+        let mut stats = EmbedStats::default();
+        let mut batch_sizes = Vec::new();
+        plan.run_encoded(&mut stats, |batch, _| {
+            batch_sizes.push(batch.len());
+            Ok(vec![vec![0.0; 2]; batch.len()])
+        })
+        .unwrap();
+        assert_eq!(batch_sizes, vec![2, 2, 1]);
+        assert_eq!(stats.planned_batches, 3);
+
+        // Omitted batch_size deserializes to None and keeps daemon default.
+        let omitted: super::super::params::EmbedTextsParams =
+            serde_json::from_value(serde_json::json!({
+                "project": "/proj",
+                "model": cfg.model,
+                "texts": []
+            }))
+            .unwrap();
+        assert_eq!(omitted.batch_size, None);
+        assert_eq!(
+            resolve_embed_texts_batch_size(&cfg, omitted.batch_size)
+                .unwrap()
+                .get(),
+            cfg.effective_batch_size().unwrap().get()
+        );
+
+        // Bounds: 0 and > MAX_BATCH_SIZE are rejected; MAX_BATCH_SIZE is accepted.
+        assert!(resolve_embed_texts_batch_size(&cfg, Some(0)).is_err());
+        assert!(resolve_embed_texts_batch_size(&cfg, Some(MAX_BATCH_SIZE + 1)).is_err());
+        assert_eq!(
+            resolve_embed_texts_batch_size(&cfg, Some(MAX_BATCH_SIZE))
+                .unwrap()
+                .get(),
+            MAX_BATCH_SIZE
+        );
     }
 
     #[test]
@@ -3847,6 +4077,220 @@ mod tests {
         let second = get_or_load_slot(&map, "k".to_string(), || Ok::<u32, anyhow::Error>(99));
         let arc = second.unwrap();
         assert_eq!(*arc.lock(), 99);
+    }
+
+    #[test]
+    fn pooled_slot_preserves_load_time_artifact_digest_and_shared_embedder_rejects_drift() {
+        use codesage_embed::fingerprint::model_artifact_digest;
+        use codesage_embed::model::{ModelArtifacts, test_support};
+        use codesage_graph::{SemanticFingerprint, TextEmbedder};
+
+        let dir = tempfile::tempdir().unwrap();
+        let tokenizer_path = dir.path().join("tokenizer.json");
+        let onnx_path = dir.path().join("model.onnx");
+        std::fs::write(&tokenizer_path, test_support::TEST_WORD_TOKENIZER_JSON).unwrap();
+        std::fs::write(&onnx_path, test_support::tiny_onnx_bytes(4, false, None)).unwrap();
+        let artifacts = ModelArtifacts {
+            tokenizer: tokenizer_path,
+            onnx: onnx_path.clone(),
+            onnx_data: None,
+            ort_runtime: None,
+        };
+        let digest_a = model_artifact_digest(&artifacts).unwrap();
+
+        let map: ModelMap<Embedder> = Mutex::new(HashMap::new());
+        let (cold_model, cold_digest) =
+            get_or_load_slot_with_digest(&map, "pool-key".to_string(), || {
+                let embedder = test_support::tiny_embedder(artifacts.clone(), "cpu", "cpu:0", 8);
+                let captured = model_artifact_digest(embedder.artifacts())?;
+                Ok((embedder, Some(captured)))
+            })
+            .unwrap();
+        let cold_digest = cold_digest.expect("cold load must capture artifact digest");
+        assert_eq!(cold_digest, digest_a);
+
+        let cfg = EmbeddingConfig {
+            device: "cpu".into(),
+            ..EmbeddingConfig::default()
+        };
+        let fp_a = SemanticFingerprint::with_artifact_digest(&cfg, 4, &digest_a);
+        let mut shared_before = crate::shared_model::SharedEmbedder::with_loaded_artifact_digest(
+            Arc::clone(&cold_model),
+            None,
+            cold_digest.clone(),
+        );
+        shared_before
+            .bind_fingerprint(&fp_a)
+            .expect("binding to load-time digest must succeed before on-disk drift");
+
+        // Replace the ONNX file on disk in place while the resident session still
+        // runs graph A in memory. Re-hashing `model.lock().artifacts()` now yields
+        // digest B, NOT digest A.
+        std::fs::write(&onnx_path, test_support::tiny_onnx_bytes(8, false, None)).unwrap();
+        let digest_b = model_artifact_digest(cold_model.lock().artifacts()).unwrap();
+        assert_ne!(digest_a, digest_b);
+
+        let (warm_model, warm_digest) =
+            get_or_load_slot_with_digest(&map, "pool-key".to_string(), || {
+                unreachable!("warm pool lookup must not invoke cold loader")
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&cold_model, &warm_model));
+        let warm_digest = warm_digest.expect("warm pool handle must carry load-time digest");
+        assert_eq!(
+            warm_digest, digest_a,
+            "pooled handle must return load-time digest A rather than post-mutation disk digest B"
+        );
+
+        let fp_b = SemanticFingerprint::with_artifact_digest(&cfg, 4, &digest_b);
+        let mut shared_after = crate::shared_model::SharedEmbedder::with_loaded_artifact_digest(
+            warm_model,
+            None,
+            warm_digest,
+        );
+        let err = shared_after.bind_fingerprint(&fp_b).expect_err(
+            "pooled handle carrying load-time digest A must reject post-mutation digest B",
+        );
+        assert!(
+            err.to_string().contains(&digest_a) && err.to_string().contains(&digest_b),
+            "{err:#}"
+        );
+
+        // `session_fingerprint` (used by `embed_texts` and MCP semantic queries) must derive
+        // from the pooled load-time digest and the session's actual execution provider rather
+        // than re-hashing live paths after an in-place replacement.
+        let gpu_cfg = EmbeddingConfig {
+            device: "gpu".into(),
+            ..EmbeddingConfig::default()
+        };
+        let guard = cold_model.lock();
+        let live_path_fp = guard.fingerprint(&gpu_cfg).unwrap();
+        assert_eq!(live_path_fp.artifact_digest(), digest_b);
+        let attested_fp = session_fingerprint(&gpu_cfg, &guard, &cold_digest);
+        assert_eq!(
+            attested_fp.artifact_digest(),
+            digest_a,
+            "session_fingerprint must keep load-time digest A after on-disk replacement"
+        );
+        assert_eq!(
+            attested_fp.execution_provider(),
+            "cpu",
+            "session_fingerprint must attribute vectors to the resident execution provider"
+        );
+        assert_ne!(attested_fp.as_str(), live_path_fp.as_str());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embed_texts_applies_request_batch_size_override_over_invalid_toml_default() {
+        const CHILD: &str = "CODESAGE_TEST_MCP_BATCH_OVERRIDE_CHILD";
+        const MODEL: &str = "custom/batch-override";
+        if std::env::var_os(CHILD).is_none() {
+            let scratch = tempfile::tempdir().unwrap();
+            let project = scratch.path().join("project");
+            let hf_home = scratch.path().join("hf");
+            let xdg = scratch.path().join("xdg");
+            std::fs::create_dir_all(project.join(".codesage")).unwrap();
+            std::fs::create_dir_all(xdg.join("codesage")).unwrap();
+            let canonical_project = project.canonicalize().unwrap();
+            std::fs::write(
+                xdg.join("codesage/allowed-models"),
+                format!("{}\n", canonical_project.display()),
+            )
+            .unwrap();
+            std::fs::write(
+                canonical_project.join(".codesage/config.toml"),
+                format!("[embedding]\nmodel = {MODEL:?}\ndevice = \"cpu\"\nbatch_size = 257\n"),
+            )
+            .unwrap();
+            Database::open(&canonical_project.join(".codesage/index.db")).unwrap();
+
+            let repo_dir = hf_home
+                .join("hub")
+                .join(format!("models--{}", MODEL.replace('/', "--")));
+            let snap = repo_dir.join("snapshots/rev-1");
+            std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
+            std::fs::create_dir_all(snap.join("onnx")).unwrap();
+            std::fs::write(
+                snap.join("tokenizer.json"),
+                codesage_embed::model::test_support::TEST_WORD_TOKENIZER_JSON,
+            )
+            .unwrap();
+            std::fs::write(
+                snap.join("onnx/model.onnx"),
+                codesage_embed::model::test_support::tiny_onnx_bytes(4, false, None),
+            )
+            .unwrap();
+            std::fs::write(snap.join("onnx/model.onnx_data"), b"").unwrap();
+            std::fs::write(repo_dir.join("refs/main"), b"rev-1").unwrap();
+
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mcp::state::tests::embed_texts_applies_request_batch_size_override_over_invalid_toml_default",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("CODESAGE_ALLOW_ANY_MODEL", "1")
+                .env("HF_HOME", &hf_home)
+                .env("XDG_CONFIG_HOME", &xdg)
+                .env("MCP_BATCH_OVERRIDE_PROJECT", &canonical_project)
+                .env_remove("CODESAGE_BATCH_SIZE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let project = std::env::var("MCP_BATCH_OVERRIDE_PROJECT").unwrap();
+        let server = CodeSageServer::new();
+
+        // Without a request override, the invalid TOML default (`batch_size = 257`) fails.
+        let err = server
+            .embed_texts_for(&EmbedTextsParams {
+                project: project.clone(),
+                model: MODEL.to_string(),
+                texts: Vec::new(),
+                fingerprint: None,
+                batch_size: None,
+            })
+            .expect_err("invalid TOML batch_size = 257 without request override must fail");
+        assert!(
+            err.to_string().contains("exceeds max supported batch size"),
+            "{err:#}"
+        );
+
+        // With a valid request override (`batch_size = Some(1)`), both the empty probe and
+        // non-empty embedding succeed during pool lookup, model loading, and batch execution.
+        let probe = server
+            .embed_texts_for(&EmbedTextsParams {
+                project: project.clone(),
+                model: MODEL.to_string(),
+                texts: Vec::new(),
+                fingerprint: None,
+                batch_size: Some(1),
+            })
+            .expect(
+                "explicit valid request batch_size must override invalid TOML default on probe",
+            );
+        assert_eq!(probe.dim, 4);
+
+        let embedded = server
+            .embed_texts_for(&EmbedTextsParams {
+                project,
+                model: MODEL.to_string(),
+                texts: vec!["a".to_string(), "b".to_string(), "a b".to_string()],
+                fingerprint: Some(probe.fingerprint),
+                batch_size: Some(1),
+            })
+            .expect("explicit valid request batch_size must embed texts cleanly");
+        assert_eq!(embedded.embeddings.len(), 3);
+        assert!(embedded.embeddings.iter().all(|v| v.len() == 4));
     }
 
     #[test]

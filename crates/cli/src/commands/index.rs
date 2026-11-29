@@ -413,15 +413,23 @@ fn recorded_semantic_dim(root: &Path, model: &str) -> Option<usize> {
     db.recorded_semantic_dim().ok().flatten()
 }
 
+type DaemonConnector =
+    dyn Fn(&Path, &EmbeddingConfig) -> Option<(Box<dyn TextEmbedder>, usize)> + Send + Sync;
+
 /// Reuse the recorded dimension to defer ONNX/CUDA loading until files need embedding.
 /// Full rebuilds and models without a recorded table load eagerly to obtain dimensions.
-fn open_index_db_and_embedder(
+fn open_index_db_and_embedder_with(
     root: &Path,
     full: bool,
     emb_config: &EmbeddingConfig,
+    connect_daemon: std::sync::Arc<DaemonConnector>,
+    resolve_fp: fn(&Database, &EmbeddingConfig, usize) -> Result<SemanticFingerprint>,
 ) -> Result<(Database, Box<dyn TextEmbedder>, SemanticFingerprint)> {
-    // Validate batch size even when no files need embedding.
-    emb_config.effective_batch_size()?;
+    // Reject invalid explicit CLI overrides (--batch-size / CLI CODESAGE_BATCH_SIZE)
+    // upfront, while deferring local TOML default validation until private embedding
+    // is selected so a daemon running with its own `CODESAGE_BATCH_SIZE` override can
+    // serve unflagged indexing runs.
+    crate::daemon_embed::explicit_cli_batch_size(emb_config)?;
 
     let recorded_dim = if full {
         None
@@ -430,9 +438,10 @@ fn open_index_db_and_embedder(
     };
 
     let Some(dim) = recorded_dim else {
-        let (embedder, dim) = match daemon_embedder(root, emb_config) {
+        let (embedder, dim) = match connect_daemon(root, emb_config) {
             Some(pair) => pair,
             None => {
+                emb_config.effective_batch_size()?;
                 let embedder = Embedder::new(emb_config)?;
                 let dim = embedder.dim();
                 (Box::new(embedder) as Box<dyn TextEmbedder>, dim)
@@ -443,18 +452,19 @@ fn open_index_db_and_embedder(
         } else {
             open_db_for_model(root, &emb_config.model, dim)?
         };
-        let fingerprint = resolved_fingerprint(&db, emb_config, dim)?;
+        let fingerprint = resolve_fp(&db, emb_config, dim)?;
         return Ok((db, embedder, fingerprint));
     };
 
     let db = open_db_for_model(root, &emb_config.model, dim)?;
-    let fingerprint = resolved_fingerprint(&db, emb_config, dim)?;
+    let fingerprint = resolve_fp(&db, emb_config, dim)?;
     let init_config = emb_config.clone();
     let root = root.to_path_buf();
     let lazy = LazyEmbedder::new(Box::new(move |_files_to_embed| {
-        let (embedder, produced) = match daemon_embedder(&root, &init_config) {
+        let (embedder, produced) = match connect_daemon(&root, &init_config) {
             Some(pair) => pair,
             None => {
+                init_config.effective_batch_size()?;
                 let embedder = Embedder::new(&init_config)?;
                 let dim = embedder.dim();
                 (Box::new(embedder) as Box<dyn TextEmbedder>, dim)
@@ -497,6 +507,31 @@ pub(crate) fn cmd_index(
     lock_wait: Duration,
 ) -> Result<()> {
     let root = find_project_root()?;
+    cmd_index_at(
+        root,
+        full,
+        no_semantic,
+        no_features,
+        verbose,
+        batch_size_override,
+        lock_wait,
+        std::sync::Arc::new(daemon_embedder),
+        resolved_fingerprint,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_index_at(
+    root: PathBuf,
+    full: bool,
+    no_semantic: bool,
+    no_features: bool,
+    verbose: bool,
+    batch_size_override: Option<NonZeroUsize>,
+    lock_wait: Duration,
+    connect_daemon: std::sync::Arc<DaemonConnector>,
+    resolve_fp: fn(&Database, &EmbeddingConfig, usize) -> Result<SemanticFingerprint>,
+) -> Result<()> {
     // Lock before loading models or opening the DB. Wait for the watcher because
     // it never maps features; hooks must not stamp a skipped index as successful.
     let _lock = acquire_index_lock(&root, "skipping", lock_wait)?;
@@ -509,14 +544,17 @@ pub(crate) fn cmd_index(
     }
 
     if verbose {
-        let batch_size = emb_config.effective_batch_size()?;
+        let batch_size = emb_config
+            .effective_batch_size()
+            .ok()
+            .map(NonZeroUsize::get);
         tracing::info!(
             project = root.display().to_string(),
             full,
             no_semantic,
             model = %emb_config.model,
             device = %emb_config.device,
-            batch_size = batch_size.get(),
+            batch_size,
             "starting index"
         );
     }
@@ -524,7 +562,8 @@ pub(crate) fn cmd_index(
     let (db, embedder) = if no_semantic {
         (open_db(&root)?, None)
     } else {
-        let (db, embedder, fingerprint) = open_index_db_and_embedder(&root, full, &emb_config)?;
+        let (db, embedder, fingerprint) =
+            open_index_db_and_embedder_with(&root, full, &emb_config, connect_daemon, resolve_fp)?;
         (db, Some((embedder, fingerprint)))
     };
 
@@ -1502,5 +1541,105 @@ mod tests {
         );
         assert_eq!(status["unrecorded_files"], 1);
         assert_eq!(status["stale_files"], 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmd_index_defers_toml_batch_size_validation_for_unflagged_daemon_borrowing() {
+        use std::sync::Arc;
+
+        const CHILD: &str = "CODESAGE_TEST_INDEX_DEFER_TOML_BATCH_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "commands::index::tests::cmd_index_defers_toml_batch_size_validation_for_unflagged_daemon_borrowing",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env_remove("CODESAGE_BATCH_SIZE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        fn test_fp(
+            _db: &Database,
+            _cfg: &EmbeddingConfig,
+            _dim: usize,
+        ) -> Result<SemanticFingerprint> {
+            Ok(crate::daemon_embed::tests::fp_a())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join(PROJECT_DIR)).unwrap();
+        std::fs::write(
+            root.join(PROJECT_DIR).join("config.toml"),
+            format!(
+                "[embedding]\nmodel = {:?}\ndevice = \"cpu\"\nbatch_size = 257\n",
+                EmbeddingConfig::default().model
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn indexed_via_daemon() {}\n").unwrap();
+
+        let daemon =
+            crate::daemon_embed::tests::FakeDaemon::new(4, &EmbeddingConfig::default().model);
+        let batch_sizes = daemon.batch_sizes.clone();
+        let probe_batch_sizes = daemon.probe_batch_sizes.clone();
+        let (_sock_dir, socket, handle) = crate::daemon_embed::tests::spawn_fake(daemon);
+
+        let socket_for_connect = socket.clone();
+        cmd_index_at(
+            root.clone(),
+            true,
+            false,
+            true,
+            true,
+            None,
+            Duration::from_secs(1),
+            Arc::new(move |project_root, cfg| {
+                let client = crate::daemon_embed::DaemonEmbedder::connect_on_socket(
+                    &socket_for_connect,
+                    project_root,
+                    cfg,
+                    None,
+                )?;
+                let dim = client.dim();
+                Some((Box::new(client) as Box<dyn TextEmbedder>, dim))
+            }),
+            test_fp,
+        )
+        .expect("verbose unflagged index with TOML batch_size=257 must succeed through daemon");
+        handle.join().unwrap();
+
+        assert_eq!(*probe_batch_sizes.lock().unwrap(), vec![None]);
+        assert_eq!(*batch_sizes.lock().unwrap(), vec![None]);
+
+        // Without a daemon, private embedding is selected and rejects TOML batch_size = 257
+        // before attempting to load any ONNX model.
+        let err = cmd_index_at(
+            root,
+            true,
+            false,
+            true,
+            true,
+            None,
+            Duration::from_secs(1),
+            Arc::new(|_, _| None),
+            test_fp,
+        )
+        .expect_err("private fallback must still reject invalid TOML batch_size = 257");
+        assert!(
+            err.to_string().contains("exceeds max supported batch size"),
+            "{err:#}"
+        );
     }
 }

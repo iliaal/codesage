@@ -144,13 +144,78 @@ impl Default for RetryPolicy {
     }
 }
 
+/// Client session paired with a duplicated socket handle so stalled transports
+/// can be forcibly shut down without contending on rmcp's transport write mutex.
+struct DaemonSession {
+    client: RunningService<RoleClient, ()>,
+    socket_ctl: parking_lot::Mutex<Option<std::os::unix::net::UnixStream>>,
+}
+
+impl DaemonSession {
+    fn force_close(&self) {
+        if let Some(stream) = self.socket_ctl.lock().take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        self.client.cancellation_token().cancel();
+    }
+}
+
+/// Validate and return any explicit CLI-side batch-size override (`--batch-size`
+/// or CLI `CODESAGE_BATCH_SIZE`), leaving `[embedding].batch_size` unvalidated
+/// until private embedding is selected.
+pub(crate) fn explicit_cli_batch_size(
+    config: &codesage_embed::config::EmbeddingConfig,
+) -> Result<Option<std::num::NonZeroUsize>> {
+    let env_batch = std::env::var("CODESAGE_BATCH_SIZE").ok();
+    explicit_cli_batch_size_with_env(config, env_batch.as_deref())
+}
+
+/// Resolve an explicit CLI-side batch-size override (`--batch-size` or CLI
+/// `CODESAGE_BATCH_SIZE`). Returns `Ok(None)` when neither was set so the
+/// daemon preserves its own configured default (including a daemon-side
+/// `CODESAGE_BATCH_SIZE` or `[embedding].batch_size`).
+fn explicit_cli_batch_size_with_env(
+    config: &codesage_embed::config::EmbeddingConfig,
+    env_value: Option<&str>,
+) -> Result<Option<std::num::NonZeroUsize>> {
+    let max = codesage_embed::config::MAX_BATCH_SIZE;
+    if let Some(n) = config.batch_size_override {
+        ensure!(
+            n.get() <= max,
+            "batch size override value {} exceeds max supported batch size {max}",
+            n.get()
+        );
+        return Ok(Some(n));
+    }
+    if let Some(value) = env_value {
+        let parsed = value.trim().parse::<usize>().map_err(|e| {
+            anyhow::anyhow!(
+                "invalid CODESAGE_BATCH_SIZE value {value:?}: expected a positive integer ({e})"
+            )
+        })?;
+        let n = std::num::NonZeroUsize::new(parsed).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid CODESAGE_BATCH_SIZE value {value:?}: expected a positive integer"
+            )
+        })?;
+        ensure!(
+            n.get() <= max,
+            "CODESAGE_BATCH_SIZE value {} exceeds max supported batch size {max}",
+            n.get()
+        );
+        return Ok(Some(n));
+    }
+    Ok(None)
+}
+
 pub(crate) struct DaemonEmbedder {
     rt: tokio::runtime::Runtime,
-    client: RunningService<RoleClient, ()>,
+    session: DaemonSession,
     socket: PathBuf,
     retry: RetryPolicy,
     project: String,
     model: String,
+    batch_size: Option<std::num::NonZeroUsize>,
     dim: usize,
     /// Vector identity reported by the daemon's probe.
     daemon_fingerprint: String,
@@ -175,6 +240,16 @@ impl DaemonEmbedder {
         config: &codesage_embed::config::EmbeddingConfig,
     ) -> Option<Self> {
         let socket = crate::daemon::running_daemon_socket()?;
+        let env_batch = std::env::var("CODESAGE_BATCH_SIZE").ok();
+        Self::connect_on_socket(&socket, root, config, env_batch.as_deref())
+    }
+
+    pub(crate) fn connect_on_socket(
+        socket: &Path,
+        root: &Path,
+        config: &codesage_embed::config::EmbeddingConfig,
+        batch_size_env: Option<&str>,
+    ) -> Option<Self> {
         let Some(project) = root.to_str() else {
             tracing::debug!(
                 root = %root.display(),
@@ -182,13 +257,24 @@ impl DaemonEmbedder {
             );
             return None;
         };
+        let explicit_batch_size = match explicit_cli_batch_size_with_env(config, batch_size_env) {
+            Ok(bs) => bs,
+            Err(e) => {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "invalid embedding batch size; deferring to private embedder validation"
+                );
+                return None;
+            }
+        };
         let model = config.model.as_str();
-        match Self::connect_to(&socket, project, model) {
+        match Self::connect_to_with_batch_size(socket, project, model, explicit_batch_size) {
             Ok(embedder) => {
                 tracing::info!(
                     socket = %socket.display(),
                     model,
                     dim = embedder.dim,
+                    batch_size_override = explicit_batch_size.map(std::num::NonZeroUsize::get),
                     "embedding through the running daemon"
                 );
                 let private_config = config.clone();
@@ -218,19 +304,30 @@ impl DaemonEmbedder {
 
     /// Connect to `socket`, complete the MCP handshake, and probe the daemon
     /// for `model`'s dimension with an empty text list.
+    #[cfg(test)]
     pub(crate) fn connect_to(socket: &Path, project: &str, model: &str) -> Result<Self> {
+        Self::connect_to_with_batch_size(socket, project, model, None)
+    }
+
+    fn connect_to_with_batch_size(
+        socket: &Path,
+        project: &str,
+        model: &str,
+        batch_size: Option<std::num::NonZeroUsize>,
+    ) -> Result<Self> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .context("building the daemon client runtime")?;
-        let client = open_session(&rt, socket, CONNECT_TIMEOUT)?;
+        let session = open_session(&rt, socket, CONNECT_TIMEOUT)?;
         let mut this = Self {
             rt,
-            client,
+            session,
             socket: socket.to_path_buf(),
             retry: RetryPolicy::default(),
             project: project.to_string(),
             model: model.to_string(),
+            batch_size,
             dim: 0,
             daemon_fingerprint: String::new(),
             expected_fingerprint: None,
@@ -345,11 +442,19 @@ impl DaemonEmbedder {
                         .min(left().saturating_sub(policy.min_attempt)),
                 );
                 match reopened {
-                    Ok(client) => {
-                        self.client = client;
+                    Ok(session) => {
+                        let old = std::mem::replace(&mut self.session, session);
+                        old.force_close();
+                        drop(old);
+                        self.rt.block_on(async {
+                            for _ in 0..8 {
+                                tokio::task::yield_now().await;
+                            }
+                        });
                         self.session_lost = false;
                     }
                     Err(reconnect) => {
+                        self.session.force_close();
                         let error = anyhow::Error::new(TransientFailure {
                             reason: "daemon session could not be reopened",
                             kind: last_error
@@ -405,15 +510,21 @@ impl DaemonEmbedder {
         if let Some(expected) = &self.expected_fingerprint {
             arguments.insert("fingerprint".into(), expected.as_str().into());
         }
+        if let Some(batch_size) = self.batch_size {
+            arguments.insert("batch_size".into(), batch_size.get().into());
+        }
         arguments.insert(
             "texts".into(),
             serde_json::Value::Array(texts.iter().map(|t| (*t).into()).collect()),
         );
         let params = CallToolRequestParams::new("embed_texts").with_arguments(arguments);
         let result = self.rt.block_on(async {
-            let delivery_grace = Duration::from_millis(100).min(timeout / 10);
+            // Give rmcp enough headroom to flush `notifications/cancelled` before
+            // the outer timeout cancels the whole transport session.
+            let delivery_grace = Duration::from_millis(250).min(timeout / 2);
             let operation = async {
                 let request = self
+                    .session
                     .client
                     .send_cancellable_request(
                         ClientRequest::CallToolRequest(rmcp::model::Request::new(params)),
@@ -431,8 +542,13 @@ impl DaemonEmbedder {
             match tokio::time::timeout(timeout, operation).await {
                 Ok(result) => result,
                 Err(_) => {
-                    // Cancelling the service token ends the whole client session.
-                    self.client.cancellation_token().cancel();
+                    // Forcibly shut down the underlying socket so a send task blocked
+                    // on a full buffer wakes with EPIPE and closes its fd immediately
+                    // rather than lingering on this reused current-thread runtime.
+                    self.session.force_close();
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
                     Err(anyhow::Error::new(TransientFailure {
                         reason: "daemon embed_texts transport did not complete cancellation",
                         kind: TransientKind::Timeout,
@@ -483,12 +599,12 @@ fn reopen_session(
     rt: &tokio::runtime::Runtime,
     socket: &Path,
     timeout: Duration,
-) -> Result<RunningService<RoleClient, ()>> {
+) -> Result<DaemonSession> {
     let started = Instant::now();
     loop {
         let remaining = timeout.saturating_sub(started.elapsed());
         match open_session(rt, socket, CONNECT_TIMEOUT.min(remaining)) {
-            Ok(client) => return Ok(client),
+            Ok(session) => return Ok(session),
             Err(error) => {
                 let remaining = timeout.saturating_sub(started.elapsed());
                 if remaining.is_zero() {
@@ -506,15 +622,28 @@ fn open_session(
     rt: &tokio::runtime::Runtime,
     socket: &Path,
     timeout: Duration,
-) -> Result<RunningService<RoleClient, ()>> {
+) -> Result<DaemonSession> {
     rt.block_on(async {
         tokio::time::timeout(timeout, async {
             let stream = tokio::net::UnixStream::connect(socket)
                 .await
                 .with_context(|| format!("connecting to {}", socket.display()))?;
-            ().serve(stream)
-                .await
-                .map_err(|e| anyhow::anyhow!("MCP handshake with the daemon failed: {e}"))
+            let std_stream = stream
+                .into_std()
+                .context("detaching daemon UnixStream for shutdown control")?;
+            let socket_ctl = std_stream
+                .try_clone()
+                .context("duplicating daemon UnixStream for forced teardown")?;
+            let stream = tokio::net::UnixStream::from_std(std_stream)
+                .context("reattaching daemon UnixStream to Tokio runtime")?;
+            let client = ().serve(stream).await.map_err(|e| {
+                let _ = socket_ctl.shutdown(std::net::Shutdown::Both);
+                anyhow::anyhow!("MCP handshake with the daemon failed: {e}")
+            })?;
+            Ok(DaemonSession {
+                client,
+                socket_ctl: parking_lot::Mutex::new(Some(socket_ctl)),
+            })
         })
         .await
         .map_err(|_| anyhow::anyhow!("daemon handshake timed out after {timeout:?}"))?
@@ -705,8 +834,8 @@ impl TextEmbedder for DaemonEmbedder {
 
 impl Drop for DaemonEmbedder {
     fn drop(&mut self) {
-        // Cancel while still alive; normal `_exit` bypasses this destructor.
-        self.client.cancellation_token().cancel();
+        // Shut down and cancel while still alive; normal `_exit` bypasses this destructor.
+        self.session.force_close();
     }
 }
 
@@ -748,6 +877,12 @@ pub(crate) mod tests {
         pub(crate) requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         /// Text count and total bytes of each non-empty request.
         pub(crate) sizes: std::sync::Arc<std::sync::Mutex<Vec<(usize, usize)>>>,
+        /// `batch_size` argument sent with each non-empty request.
+        pub(crate) batch_sizes: std::sync::Arc<std::sync::Mutex<Vec<Option<usize>>>>,
+        /// `batch_size` argument sent with each empty probe request.
+        pub(crate) probe_batch_sizes: std::sync::Arc<std::sync::Mutex<Vec<Option<usize>>>>,
+        /// Refuse probes that omit `batch_size` (simulating an invalid daemon default).
+        pub(crate) require_probe_batch_size: bool,
         /// Client sessions accepted.
         pub(crate) sessions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -767,6 +902,9 @@ pub(crate) mod tests {
                 refusals: Default::default(),
                 requests: Default::default(),
                 sizes: Default::default(),
+                batch_sizes: Default::default(),
+                probe_batch_sizes: Default::default(),
+                require_probe_batch_size: false,
                 sessions: Default::default(),
             }
         }
@@ -870,13 +1008,25 @@ pub(crate) mod tests {
                 cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
                 return Ok(CallToolResult::error(vec![ContentBlock::text("cancelled")]).into());
             }
-            if !texts.is_empty() {
+            let batch_size = args
+                .get("batch_size")
+                .map(|v| usize::try_from(v.as_u64().expect("batch_size u64")).unwrap());
+            if texts.is_empty() {
+                self.probe_batch_sizes.lock().unwrap().push(batch_size);
+                if self.require_probe_batch_size && batch_size.is_none() {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(
+                        "invalid daemon default batch_size without request override",
+                    )])
+                    .into());
+                }
+            } else {
                 self.requests
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.sizes
                     .lock()
                     .unwrap()
                     .push((texts.len(), texts.iter().map(String::len).sum()));
+                self.batch_sizes.lock().unwrap().push(batch_size);
             }
             if !texts.is_empty() && take_stall(&self.stall) {
                 context.ct.cancelled().await;
@@ -1105,7 +1255,7 @@ pub(crate) mod tests {
         let (_dir, socket, handle) = spawn_fake(daemon);
         let client = DaemonEmbedder::connect_to(&socket, "/p", "m").unwrap();
         let error = client
-            .call(&["wait for cancellation"], Duration::from_millis(50))
+            .call(&["wait for cancellation"], Duration::from_millis(250))
             .unwrap_err();
         assert!(format!("{error:#}").contains("timeout"), "{error:#}");
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -1120,6 +1270,216 @@ pub(crate) mod tests {
         assert!(client.call(&[], Duration::from_secs(1)).is_ok());
         drop(client);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn daemon_embedder_forwards_batch_size_override_in_embed_texts() {
+        let daemon = FakeDaemon::new(4, "m");
+        let batch_sizes = daemon.batch_sizes.clone();
+        let probe_batch_sizes = daemon.probe_batch_sizes.clone();
+        let (_dir, socket, handle) = spawn_fake(daemon);
+        let root = tempfile::tempdir().unwrap();
+        {
+            // Production constructor with no explicit CLI override must omit `batch_size`
+            // so a daemon started with its own `CODESAGE_BATCH_SIZE` keeps its default.
+            let default_cfg = codesage_embed::config::EmbeddingConfig {
+                model: "m".into(),
+                ..Default::default()
+            };
+            let mut unflagged =
+                DaemonEmbedder::connect_on_socket(&socket, root.path(), &default_cfg, None)
+                    .expect("unflagged connect_on_socket must succeed");
+            unflagged.bind_fingerprint(&fp_a()).unwrap();
+            unflagged.embed_batch(&["a"]).unwrap();
+
+            // `[embedding].batch_size` in config.toml is already visible to the daemon;
+            // omitting the wire override preserves daemon-side env precedence.
+            let config_file_cfg = codesage_embed::config::EmbeddingConfig {
+                model: "m".into(),
+                batch_size: std::num::NonZeroUsize::new(8),
+                ..Default::default()
+            };
+            let mut from_config =
+                DaemonEmbedder::connect_on_socket(&socket, root.path(), &config_file_cfg, None)
+                    .expect("config-file connect_on_socket must succeed");
+            from_config.bind_fingerprint(&fp_a()).unwrap();
+            from_config.embed_batch(&["ab"]).unwrap();
+
+            // Explicit `--batch-size 2` forwards `"batch_size": 2`.
+            let mut flag_cfg = config_file_cfg.clone();
+            flag_cfg.set_batch_size_override(std::num::NonZeroUsize::new(2).unwrap());
+            let mut from_flag =
+                DaemonEmbedder::connect_on_socket(&socket, root.path(), &flag_cfg, Some("5"))
+                    .expect("flagged connect_on_socket must succeed");
+            from_flag.bind_fingerprint(&fp_a()).unwrap();
+            from_flag.embed_batch(&["abc", "abcd"]).unwrap();
+
+            // Explicit CLI `CODESAGE_BATCH_SIZE=3` forwards `"batch_size": 3`.
+            let mut from_env =
+                DaemonEmbedder::connect_on_socket(&socket, root.path(), &default_cfg, Some("3"))
+                    .expect("env-override connect_on_socket must succeed");
+            from_env.bind_fingerprint(&fp_a()).unwrap();
+            from_env.embed_batch(&["xyz"]).unwrap();
+
+            // Unflagged borrowing with an out-of-range `[embedding].batch_size` in
+            // config.toml must still probe the daemon (sending `batch_size: None`) so a
+            // daemon launched with a valid `CODESAGE_BATCH_SIZE` override can serve it.
+            let daemon_overridden_toml_cfg = codesage_embed::config::EmbeddingConfig {
+                model: "m".into(),
+                batch_size: std::num::NonZeroUsize::new(257),
+                ..Default::default()
+            };
+            let mut from_overridden_toml = DaemonEmbedder::connect_on_socket(
+                &socket,
+                root.path(),
+                &daemon_overridden_toml_cfg,
+                None,
+            )
+            .expect(
+                "unflagged borrowing must let the daemon validate its own effective batch size",
+            );
+            from_overridden_toml.bind_fingerprint(&fp_a()).unwrap();
+            from_overridden_toml.embed_batch(&["ok"]).unwrap();
+
+            // Explicit CLI `--batch-size 257` or CLI `CODESAGE_BATCH_SIZE=257` is still
+            // rejected before borrowing.
+            let mut bad_flag_cfg = default_cfg.clone();
+            bad_flag_cfg.set_batch_size_override(std::num::NonZeroUsize::new(257).unwrap());
+            assert!(
+                DaemonEmbedder::connect_on_socket(&socket, root.path(), &bad_flag_cfg, None)
+                    .is_none(),
+                "explicit out-of-range --batch-size must not borrow the daemon"
+            );
+            assert!(
+                DaemonEmbedder::connect_on_socket(&socket, root.path(), &default_cfg, Some("257"))
+                    .is_none(),
+                "explicit out-of-range CLI CODESAGE_BATCH_SIZE must not borrow the daemon"
+            );
+        }
+        handle.join().unwrap();
+        assert_eq!(
+            *batch_sizes.lock().unwrap(),
+            vec![None, None, Some(2), Some(3), None]
+        );
+        assert_eq!(
+            *probe_batch_sizes.lock().unwrap(),
+            vec![None, None, Some(2), Some(3), None],
+            "explicit CLI batch_size override must also be forwarded on the initial daemon probe"
+        );
+
+        // Even when the daemon rejects unflagged probes (e.g. invalid daemon default),
+        // an explicit CLI override succeeds on both the initial probe and batch calls.
+        // Use separate fake servers so closing the rejected probe's sole session cannot
+        // race listener shutdown before the flagged probe connects.
+        let cfg = codesage_embed::config::EmbeddingConfig {
+            model: "m".into(),
+            batch_size: std::num::NonZeroUsize::new(257),
+            ..Default::default()
+        };
+        let mut reject_daemon = FakeDaemon::new(4, "m");
+        reject_daemon.require_probe_batch_size = true;
+        let rejected_probes = reject_daemon.probe_batch_sizes.clone();
+        let (_dir_reject, socket_reject, handle_reject) = spawn_fake(reject_daemon);
+        assert!(
+            DaemonEmbedder::connect_on_socket(&socket_reject, root.path(), &cfg, None).is_none(),
+            "unflagged probe must be rejected when daemon default is invalid"
+        );
+        handle_reject.join().unwrap();
+        assert_eq!(*rejected_probes.lock().unwrap(), vec![None]);
+
+        let mut accept_daemon = FakeDaemon::new(4, "m");
+        accept_daemon.require_probe_batch_size = true;
+        let accepted_probes = accept_daemon.probe_batch_sizes.clone();
+        let (_dir_accept, socket_accept, handle_accept) = spawn_fake(accept_daemon);
+        {
+            let mut overridden = cfg.clone();
+            overridden.set_batch_size_override(std::num::NonZeroUsize::new(4).unwrap());
+            let mut client =
+                DaemonEmbedder::connect_on_socket(&socket_accept, root.path(), &overridden, None)
+                    .expect("explicit --batch-size override must succeed on the initial probe");
+            client.bind_fingerprint(&fp_a()).unwrap();
+            assert_eq!(client.embed_batch(&["abcd"]).unwrap()[0][0], 4.0);
+        }
+        handle_accept.join().unwrap();
+        assert_eq!(*accepted_probes.lock().unwrap(), vec![Some(4)]);
+    }
+
+    #[test]
+    fn stalled_transport_timeout_closes_old_socket_while_client_stays_alive() {
+        use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stalled-close.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (check_tx, check_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let result = match request["method"].as_str() {
+                    Some("initialize") => json!({
+                        "protocolVersion": request["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "stalled-close", "version": "1"}
+                    }),
+                    Some("tools/call") => json!({
+                        "content": [],
+                        "structuredContent": {"model": "m", "dim": 4,
+                            "fingerprint": fp_a().as_str(), "embeddings": []}
+                    }),
+                    _ => continue,
+                };
+                writeln!(
+                    stream,
+                    "{}",
+                    json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                )
+                .unwrap();
+                if request["method"] == "tools/call" {
+                    break;
+                }
+            }
+            // Wait until the client has timed out (while the client is STILL ALIVE!).
+            check_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            // After forced socket shutdown, peer writes must fail with BrokenPipe/ConnectionReset
+            // and draining buffered bytes must reach EOF promptly rather than hanging.
+            let write_err = stream
+                .write_all(b"probe\n")
+                .expect_err("peer write must fail once client forces transport shutdown");
+            assert!(
+                matches!(
+                    write_err.kind(),
+                    ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                ),
+                "unexpected write error: {write_err:?}"
+            );
+            let mut sink = Vec::new();
+            reader
+                .read_to_end(&mut sink)
+                .expect("stalled peer must observe EOF without blocking on live client");
+            done_tx.send(()).unwrap();
+        });
+
+        let client = DaemonEmbedder::connect_to(&socket, "/p", "m").unwrap();
+        let large_text = "x".repeat(2 * 1024 * 1024);
+        let result = client.call(&[&large_text], Duration::from_millis(100));
+        assert!(result.is_err());
+
+        // Signal peer to verify EOF/BrokenPipe BEFORE dropping `client`!
+        check_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("old socket must close while DaemonEmbedder remains alive");
+
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]
@@ -1999,7 +2359,7 @@ pub(crate) mod tests {
                 }));
             quick_retries(&mut client);
             client.bind_fingerprint(&fp_a()).unwrap();
-            client.client.cancellation_token().cancel();
+            client.session.client.cancellation_token().cancel();
             client.rt.block_on(async { tokio::task::yield_now().await });
             assert_eq!(client.embed_batch(&["ab"]).unwrap()[0][0], 2.0);
             assert!(!client.private_loaded());

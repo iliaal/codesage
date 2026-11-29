@@ -1287,6 +1287,10 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
         else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "shellcheck must be installed in CI"
+            );
             eprintln!("shellcheck not installed; skipping the hook lint");
             return;
         };

@@ -123,20 +123,6 @@ impl QueryReranker {
         })
     }
 
-    /// Load any private fallback before entering a request's database snapshot.
-    /// Daemon-backed requests retain both the pooled model and this private session.
-    pub(crate) fn prepare(&mut self) -> Result<()> {
-        #[cfg(unix)]
-        self.prepare_with(|root, model, device| {
-            codesage_embed::model::ModelAuthorization::for_project(root).scope(|| {
-                Ok(PrivateReranker::Model(Box::new(Reranker::new(
-                    model, device,
-                )?)))
-            })
-        })?;
-        Ok(())
-    }
-
     #[cfg(unix)]
     fn prepare_with(
         &mut self,
@@ -151,6 +137,21 @@ impl QueryReranker {
     }
 
     pub(crate) fn score_pairs(&mut self, query: &str, documents: &[&str]) -> Result<Vec<f32>> {
+        self.score_pairs_with(query, documents, |root, model, device| {
+            codesage_embed::model::ModelAuthorization::for_project(root).scope(|| {
+                Ok(PrivateReranker::Model(Box::new(Reranker::new(
+                    model, device,
+                )?)))
+            })
+        })
+    }
+
+    fn score_pairs_with(
+        &mut self,
+        query: &str,
+        documents: &[&str],
+        load_fallback: impl FnOnce(&Path, &str, &str) -> Result<PrivateReranker>,
+    ) -> Result<Vec<f32>> {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
@@ -160,8 +161,7 @@ impl QueryReranker {
                 || documents.iter().any(|d| d.len() > MAX_RERANK_TEXT_BYTES))
         {
             tracing::warn!("reranker input exceeds daemon byte caps; reranking privately");
-            // Standalone callers remain lazy; prepared requests never initialize here.
-            self.prepare()?;
+            self.prepare_with(load_fallback)?;
             if let Backend::Daemon { fallback, .. } = &mut self.backend {
                 let scores = fallback
                     .as_mut()
@@ -171,6 +171,8 @@ impl QueryReranker {
                 return Ok(scores);
             }
         }
+        #[cfg(not(unix))]
+        let _ = load_fallback;
         let scores = match &mut self.backend {
             Backend::Private(reranker) => reranker.score_pairs(query, documents)?,
             #[cfg(unix)]
@@ -183,10 +185,38 @@ impl QueryReranker {
         check_scores(&scores, documents.len())?;
         Ok(scores)
     }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn has_private_fallback(&self) -> bool {
+        match &self.backend {
+            Backend::Private(_) => true,
+            Backend::Daemon { fallback, .. } => fallback.is_some(),
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn connect_daemon_for_test(
+        socket: &Path,
+        root: &Path,
+        model: &str,
+        device: &str,
+    ) -> Result<Self> {
+        let project = root.to_str().expect("UTF-8 test root");
+        let client = daemon::Client::connect(socket, project, model, device)?;
+        Ok(Self {
+            root: root.into(),
+            model: model.into(),
+            device: device.into(),
+            backend: Backend::Daemon {
+                client: Box::new(client),
+                fallback: None,
+            },
+        })
+    }
 }
 
 #[cfg(unix)]
-mod daemon {
+pub(crate) mod daemon {
     use super::*;
     use crate::mcp::params::RerankPairsResult;
     use anyhow::{Context, bail};
@@ -316,7 +346,7 @@ mod daemon {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
         use rmcp::model::{
             CallToolResponse, CallToolResult, ContentBlock, ServerCapabilities, ServerConfig,
@@ -326,13 +356,25 @@ mod daemon {
         use std::sync::{Arc, Mutex};
 
         #[derive(Clone, Default)]
-        struct FakeDaemon {
-            batches: Arc<Mutex<Vec<Vec<String>>>>,
+        pub(crate) struct FakeDaemon {
+            pub(crate) batches: Arc<Mutex<Vec<Vec<String>>>>,
+            expected_project: Option<String>,
+            expected_model: Option<String>,
             wrong_identity: bool,
             wrong_count: bool,
             refuse: bool,
             wait_for_cancel: bool,
             cancelled: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl FakeDaemon {
+            pub(crate) fn for_project_and_model(project: &str, model: &str) -> Self {
+                Self {
+                    expected_project: Some(project.to_string()),
+                    expected_model: Some(model.to_string()),
+                    ..Default::default()
+                }
+            }
         }
 
         impl ServerHandler for FakeDaemon {
@@ -347,9 +389,11 @@ mod daemon {
             ) -> Result<CallToolResponse, ErrorData> {
                 assert_eq!(request.name, "rerank_pairs");
                 let args = request.arguments.unwrap();
-                assert_eq!(args["model"], "reranker");
+                let expected_model = self.expected_model.as_deref().unwrap_or("reranker");
+                let expected_project = self.expected_project.as_deref().unwrap_or("/project");
+                assert_eq!(args["model"], expected_model);
                 assert_eq!(args["device"], "cpu");
-                assert_eq!(args["project"], "/project");
+                assert_eq!(args["project"], expected_project);
                 let documents: Vec<String> =
                     serde_json::from_value(args["documents"].clone()).unwrap();
                 check_caps(
@@ -373,11 +417,11 @@ mod daemon {
                 if self.wrong_count {
                     scores.pop();
                 }
-                Ok(CallToolResult::structured(serde_json::json!({ "model": if self.wrong_identity { "other" } else { "reranker" }, "device": "cpu", "scores": scores })).into())
+                Ok(CallToolResult::structured(serde_json::json!({ "model": if self.wrong_identity { "other" } else { expected_model }, "device": "cpu", "scores": scores })).into())
             }
         }
 
-        fn spawn_fake(
+        pub(crate) fn spawn_fake(
             fake: FakeDaemon,
         ) -> (tempfile::TempDir, PathBuf, std::thread::JoinHandle<()>) {
             let dir = tempfile::tempdir().unwrap();
@@ -558,6 +602,78 @@ mod daemon {
                     .await
                     .unwrap();
                 });
+            }
+            task.join().unwrap();
+        }
+
+        #[test]
+        fn daemon_normal_queries_never_load_private_fallback_while_oversized_lazily_loads_once() {
+            let fake = FakeDaemon::default();
+            let batches = fake.batches.clone();
+            let (_dir, socket, task) = spawn_fake(fake);
+            {
+                let client = Client::connect(&socket, "/project", "reranker", "cpu").unwrap();
+                let mut reranker = QueryReranker {
+                    root: "/project".into(),
+                    model: "missing-model".into(),
+                    device: "cpu".into(),
+                    backend: Backend::Daemon {
+                        client: Box::new(client),
+                        fallback: None,
+                    },
+                };
+                let mut loads = 0usize;
+                assert_eq!(
+                    reranker
+                        .score_pairs_with("q", &["abc"], |_, _, _| {
+                            loads += 1;
+                            panic!("normal daemon query must not load a private reranker")
+                        })
+                        .unwrap(),
+                    vec![3.0]
+                );
+                assert_eq!(loads, 0);
+                assert!(!reranker.has_private_fallback());
+
+                let oversized = "x".repeat(MAX_RERANK_TEXT_BYTES + 1);
+                let synthetic = |_root: &Path, _model: &str, _device: &str| {
+                    Ok(PrivateReranker::Synthetic(|query, documents| {
+                        Ok(documents
+                            .iter()
+                            .map(|doc| (query.len() + doc.len()) as f32)
+                            .collect())
+                    }))
+                };
+                assert_eq!(
+                    reranker
+                        .score_pairs_with("q", &[&oversized], |root, model, device| {
+                            loads += 1;
+                            synthetic(root, model, device)
+                        })
+                        .unwrap(),
+                    vec![(oversized.len() + 1) as f32]
+                );
+                assert_eq!(loads, 1);
+                assert!(reranker.has_private_fallback());
+
+                // Second oversized query reuses the lazily loaded private fallback.
+                assert_eq!(
+                    reranker
+                        .score_pairs_with(&oversized, &["ab"], |_, _, _| {
+                            loads += 1;
+                            panic!("lazy private fallback must only load once")
+                        })
+                        .unwrap(),
+                    vec![(oversized.len() + 2) as f32]
+                );
+                assert_eq!(loads, 1);
+
+                // Subsequent normal queries still route through the daemon.
+                assert_eq!(reranker.score_pairs("q", &["abcd"]).unwrap(), vec![4.0]);
+                assert_eq!(
+                    *batches.lock().unwrap(),
+                    vec![vec!["abc".to_string()], vec!["abcd".to_string()]]
+                );
             }
             task.join().unwrap();
         }

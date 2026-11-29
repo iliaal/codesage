@@ -605,27 +605,7 @@ pub(crate) fn cmd_export(
     format: &str,
 ) -> Result<()> {
     let root = find_project_root()?;
-    let req = ExportRequest::from_target(target.to_string(), is_symbol, limit, callers, callees);
-
-    // `export_format` folded `--json` into the format, so the bundle and any
-    // target refusal are reported on the same channel.
-    let json = format == "json";
-    let structural = {
-        let db = load_symbol_context_db(&root)?;
-        export_context_for_target(&db, &req).map_err(|e| report_target_error(e, json))?
-    };
-    let bundle = if let Some(bundle) = structural {
-        bundle
-    } else {
-        with_query_stack(&root, |db, embedder, reranker| {
-            let query_embedding = embedder.embed_one(req.query.as_deref().unwrap_or_default())?;
-            let rerank_fn: Option<codesage_graph::RerankFn<'_>> = reranker.map(|r| {
-                Box::new(move |q: &str, docs: &[&str]| r.score_pairs(q, docs))
-                    as Box<dyn FnMut(&str, &[&str]) -> Result<Vec<f32>>>
-            });
-            export_context(db, &query_embedding, rerank_fn, &req)
-        })?
-    };
+    let bundle = export_bundle_at(&root, target, is_symbol, limit, callers, callees, format)?;
 
     match format {
         "json" => println!("{}", serde_json::to_string_pretty(&bundle)?),
@@ -633,6 +613,38 @@ pub(crate) fn cmd_export(
         _ => print_bundle_markdown(&bundle),
     }
     Ok(())
+}
+
+fn export_bundle_at(
+    root: &std::path::Path,
+    target: &str,
+    is_symbol: bool,
+    limit: usize,
+    callers: bool,
+    callees: bool,
+    format: &str,
+) -> Result<ContextBundle> {
+    let req = ExportRequest::from_target(target.to_string(), is_symbol, limit, callers, callees);
+
+    // `export_format` folded `--json` into the format, so the bundle and any
+    // target refusal are reported on the same channel.
+    let json = format == "json";
+    let structural = {
+        let db = load_symbol_context_db(root)?;
+        export_context_for_target(&db, &req).map_err(|e| report_target_error(e, json))?
+    };
+    if let Some(bundle) = structural {
+        Ok(bundle)
+    } else {
+        with_query_stack(root, |db, embedder, reranker| {
+            let query_embedding = embedder.embed_one(req.query.as_deref().unwrap_or_default())?;
+            let rerank_fn: Option<codesage_graph::RerankFn<'_>> = reranker.map(|r| {
+                Box::new(move |q: &str, docs: &[&str]| r.score_pairs(q, docs))
+                    as Box<dyn FnMut(&str, &[&str]) -> Result<Vec<f32>>>
+            });
+            export_context(db, &query_embedding, rerank_fn, &req)
+        })
+    }
 }
 
 /// Portable context bundle; token counts are approximate.
@@ -1032,5 +1044,108 @@ mod tests {
         let owned = paths_owned(&["a.rs", "b.rs", "c.rs"]);
         let out = render_file_tree(&paths_refs(&owned));
         assert_eq!(out, vec!["├── a.rs", "├── b.rs", "└── c.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_preliminary_lookup_preserves_readonly_index_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerms {
+            dir: std::path::PathBuf,
+            db: std::path::PathBuf,
+            shm_blocker: std::path::PathBuf,
+        }
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::set_permissions(&self.db, std::fs::Permissions::from_mode(0o600));
+                let _ = std::fs::remove_file(&self.shm_blocker);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cs_dir = root.join(crate::PROJECT_DIR);
+        std::fs::create_dir_all(&cs_dir).unwrap();
+        let src = root.join("src/lib.rs");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "pub fn readonly_export_target() {}\n").unwrap();
+
+        let model = codesage_embed::config::EmbeddingConfig::default().model;
+        let db_file = cs_dir.join(crate::DB_FILE);
+        let shm_blocker = cs_dir.join(format!("{}-shm", crate::DB_FILE));
+        let keeper = codesage_storage::Database::open_for_model(&db_file, &model, 4).unwrap();
+        codesage_graph::full_index(root, &keeper, &[], false).unwrap();
+        keeper
+            .insert_chunks(
+                "src/lib.rs",
+                "rust",
+                &[("pub fn readonly_export_target() {}", 1, 1, &[0.25; 4])],
+            )
+            .unwrap();
+
+        let _restore = RestorePerms {
+            dir: cs_dir.clone(),
+            db: db_file.clone(),
+            shm_blocker: shm_blocker.clone(),
+        };
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&cs_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        // With WAL sidecars initialized by `keeper`, structural export succeeds without chmod.
+        let bundle = export_bundle_at(
+            root,
+            "readonly_export_target",
+            true,
+            5,
+            false,
+            false,
+            "json",
+        )
+        .expect("structural export must succeed on initialized read-only WAL index");
+        assert!(!bundle.primary.is_empty());
+        assert_eq!(
+            std::fs::metadata(&cs_dir).unwrap().permissions().mode() & 0o777,
+            0o555,
+            "export must not widen .codesage permissions"
+        );
+        assert_eq!(
+            std::fs::metadata(&db_file).unwrap().permissions().mode() & 0o777,
+            0o444,
+            "export must not widen index.db permissions"
+        );
+
+        // Block WAL `-shm` sidecar creation deterministically with a dangling symlink so both
+        // read-write and read-only `O_NOFOLLOW` opens fail even under root privileges.
+        std::fs::set_permissions(&cs_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(keeper);
+        std::os::unix::fs::symlink(cs_dir.join("missing-shm-target"), &shm_blocker).unwrap();
+        std::fs::set_permissions(&db_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&cs_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = export_bundle_at(
+            root,
+            "readonly_export_target",
+            true,
+            5,
+            false,
+            false,
+            "json",
+        )
+        .expect_err("unavailable WAL sidecars must fail closed");
+        assert!(
+            err.chain().any(|cause| cause.is::<rusqlite::Error>()),
+            "expected SQLite error when WAL sidecar is blocked: {err:#}"
+        );
+        assert_eq!(
+            std::fs::metadata(&cs_dir).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(
+            std::fs::metadata(&db_file).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
     }
 }

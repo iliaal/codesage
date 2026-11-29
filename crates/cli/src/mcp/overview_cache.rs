@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use codesage_graph::{CompleteRiskRanking, top_risk_ranking_with_policy};
 use codesage_protocol::work::{StopReason, WorkControl};
 use codesage_storage::Database;
-use codesage_storage::db::connection_path_still_matches_open_file;
+use codesage_storage::db::connection_matches_open_file_identity;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags};
 use tokio::sync::Notify;
@@ -19,8 +18,30 @@ use super::work::{AdmissionError, ExecutionLease, WorkClass, WorkCoordinator};
 
 const MAX_PROJECTS: usize = 32;
 const MAX_PAYLOAD: usize = 2 * 1024 * 1024;
-const MAX_CONFIG: u64 = 1024 * 1024;
+#[cfg(test)]
+const MAX_CONFIG: u64 = crate::fsguard::MAX_STATE_BYTES;
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+struct ConfigSnapshotRejected(anyhow::Error);
+
+impl std::fmt::Display for ConfigSnapshotRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ConfigSnapshotRejected {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+pub(crate) enum GenerationProbeResult {
+    Available(Generation, ConfigSnapshot),
+    ConfigRejected,
+    Unavailable,
+}
 
 #[derive(Debug)]
 pub(crate) struct CacheUnavailable(anyhow::Error);
@@ -65,6 +86,10 @@ impl Generation {
         self.hash(&mut hasher);
         hasher.finish() & 0x0000_FFFF_FFFF_FFFF
     }
+
+    pub(crate) fn file_identity(&self) -> (u64, u64) {
+        (self.identity.device, self.identity.inode)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -100,6 +125,12 @@ struct ProjectSlot {
     around_observer_open: Option<Arc<dyn Fn(bool) -> Result<()> + Send + Sync>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConfigSnapshot {
+    pub(crate) bytes: Option<Vec<u8>>,
+    pub(crate) digest: Option<String>,
+}
+
 impl ProjectSlot {
     fn generation(
         &self,
@@ -107,21 +138,37 @@ impl ProjectSlot {
         db_path: &Path,
         control: &WorkControl,
     ) -> Result<Generation> {
+        self.generation_with_config(project, db_path, control)
+            .map(|(generation, _)| generation)
+    }
+
+    fn generation_with_config(
+        &self,
+        project: &Path,
+        db_path: &Path,
+        control: &WorkControl,
+    ) -> Result<(Generation, ConfigSnapshot)> {
         control.check()?;
-        let config = match config_digest(project) {
-            Ok(config) => config,
+        let config_snapshot = match read_config_snapshot(project) {
+            Ok(snapshot) => snapshot,
             Err(error) => {
                 control.check()?;
-                return Err(CacheUnavailable(error).into());
+                return Err(CacheUnavailable(ConfigSnapshotRejected(error).into()).into());
             }
         };
+        let config = config_snapshot.digest.clone();
         let identity = FileIdentity::read(db_path)?;
         let mut observer = self.observer.lock();
         let reopen = match observer.as_ref() {
             None => true,
             Some(observer) => {
                 observer.identity != identity
-                    || !connection_path_still_matches_open_file(&observer.connection, db_path)?
+                    || !connection_matches_open_file_identity(
+                        &observer.connection,
+                        db_path,
+                        identity.device,
+                        identity.inode,
+                    )?
             }
         };
         if reopen {
@@ -141,7 +188,12 @@ impl ProjectSlot {
             connection.busy_timeout(Duration::from_millis(100))?;
             require_attested(
                 FileIdentity::read(db_path)? == identity
-                    && connection_path_still_matches_open_file(&connection, db_path)?,
+                    && connection_matches_open_file_identity(
+                        &connection,
+                        db_path,
+                        identity.device,
+                        identity.inode,
+                    )?,
             )?;
             *observer = Some(Observer {
                 connection,
@@ -155,7 +207,12 @@ impl ProjectSlot {
             .query_row("PRAGMA data_version", [], |row| row.get(0))?;
         require_attested(
             FileIdentity::read(db_path)? == identity
-                && connection_path_still_matches_open_file(&observer.connection, db_path)?,
+                && connection_matches_open_file_identity(
+                    &observer.connection,
+                    db_path,
+                    identity.device,
+                    identity.inode,
+                )?,
         )?;
         control.check()?;
         let recurrence = recurrence_policy(
@@ -165,13 +222,16 @@ impl ProjectSlot {
         );
         #[cfg(test)]
         let recurrence = self.recurrence_override.lock().unwrap_or(recurrence);
-        Ok(Generation {
-            identity,
-            epoch: observer.epoch,
-            version,
-            config,
-            recurrence,
-        })
+        Ok((
+            Generation {
+                identity,
+                epoch: observer.epoch,
+                version,
+                config,
+                recurrence,
+            },
+            config_snapshot,
+        ))
     }
 }
 
@@ -185,32 +245,73 @@ fn require_attested(attested: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_OPEN_HANDLE_DEVICE_XOR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn with_test_open_handle_device_xor<T>(mask: u64, f: impl FnOnce() -> T) -> T {
+    struct Reset(u64);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_OPEN_HANDLE_DEVICE_XOR.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = TEST_OPEN_HANDLE_DEVICE_XOR.with(|slot| slot.replace(mask));
+    let _reset = Reset(previous);
+    f()
+}
+
+pub(super) fn attest_database_for_generation(
+    db: &Database,
+    db_path: &Path,
+    generation: &Generation,
+) -> Result<bool> {
+    let (expected_dev, expected_ino) = generation.file_identity();
+    #[cfg(test)]
+    {
+        let mask = TEST_OPEN_HANDLE_DEVICE_XOR.with(std::cell::Cell::get);
+        if mask != 0 {
+            let Some((open_dev, open_ino)) = db.open_file_identity() else {
+                return Ok(false);
+            };
+            if (open_dev ^ mask, open_ino) != (expected_dev, expected_ino) {
+                return Ok(false);
+            }
+        }
+    }
+    db.matches_open_file_identity(db_path, expected_dev, expected_ino)
+}
+
 fn recurrence_policy(value: Option<&str>) -> bool {
     !matches!(value, Some("0" | "false"))
 }
 
+fn read_config_snapshot(project: &Path) -> Result<ConfigSnapshot> {
+    let path = project.join(".codesage/config.toml");
+    match crate::fsguard::read_state_bytes(&path) {
+        Ok(bytes) => {
+            let digest = Some(codesage_parser::discover::content_hash(&bytes));
+            Ok(ConfigSnapshot {
+                bytes: Some(bytes),
+                digest,
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ConfigSnapshot {
+            bytes: None,
+            digest: None,
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            Err(anyhow::Error::from(error).context("project config exceeds cache probe limit"))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
 fn config_digest(project: &Path) -> Result<Option<String>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(project.join(".codesage/config.toml"))
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let mut bytes = Vec::new();
-    ensure!(
-        file.metadata()?.is_file(),
-        "project config is not a regular file"
-    );
-    file.take(MAX_CONFIG + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_CONFIG,
-        "project config exceeds cache probe limit"
-    );
-    Ok(Some(codesage_parser::discover::content_hash(&bytes)))
+    read_config_snapshot(project).map(|snapshot| snapshot.digest)
 }
 
 #[cfg(test)]
@@ -441,6 +542,28 @@ impl OverviewCache {
         self.slot(project)?.generation(project, db_path, control)
     }
 
+    pub(crate) fn probe_generation_with_config_in_execution(
+        &self,
+        project: &Path,
+        db_path: &Path,
+        control: &WorkControl,
+    ) -> GenerationProbeResult {
+        match self
+            .slot(project)
+            .and_then(|slot| slot.generation_with_config(project, db_path, control))
+        {
+            Ok((generation, config)) => GenerationProbeResult::Available(generation, config),
+            Err(error)
+                if error
+                    .chain()
+                    .any(|cause| cause.is::<ConfigSnapshotRejected>()) =>
+            {
+                GenerationProbeResult::ConfigRejected
+            }
+            Err(_) => GenerationProbeResult::Unavailable,
+        }
+    }
+
     pub(crate) fn ready_for_snapshot(
         &self,
         project: &Path,
@@ -470,7 +593,9 @@ impl OverviewCache {
         let path = project.join(".codesage/index.db");
         let control = codesage_protocol::work::current().unwrap_or_else(|| WorkControl::new(None));
         match self.generation_in_execution(project, &path, &control) {
-            Ok(current) => Ok(current == *generation && db.path_still_matches_open_file(&path)?),
+            Ok(current) => Ok(
+                current == *generation && attest_database_for_generation(db, &path, generation)?
+            ),
             Err(error) if is_cache_unavailable(&error) => Ok(false),
             Err(error) => Err(error),
         }
@@ -645,7 +770,7 @@ impl OverviewCache {
                         Err(error) if is_cache_unavailable(&error) => None,
                         Err(error) => return Err(error),
                     };
-                    let attested = db.path_still_matches_open_file(&db_path)?;
+                    let attested = attest_database_for_generation(&db, &db_path, &before)?;
                     drop(snapshot);
                     flight.control.check()?;
                     Ok::<_, anyhow::Error>(CachedRanking {
@@ -1470,6 +1595,33 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn symlink_config_is_rejected_for_valid_and_dangling_targets() {
+        let fixture = Fixture::new();
+        let config_path = fixture.root.path().join(".codesage/config.toml");
+
+        // Missing file is cleanly distinguished from rejected symlinks.
+        assert_eq!(config_digest(fixture.root.path()).unwrap(), None);
+
+        // Symlink pointing to a valid config file must be rejected, not hashed.
+        let target = fixture.root.path().join("external.toml");
+        std::fs::write(&target, "[embedding]\nmodel = \"m\"\n").unwrap();
+        std::os::unix::fs::symlink(&target, &config_path).unwrap();
+        assert!(
+            read_config_snapshot(fixture.root.path()).is_err(),
+            "valid-target symlink config.toml must be rejected by O_NOFOLLOW"
+        );
+
+        // Dangling symlink must also be rejected rather than treated as NotFound.
+        std::fs::remove_file(&config_path).unwrap();
+        std::os::unix::fs::symlink(fixture.root.path().join("missing.toml"), &config_path).unwrap();
+        assert!(
+            read_config_snapshot(fixture.root.path()).is_err(),
+            "dangling symlink config.toml must be rejected rather than treated as missing"
+        );
+    }
+
     #[tokio::test]
     async fn distinct_projects_never_share_rankings() {
         let first = Fixture::new();
@@ -1965,5 +2117,162 @@ mod tests {
         assert_eq!(snapshot["gauges"]["active_executions"], 0);
         assert_eq!(snapshot["gauges"]["queued_executions"], 0);
         drop(holder);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_reuse_and_ranking_publication_bind_open_handle_device_and_inode() {
+        let fixture = Fixture::new();
+        fixture.insert("a.rs");
+        let cache = OverviewCache::default();
+        let control = WorkControl::new(None);
+        let original = fixture.get(&cache, &control).await.unwrap();
+        assert!(original.stable);
+
+        // Snapshot reuse & ranking publication share `attest_database_for_generation`:
+        // exact `(dev, ino)` matches, while same-inode different-device fails even
+        // though `HAS_MOVED` (`path_still_matches_open_file`) still returns `true`.
+        let db = Database::open_read_only(&fixture.path).unwrap();
+        let (dev, ino) = original.generation.file_identity();
+        assert!(
+            db.path_still_matches_open_file(&fixture.path).unwrap(),
+            "precondition: HAS_MOVED accepts the open handle on fixture.path"
+        );
+        assert!(
+            attest_database_for_generation(&db, &fixture.path, &original.generation).unwrap(),
+            "exact (dev, ino) generation must attest"
+        );
+        assert!(
+            cache
+                .snapshot_matches(fixture.root.path(), &db, &original.generation)
+                .unwrap()
+        );
+        assert!(
+            cache
+                .ready_for_snapshot(fixture.root.path(), &db)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !db.matches_open_file_identity(&fixture.path, dev ^ 1, ino)
+                .unwrap(),
+            "same-inode different-device handle must fail attestation"
+        );
+        let mut wrong_dev_gen = original.generation.clone();
+        wrong_dev_gen.identity.device ^= 1;
+        assert!(
+            !attest_database_for_generation(&db, &fixture.path, &wrong_dev_gen).unwrap(),
+            "shared attestation helper for snapshot reuse and ranking publication must reject mismatched device with identical inode"
+        );
+        assert!(
+            !cache
+                .snapshot_matches(fixture.root.path(), &db, &wrong_dev_gen)
+                .unwrap(),
+            "snapshot_matches must reject mismatched device even with identical inode"
+        );
+        {
+            let mut state = cache.state.lock();
+            state
+                .projects
+                .get_mut(fixture.root.path())
+                .unwrap()
+                .ready
+                .as_mut()
+                .unwrap()
+                .generation = wrong_dev_gen;
+        }
+        assert!(
+            cache
+                .ready_for_snapshot(fixture.root.path(), &db)
+                .unwrap()
+                .is_none(),
+            "ready_for_snapshot must refuse cached ranking whose device differs from the open handle"
+        );
+        // Restore ready generation to original so ABA snapshot-reuse test exercises
+        // `current == *generation` succeeding while `attest_database_for_generation` fails.
+        {
+            let mut state = cache.state.lock();
+            state
+                .projects
+                .get_mut(fixture.root.path())
+                .unwrap()
+                .ready
+                .as_mut()
+                .unwrap()
+                .generation = original.generation.clone();
+        }
+        drop(db);
+
+        // Ranking publication & snapshot reuse under A -> B -> A swap: leaves
+        // `before == after == flight.generation` (and `current == original.generation`)
+        // on disk, so only binding `db`'s open `(dev, ino)` rejects stale B handles.
+        let alt_path = fixture.root.path().join(".codesage/index-alt.db");
+        let saved_path = fixture.root.path().join(".codesage/index-saved.db");
+        let alt_db = Database::open(&alt_path).unwrap();
+        alt_db
+            .upsert_file(&codesage_protocol::FileInfo {
+                path: "alt.rs".to_string(),
+                language: codesage_protocol::Language::Rust,
+                content_hash: "alt-hash".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        drop(alt_db);
+
+        std::fs::rename(&fixture.path, &saved_path).unwrap();
+        std::fs::rename(&alt_path, &fixture.path).unwrap();
+        let db_on_b = Database::open_read_only(&fixture.path).unwrap();
+        std::fs::rename(&fixture.path, &alt_path).unwrap();
+        std::fs::rename(&saved_path, &fixture.path).unwrap();
+        assert!(
+            !cache
+                .snapshot_matches(fixture.root.path(), &db_on_b, &original.generation)
+                .unwrap(),
+            "snapshot_matches must reject handle opened on B after A is restored"
+        );
+        assert!(
+            cache
+                .ready_for_snapshot(fixture.root.path(), &db_on_b)
+                .unwrap()
+                .is_none(),
+            "ready_for_snapshot must refuse cached ranking for handle opened on B after A is restored"
+        );
+        drop(db_on_b);
+
+        let path_for_swap_in = fixture.path.clone();
+        let alt_for_swap_in = alt_path.clone();
+        let saved_for_swap_in = saved_path.clone();
+        let path_for_restore = fixture.path.clone();
+        let alt_for_restore = alt_path.clone();
+        let saved_for_restore = saved_path.clone();
+
+        let aba_cache = OverviewCache {
+            before_database_open: Some(Arc::new(move || {
+                std::fs::rename(&path_for_swap_in, &saved_for_swap_in)?;
+                std::fs::rename(&alt_for_swap_in, &path_for_swap_in)?;
+                Ok(())
+            })),
+            before_compute: Some(Arc::new(move || {
+                std::fs::rename(&path_for_restore, &alt_for_restore)?;
+                std::fs::rename(&saved_for_restore, &path_for_restore)?;
+                Ok(())
+            })),
+            ..OverviewCache::default()
+        };
+        let aba_result = fixture.get(&aba_cache, &control).await.unwrap();
+        assert!(
+            !aba_result.stable,
+            "A -> B -> A swap during ranking computation must mark ranking unstable"
+        );
+        assert!(
+            aba_cache
+                .state
+                .lock()
+                .projects
+                .get(fixture.root.path())
+                .and_then(|entry| entry.ready.as_ref())
+                .is_none(),
+            "unstable ABA ranking must never be published into the overview cache"
+        );
     }
 }

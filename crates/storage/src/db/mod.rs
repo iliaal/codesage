@@ -126,11 +126,39 @@ pub struct ReadSnapshot<'a> {
     _transaction: Option<rusqlite::Transaction<'a>>,
 }
 
+#[cfg(unix)]
+unsafe extern "C" {
+    fn codesage_sqlite_main_file_identity(
+        db: *mut std::ffi::c_void,
+        out_dev: *mut u64,
+        out_ino: *mut u64,
+    ) -> std::ffi::c_int;
+}
+
+/// Read the exact `(st_dev, st_ino)` of `conn`'s currently open `main`
+/// database descriptor without taking ownership of SQLite's fd.
+#[cfg(unix)]
+pub fn connection_open_file_identity(conn: &Connection) -> Option<(u64, u64)> {
+    let mut dev = 0u64;
+    let mut ino = 0u64;
+    // SAFETY: `conn.handle()` is a live `sqlite3*` for this call; `dev` and `ino`
+    // are valid writable stack pointers and are not retained after return.
+    let ok =
+        unsafe { codesage_sqlite_main_file_identity(conn.handle().cast(), &mut dev, &mut ino) };
+    (ok != 0).then_some((dev, ino))
+}
+
+#[cfg(not(unix))]
+pub fn connection_open_file_identity(_conn: &Connection) -> Option<(u64, u64)> {
+    None
+}
+
 /// An unsupported VFS cannot attest that this connection still names its opened file.
 #[cfg(unix)]
-pub fn connection_path_still_matches_open_file(
+fn connection_matches_open_file_identity_opt(
     conn: &Connection,
     expected_path: &Path,
+    expected_identity: Option<(u64, u64)>,
 ) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let Some(opened_path) = conn.path().filter(|path| !path.is_empty()) else {
@@ -144,9 +172,16 @@ pub fn connection_path_still_matches_open_file(
             Err(error) => Err(error.into()),
         }
     };
-    let Some(expected) = identity(expected_path)? else {
-        return Ok(false);
+    let expected = match expected_identity {
+        Some(expected) => expected,
+        None => match identity(expected_path)? {
+            Some(expected) => expected,
+            None => return Ok(false),
+        },
     };
+    if identity(expected_path)? != Some(expected) {
+        return Ok(false);
+    }
     if identity(Path::new(opened_path))? != Some(expected) {
         return Ok(false);
     }
@@ -170,10 +205,45 @@ pub fn connection_path_still_matches_open_file(
     }
 }
 
+#[cfg(unix)]
+pub fn connection_path_still_matches_open_file(
+    conn: &Connection,
+    expected_path: &Path,
+) -> Result<bool> {
+    connection_matches_open_file_identity_opt(conn, expected_path, None)
+}
+
+#[cfg(unix)]
+pub fn connection_matches_open_file_identity(
+    conn: &Connection,
+    expected_path: &Path,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> Result<bool> {
+    if connection_open_file_identity(conn) != Some((expected_dev, expected_ino)) {
+        return Ok(false);
+    }
+    connection_matches_open_file_identity_opt(
+        conn,
+        expected_path,
+        Some((expected_dev, expected_ino)),
+    )
+}
+
 #[cfg(not(unix))]
 pub fn connection_path_still_matches_open_file(
     _conn: &Connection,
     _expected_path: &Path,
+) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(not(unix))]
+pub fn connection_matches_open_file_identity(
+    _conn: &Connection,
+    _expected_path: &Path,
+    _expected_dev: u64,
+    _expected_ino: u64,
 ) -> Result<bool> {
     Ok(false)
 }
@@ -447,6 +517,14 @@ fn semantic_model_metadata(conn: &Connection, chunk_table: &str) -> Result<Optio
 }
 
 fn legacy_chunk_table_candidates(conn: &Connection, model: &str) -> Result<Vec<String>> {
+    legacy_chunk_table_candidates_filtered(conn, model, None)
+}
+
+fn legacy_chunk_table_candidates_filtered(
+    conn: &Connection,
+    model: &str,
+    target_dim: Option<usize>,
+) -> Result<Vec<String>> {
     let prefix = model_table_prefix(model);
     // Without the registry every vec table lacks metadata by definition;
     // list them directly instead of failing on the missing join target.
@@ -478,6 +556,7 @@ fn legacy_chunk_table_candidates(conn: &Connection, model: &str) -> Result<Vec<S
     let rows = stmt
         .query_map(params![format!("{prefix}*")], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let target_suffix = target_dim.map(|dim| dim.to_string());
     let mut populated = Vec::new();
     for table in rows {
         let lower_table = table.to_lowercase();
@@ -485,10 +564,11 @@ fn legacy_chunk_table_candidates(conn: &Connection, model: &str) -> Result<Vec<S
         let Some(dim_suffix) = lower_table.strip_prefix(&lower_prefix) else {
             continue;
         };
-        if !dim_suffix.is_empty()
-            && dim_suffix.bytes().all(|b| b.is_ascii_digit())
-            && chunk_table_count(conn, &table)? > 0
-        {
+        let dim_matches = match target_suffix.as_deref() {
+            Some(expected) => dim_suffix == expected,
+            None => !dim_suffix.is_empty() && dim_suffix.bytes().all(|b| b.is_ascii_digit()),
+        };
+        if dim_matches && chunk_table_count(conn, &table)? > 0 {
             populated.push(table);
         }
     }
@@ -569,12 +649,32 @@ impl std::fmt::Display for StaleSemanticFingerprint {
 
 impl std::error::Error for StaleSemanticFingerprint {}
 
+/// Inspect optional columns on `semantic_models` so read-only opens tolerate
+/// pre-0011 (no `fingerprint`) and pre-0016 (no `artifact_digest` / `artifact_stat_key`)
+/// schemas without running migrations.
+fn semantic_models_columns(conn: &Connection) -> Result<(bool, bool, bool)> {
+    let mut stmt = conn.prepare("PRAGMA table_info('semantic_models')")?;
+    let mut has_fingerprint = false;
+    let mut has_artifact_digest = false;
+    let mut has_artifact_stat_key = false;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for col in rows {
+        match col?.as_str() {
+            "fingerprint" => has_fingerprint = true,
+            "artifact_digest" => has_artifact_digest = true,
+            "artifact_stat_key" => has_artifact_stat_key = true,
+            _ => {}
+        }
+    }
+    Ok((has_fingerprint, has_artifact_digest, has_artifact_stat_key))
+}
+
 /// Stored fingerprint for `chunk_table`: `None` when no registry row exists
 /// or its fingerprint column is NULL. A missing `semantic_models` table (a
 /// migration-free read on a pre-registry schema) also reads as `None`:
 /// unknown is never a match.
 fn stored_semantic_fingerprint(conn: &Connection, chunk_table: &str) -> Result<Option<String>> {
-    if !semantic_models_table_exists(conn)? {
+    if !semantic_models_columns(conn)?.0 {
         return Ok(None);
     }
     Ok(conn
@@ -744,6 +844,25 @@ impl Database {
 
     pub fn path_still_matches_open_file(&self, expected_path: &Path) -> Result<bool> {
         connection_path_still_matches_open_file(&self.conn, expected_path)
+    }
+
+    /// Exact `(st_dev, st_ino)` of this handle's open `main` database descriptor
+    /// (`None` for in-memory handles).
+    pub fn open_file_identity(&self) -> Option<(u64, u64)> {
+        connection_open_file_identity(&self.conn)
+    }
+
+    /// Verify this handle's actual open `main` file descriptor matches
+    /// `(expected_dev, expected_ino)` AND `expected_path` still resolves to that
+    /// same file, catching both A -> B -> A swaps and cross-device replacements
+    /// with identical inode numbers.
+    pub fn matches_open_file_identity(
+        &self,
+        expected_path: &Path,
+        expected_dev: u64,
+        expected_ino: u64,
+    ) -> Result<bool> {
+        connection_matches_open_file_identity(&self.conn, expected_path, expected_dev, expected_ino)
     }
     /// Compare only across reads from this same connection, outside a snapshot.
     pub fn data_version(&self) -> Result<i64> {
@@ -1079,6 +1198,82 @@ impl Database {
         Ok(db)
     }
 
+    /// Open an existing index read-only for an exact `(model, dim)` pair.
+    ///
+    /// Unlike [`Database::open_read_only_for_existing_model`], this disambiguates
+    /// databases that retain chunk tables for multiple dimensions of the same
+    /// model. Unlike [`Database::open_for_model`], it never creates missing
+    /// files/tables, runs migrations, repairs FTS, mutates permissions, or
+    /// updates `semantic_models.indexed_at`.
+    pub fn open_read_only_for_model(path: &Path, model: &str, dim: usize) -> Result<Self> {
+        let mut db = Self::open_read_only(path)?;
+        db.chunk_table = Self::existing_model_dim_chunk_table(&db.conn, model, dim)?;
+        Ok(db)
+    }
+
+    fn existing_model_dim_chunk_table(
+        conn: &Connection,
+        model: &str,
+        dim: usize,
+    ) -> Result<String> {
+        let requested_table = model_table_name(model, dim);
+        let existing_table = existing_chunk_table_name(conn, &requested_table)?;
+        if semantic_models_table_exists(conn)? {
+            if let Some(table) = existing_table {
+                ensure_semantic_model_compatible(conn, &table, model, dim, None)?;
+                return Ok(table);
+            }
+            let mut stmt = conn.prepare(
+                "SELECT sm.chunk_table FROM semantic_models sm
+                 JOIN sqlite_master m
+                   ON m.type = 'table' AND lower(m.name) = lower(sm.chunk_table)
+                 WHERE sm.model = ?1 AND sm.dim = ?2
+                   AND EXISTS (
+                       SELECT 1 FROM sqlite_master aux
+                       WHERE aux.type = 'table'
+                         AND lower(aux.name) = lower(sm.chunk_table || '_info')
+                   )
+                 ORDER BY sm.chunk_table",
+            )?;
+            let matches = stmt
+                .query_map(params![model, dim as i64], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            return match matches.as_slice() {
+                [] => {
+                    let legacy = legacy_chunk_table_candidates_filtered(conn, model, Some(dim))?;
+                    if !legacy.is_empty() {
+                        anyhow::bail!(
+                            "chunk table(s) match model {model:?} dim {dim} but lack exact semantic model metadata: {}; run `codesage index --full` with this CodeSage version to rebuild them",
+                            legacy.join(", ")
+                        );
+                    }
+                    Ok(String::new())
+                }
+                [table] => Ok(table.clone()),
+                tables => anyhow::bail!(
+                    "multiple chunk tables recorded for model {model:?} dim {dim}: {}",
+                    tables.join(", ")
+                ),
+            };
+        }
+        if let Some(table) = existing_table {
+            let rows = chunk_table_count(conn, &table)?;
+            if rows > 0 {
+                anyhow::bail!(
+                    "chunk table {table:?} exists with {rows} chunks but has no exact semantic model metadata; run `codesage index --full` with this CodeSage version to rebuild it before using model {model:?} dim {dim}"
+                );
+            }
+        }
+        let legacy = legacy_chunk_table_candidates_filtered(conn, model, Some(dim))?;
+        if !legacy.is_empty() {
+            anyhow::bail!(
+                "chunk table(s) match model {model:?} dim {dim} but lack exact semantic model metadata: {}; run `codesage index --full` with this CodeSage version to rebuild them",
+                legacy.join(", ")
+            );
+        }
+        Ok(String::new())
+    }
+
     fn existing_model_chunk_table(conn: &Connection, model: &str) -> Result<String> {
         let matches = if semantic_models_table_exists(conn)? {
             let mut stmt = conn.prepare(
@@ -1170,22 +1365,33 @@ impl Database {
         if self.chunk_table.is_empty() {
             return Ok(None);
         }
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT fingerprint FROM semantic_models WHERE chunk_table = ?1",
-                params![self.chunk_table],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten())
+        stored_semantic_fingerprint(&self.conn, &self.chunk_table)
     }
 
     /// The full attestation recorded for this handle's chunk table, `None`
     /// under the same conditions as [`Database::semantic_fingerprint`].
+    /// Tolerates pre-0016 schemas that carry `fingerprint` without
+    /// `artifact_digest` / `artifact_stat_key` so read-only callers fall back
+    /// to recomputing the artifact digest.
     pub fn semantic_attestation(&self) -> Result<Option<SemanticAttestation>> {
         if self.chunk_table.is_empty() {
             return Ok(None);
+        }
+        let (has_fingerprint, has_artifact_digest, has_artifact_stat_key) =
+            semantic_models_columns(&self.conn)?;
+        if !has_fingerprint {
+            return Ok(None);
+        }
+        if !has_artifact_digest || !has_artifact_stat_key {
+            return Ok(
+                stored_semantic_fingerprint(&self.conn, &self.chunk_table)?.map(|fingerprint| {
+                    SemanticAttestation {
+                        fingerprint,
+                        artifact_digest: None,
+                        artifact_stat_key: None,
+                    }
+                }),
+            );
         }
         Ok(self
             .conn
@@ -4599,6 +4805,208 @@ mod tests {
         assert!(
             !path.exists(),
             "a read-path open must not create the database file"
+        );
+    }
+
+    #[test]
+    fn open_read_only_for_model_selects_exact_dimension_when_multiple_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let model = "codesage-test/multi-dim";
+
+        {
+            let db2 = Database::open_for_model(&path, model, 2).unwrap();
+            db2.insert_chunks("a.rs", "rust", &[("dim-2", 1, 1, &[0.5, 0.5])])
+                .unwrap();
+            db2.record_semantic_fingerprint("fp-dim2").unwrap();
+        }
+        {
+            let db4 = Database::open_for_model(&path, model, 4).unwrap();
+            db4.insert_chunks("b.rs", "rust", &[("dim-4", 1, 1, &[0.25; 4])])
+                .unwrap();
+            db4.record_semantic_fingerprint("fp-dim4").unwrap();
+        }
+
+        // Model-only open refuses because two dimensions exist; exact (model, dim) selects cleanly.
+        assert!(Database::open_read_only_for_existing_model(&path, model).is_err());
+
+        let ro4 = Database::open_read_only_for_model(&path, model, 4).unwrap();
+        assert_eq!(ro4.chunk_table_name(), model_table_name(model, 4));
+        assert_eq!(
+            ro4.semantic_fingerprint().unwrap().as_deref(),
+            Some("fp-dim4")
+        );
+        assert_eq!(ro4.chunks_for_file("b.rs").unwrap().len(), 1);
+
+        let ro2 = Database::open_read_only_for_model(&path, model, 2).unwrap();
+        assert_eq!(ro2.chunk_table_name(), model_table_name(model, 2));
+        assert_eq!(
+            ro2.semantic_fingerprint().unwrap().as_deref(),
+            Some("fp-dim2")
+        );
+
+        // An unindexed dimension returns an empty chunk_table without creating one.
+        let ro8 = Database::open_read_only_for_model(&path, model, 8).unwrap();
+        assert!(ro8.chunk_table_name().is_empty());
+        assert_eq!(ro8.semantic_fingerprint().unwrap(), None);
+    }
+
+    #[test]
+    fn open_read_only_for_model_limits_legacy_refusal_to_requested_dimension() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let model = "codesage-test/legacy-dim";
+
+        {
+            let db = Database::open_for_model(&path, model, 384).unwrap();
+            let embedding = vec![0.1f32; 384];
+            db.insert_chunks("a.rs", "rust", &[("fn a() {}", 1, 1, &embedding)])
+                .unwrap();
+            // Simulate a legacy unrecorded table for dim 384 while `semantic_models` exists.
+            db.execute_raw_for_tests("DELETE FROM semantic_models;")
+                .unwrap();
+        }
+
+        // Requesting another dimension (768) returns an empty handle so callers report
+        // `StaleSemanticTable` instead of failing on an unrelated legacy dimension.
+        let ro768 = Database::open_read_only_for_model(&path, model, 768).unwrap();
+        assert!(ro768.chunk_table_name().is_empty());
+        drop(ro768);
+
+        // Requesting the legacy dimension itself still refuses with rebuild guidance.
+        let err384 = match Database::open_read_only_for_model(&path, model, 384) {
+            Ok(_) => panic!("legacy dim-384 table must be refused when dim 384 is requested"),
+            Err(err) => err,
+        };
+        assert!(
+            err384.to_string().contains("codesage index --full"),
+            "{err384:#}"
+        );
+
+        // Same behavior when `semantic_models` table itself is absent.
+        {
+            let db = Database::open_existing(&path).unwrap();
+            db.execute_raw_for_tests("DROP TABLE semantic_models;")
+                .unwrap();
+        }
+        let ro768_no_reg = Database::open_read_only_for_model(&path, model, 768).unwrap();
+        assert!(ro768_no_reg.chunk_table_name().is_empty());
+        let err384_no_reg = match Database::open_read_only_for_model(&path, model, 384) {
+            Ok(_) => panic!("legacy dim-384 table without registry must be refused for dim 384"),
+            Err(err) => err,
+        };
+        assert!(
+            err384_no_reg.to_string().contains("codesage index --full"),
+            "{err384_no_reg:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_file_identity_checks_both_device_and_inode_on_actual_handle() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("index.db");
+        let path_b = dir.path().join("index-b.db");
+        let saved_a = dir.path().join("index-a-saved.db");
+        drop(Database::open(&path_a).unwrap());
+        drop(Database::open(&path_b).unwrap());
+
+        let meta_a = std::fs::metadata(&path_a).unwrap();
+        let meta_b = std::fs::metadata(&path_b).unwrap();
+        assert_ne!((meta_a.dev(), meta_a.ino()), (meta_b.dev(), meta_b.ino()));
+
+        for db in [
+            Database::open_read_only(&path_a).unwrap(),
+            Database::open_existing(&path_a).unwrap(),
+        ] {
+            assert_eq!(db.open_file_identity(), Some((meta_a.dev(), meta_a.ino())));
+            assert!(
+                db.matches_open_file_identity(&path_a, meta_a.dev(), meta_a.ino())
+                    .unwrap()
+            );
+            assert!(
+                !db.matches_open_file_identity(&path_a, meta_a.dev() ^ 1, meta_a.ino())
+                    .unwrap(),
+                "mismatched st_dev with identical st_ino must be rejected"
+            );
+            assert!(
+                !db.matches_open_file_identity(&path_a, meta_a.dev(), meta_a.ino() ^ 1)
+                    .unwrap(),
+                "mismatched st_ino with identical st_dev must be rejected"
+            );
+        }
+
+        // Open B while it sits at `path_a`, then restore A to `path_a`. The handle's
+        // captured open-fd identity still belongs to B, so verifying against A fails.
+        std::fs::rename(&path_a, &saved_a).unwrap();
+        std::fs::rename(&path_b, &path_a).unwrap();
+        let db_on_b = Database::open_read_only(&path_a).unwrap();
+        assert_eq!(
+            db_on_b.open_file_identity(),
+            Some((meta_b.dev(), meta_b.ino()))
+        );
+        std::fs::rename(&path_a, &path_b).unwrap();
+        std::fs::rename(&saved_a, &path_a).unwrap();
+        assert!(
+            !db_on_b
+                .matches_open_file_identity(&path_a, meta_a.dev(), meta_a.ino())
+                .unwrap(),
+            "handle opened on B must not attest as A after A is restored"
+        );
+
+        // Raw connections (like overview_cache Observer) also expose their exact `main`
+        // descriptor identity immediately after `Connection::open_with_flags`, while
+        // in-memory connections return `None`.
+        let raw = rusqlite::Connection::open_with_flags(
+            &path_a,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        assert_eq!(
+            connection_open_file_identity(&raw),
+            Some((meta_a.dev(), meta_a.ino()))
+        );
+        let mem = Database::open_in_memory().unwrap();
+        assert_eq!(mem.open_file_identity(), None);
+    }
+
+    #[test]
+    fn semantic_attestation_handles_pre_0016_schema_without_artifact_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let model = "codesage-test/pre-0016";
+        {
+            let db = Database::open_for_model(&path, model, 4).unwrap();
+            let table = db.chunk_table_name().to_string();
+            db.execute_raw_for_tests(&format!(
+                "DROP TABLE semantic_models;
+                 CREATE TABLE semantic_models (
+                     chunk_table TEXT PRIMARY KEY,
+                     model TEXT NOT NULL,
+                     dim INTEGER NOT NULL,
+                     indexed_at INTEGER NOT NULL,
+                     fingerprint TEXT
+                 );
+                 INSERT INTO semantic_models (chunk_table, model, dim, indexed_at, fingerprint)
+                 VALUES ('{table}', '{model}', 4, 100, 'fp-legacy-0015');"
+            ))
+            .unwrap();
+        }
+
+        let ro = Database::open_read_only_for_model(&path, model, 4).unwrap();
+        assert_eq!(
+            ro.semantic_fingerprint().unwrap().as_deref(),
+            Some("fp-legacy-0015")
+        );
+        assert_eq!(
+            ro.semantic_attestation().unwrap(),
+            Some(SemanticAttestation {
+                fingerprint: "fp-legacy-0015".to_string(),
+                artifact_digest: None,
+                artifact_stat_key: None,
+            })
         );
     }
 

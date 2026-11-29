@@ -683,12 +683,7 @@ impl CodeSageServer {
                 );
             }
             // Digest budgeting/truncation would corrupt raw vectors.
-            match s.embed_texts_for(
-                &params.project,
-                &params.model,
-                params.fingerprint.as_deref(),
-                &params.texts,
-            ) {
+            match s.embed_texts_for(&params) {
                 Ok(result) => match serde_json::to_value(&result) {
                     Ok(value) => CallToolResult::structured(value),
                     Err(e) => render::render_with_kind::<()>(

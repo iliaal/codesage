@@ -741,6 +741,11 @@ pub struct EmbedTextsParams {
     )]
     #[serde(default)]
     pub fingerprint: Option<String>,
+    #[schemars(
+        description = "Optional per-request inference batch size override (1..=256); defaults to the daemon's effective batch size"
+    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
     #[schemars(description = "Chunk texts to embed, in order; empty to probe model and dimension")]
     pub texts: Vec<String>,
 }
