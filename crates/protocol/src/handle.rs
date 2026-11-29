@@ -22,6 +22,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::{Component, Path};
 
 use crate::Symbol;
 
@@ -109,6 +110,57 @@ fn parse_line(digits: &str) -> Option<u32> {
 }
 
 impl Handle {
+    /// True when `path` is a valid repository-relative handle path (non-empty,
+    /// not absolute, no backslashes, no control characters, no `..` segments).
+    pub fn is_valid_path(path: &str) -> bool {
+        valid_path(path)
+    }
+
+    /// Normalize a repository-relative filesystem path losslessly into a POSIX
+    /// handle path.
+    ///
+    /// Rejects non-UTF-8 components, absolute or drive-prefixed paths, `..`
+    /// segments, empty paths, control characters, and literal `\` or `/` inside
+    /// a single path component (so a Unix filename containing `\` is rejected
+    /// rather than aliased to a nested path). On Windows, platform `\`
+    /// separators are split into `Component::Normal` entries by `Path::components`
+    /// and joined with `/`.
+    pub fn normalize_relative_path(rel: &Path) -> Option<String> {
+        let mut parts = Vec::new();
+        for component in rel.components() {
+            match component {
+                Component::Normal(os) => {
+                    let seg = os.to_str()?;
+                    if seg.is_empty()
+                        || seg == "."
+                        || seg == ".."
+                        || seg.contains('/')
+                        || seg.contains('\\')
+                        || seg.chars().any(char::is_control)
+                    {
+                        return None;
+                    }
+                    parts.push(seg);
+                }
+                Component::CurDir => {}
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir => return None,
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let joined = parts.join("/");
+        valid_path(&joined).then_some(joined)
+    }
+
+    /// Strip `root` from `path` and validate/normalize the remainder with
+    /// [`Handle::normalize_relative_path`]. Returns `None` when `path` is
+    /// outside `root`, equals `root`, or cannot form a lossless handle path.
+    pub fn relative_path(root: &Path, path: &Path) -> Option<String> {
+        let rel = path.strip_prefix(root).ok()?;
+        Self::normalize_relative_path(rel)
+    }
+
     pub fn symbol(
         path: impl Into<String>,
         qualified: impl Into<String>,
@@ -119,6 +171,23 @@ impl Handle {
             qualified: qualified.into(),
             line,
         }
+    }
+
+    /// Validated counterpart to [`Handle::symbol`]: `None` when `path` fails
+    /// [`Handle::is_valid_path`] or `qualified` is empty, so emitted handles
+    /// always round-trip through [`Handle::parse`].
+    pub fn try_symbol(
+        path: impl Into<String>,
+        qualified: impl Into<String>,
+        line: Option<u32>,
+    ) -> Option<Self> {
+        let path = path.into();
+        let qualified = qualified.into();
+        (valid_path(&path) && !qualified.is_empty()).then_some(Handle::Symbol {
+            path,
+            qualified,
+            line,
+        })
     }
 
     /// `None` when `path` is not a repository-relative path (absolute, `..`
@@ -141,6 +210,14 @@ impl Handle {
             start,
             end,
         }
+    }
+
+    /// Validated counterpart to [`Handle::chunk`]: `None` when `path` fails
+    /// [`Handle::is_valid_path`] or `start > end`, so emitted handles always
+    /// round-trip through [`Handle::parse`].
+    pub fn try_chunk(path: impl Into<String>, start: u32, end: u32) -> Option<Self> {
+        let path = path.into();
+        (valid_path(&path) && start <= end).then_some(Handle::Chunk { path, start, end })
     }
 
     /// The repository-relative path a handle names; `None` for a feature.
@@ -172,9 +249,9 @@ impl Handle {
                 Some((qualified, digits)) => (qualified, Some(parse_line(digits)?)),
                 None => (tail, None),
             };
-            // A raw `@` is escaped inside components, so a second one is a
-            // malformed suffix rather than part of the name.
-            if qualified.contains('@') {
+            // Raw `#` and `@` are escaped inside components, so any extra one
+            // in the qualified portion makes the handle malformed.
+            if qualified.contains('@') || qualified.contains('#') {
                 return None;
             }
             let path = unescape(path);
@@ -232,6 +309,16 @@ impl fmt::Display for Handle {
             Handle::Feature { id } => f.write_str(id),
         }
     }
+}
+
+/// Serde helper: omit wire handle strings that are empty or fail [`Handle::parse`].
+pub(crate) fn is_unparseable_handle_str(handle: &str) -> bool {
+    Handle::parse(handle).is_none()
+}
+
+/// Serde helper: omit optional wire handles that are `None` or fail [`Handle::parse`].
+pub(crate) fn is_unparseable_handle_opt(handle: &Option<String>) -> bool {
+    handle.as_deref().is_none_or(|h| Handle::parse(h).is_none())
 }
 
 /// Flag every definition that shares its `(file_path, qualified_name)` with
@@ -439,5 +526,108 @@ mod tests {
         let mut s = symbol("a.rs", "run", 1);
         s.qualified_name.clear();
         assert_eq!(s.handle().to_string(), "sym:a.rs#run");
+    }
+
+    #[test]
+    fn try_symbol_and_try_chunk_reject_unparseable_inputs() {
+        assert!(Handle::is_valid_path("src/lib.rs"));
+        for bad_path in [
+            "",
+            "/etc/passwd",
+            "../secret.rs",
+            "src/../a.rs",
+            "src\\a.rs",
+            "src/a\\b.rs",
+            "src/a\nb.rs",
+            "src/a\x00b.rs",
+        ] {
+            assert!(!Handle::is_valid_path(bad_path), "{bad_path:?}");
+            assert_eq!(
+                Handle::try_symbol(bad_path, "foo", None),
+                None,
+                "try_symbol must reject {bad_path:?}"
+            );
+            assert_eq!(
+                Handle::try_chunk(bad_path, 1, 2),
+                None,
+                "try_chunk must reject {bad_path:?}"
+            );
+        }
+        assert_eq!(Handle::try_symbol("src/lib.rs", "", None), None);
+        assert_eq!(Handle::try_symbol("src/lib.rs", "", Some(10)), None);
+        assert_eq!(Handle::try_chunk("src/lib.rs", 10, 5), None);
+
+        round_trip_opt(Handle::try_symbol("src/lib.rs", "Foo::bar", None));
+        round_trip_opt(Handle::try_symbol("src/lib.rs", "Foo::bar", Some(42)));
+        round_trip_opt(Handle::try_chunk("src/lib.rs", 5, 5));
+        round_trip_opt(Handle::try_chunk("src/lib.rs", 5, 10));
+    }
+
+    #[test]
+    fn parse_rejects_raw_hash_in_symbol_handles() {
+        assert_eq!(Handle::parse("sym:src/a#b.rs#foo"), None);
+        assert_eq!(Handle::parse("sym:src/a#b.rs#foo@10"), None);
+        assert!(Handle::parse("sym:src/a%23b.rs#foo").is_some());
+    }
+
+    #[test]
+    fn normalize_relative_path_validates_and_normalizes() {
+        assert_eq!(
+            Handle::normalize_relative_path(Path::new("src/lib.rs")).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            Handle::normalize_relative_path(Path::new("./src/./lib.rs")).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            Handle::normalize_relative_path(Path::new("odd/a#b@c:d%e.rs")).as_deref(),
+            Some("odd/a#b@c:d%e.rs")
+        );
+        for bad in [
+            "",
+            ".",
+            "/etc/passwd",
+            "../secret.rs",
+            "src/../secret.rs",
+            "src/bad\nname.rs",
+            "src/bad\x00name.rs",
+        ] {
+            assert_eq!(
+                Handle::normalize_relative_path(Path::new(bad)),
+                None,
+                "must reject {bad:?}"
+            );
+        }
+
+        let root = Path::new("/tmp/project");
+        assert_eq!(
+            Handle::relative_path(root, &root.join("src/main.rs")).as_deref(),
+            Some("src/main.rs")
+        );
+        assert_eq!(Handle::relative_path(root, root), None);
+        assert_eq!(
+            Handle::relative_path(root, Path::new("/tmp/other.rs")),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_relative_path_rejects_unix_backslash_and_non_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(
+            Handle::normalize_relative_path(Path::new("src/a\\b.rs")),
+            None,
+            "literal backslash in a Unix filename must not alias to src/a/b.rs"
+        );
+        let non_utf8 = Path::new(OsStr::from_bytes(b"src/bad\xff.rs"));
+        assert_eq!(
+            Handle::normalize_relative_path(non_utf8),
+            None,
+            "non-UTF-8 path must be rejected losslessly"
+        );
     }
 }

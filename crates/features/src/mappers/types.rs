@@ -3,54 +3,124 @@
 //! [`codesage_protocol::FeatureRecord`] after the orchestrator resolves
 //! nearby tests and trust boundaries.
 
+use std::collections::HashMap;
 use std::path::Path;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use codesage_protocol::{FeatureConfidence, FeatureEntrypoint, FeatureKind, Language};
 use globset::GlobSet;
+
+use crate::mappers::shared::{
+    BoundedRead, DirSelfCheck, ParentDirSnapshot, SubtreeStart, list_dir_children_outcome,
+    list_dir_subdirs_snapshot, path_excluded, read_file_bounded_checked, rel_path,
+    resolve_subtree_start, validate_eligible_dir_self, verify_dir_path_within_root,
+    walk_files_bounded, walk_files_bounded_matching,
+};
 
 /// Project root and compiled `[index].exclude_patterns`, shared with the
 /// structural indexer's exclusion contract.
 pub struct MapperContext<'a> {
     pub root: &'a Path,
     pub excludes: Option<&'a GlobSet>,
+    walk_issues: Mutex<Vec<String>>,
+    dir_snapshots: Mutex<HashMap<String, Arc<ParentDirSnapshot>>>,
+    dir_self_checks: Mutex<HashMap<String, Arc<DirSelfCheck>>>,
+    #[cfg(test)]
+    dir_snapshot_loads: AtomicUsize,
 }
 
 impl<'a> MapperContext<'a> {
     /// Context with no project exclusion globs.
     pub fn for_root(root: &'a Path) -> Self {
+        Self::with_excludes(root, None)
+    }
+
+    /// Context carrying optional compiled exclusion globs.
+    pub fn with_excludes(root: &'a Path, excludes: Option<&'a GlobSet>) -> Self {
         Self {
             root,
-            excludes: None,
+            excludes,
+            walk_issues: Mutex::new(Vec::new()),
+            dir_snapshots: Mutex::new(HashMap::new()),
+            dir_self_checks: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            dir_snapshot_loads: AtomicUsize::new(0),
         }
     }
 
-    /// Test the supplied repo-relative path against the configured
+    #[cfg(test)]
+    pub(crate) fn dir_snapshot_loads(&self) -> usize {
+        self.dir_snapshot_loads.load(Ordering::Relaxed)
+    }
+
+    fn parent_snapshot(&self, parent_rel: &str) -> Arc<ParentDirSnapshot> {
+        {
+            let guard = self
+                .dir_snapshots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = guard.get(parent_rel) {
+                return Arc::clone(existing);
+            }
+        }
+        #[cfg(test)]
+        self.dir_snapshot_loads.fetch_add(1, Ordering::Relaxed);
+        let snapshot = Arc::new(list_dir_subdirs_snapshot(
+            self.root,
+            parent_rel,
+            self.excludes,
+        ));
+        let mut guard = self
+            .dir_snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            guard
+                .entry(parent_rel.to_string())
+                .or_insert_with(|| snapshot),
+        )
+    }
+
+    fn dir_self_check(&self, dir_rel: &str) -> Arc<DirSelfCheck> {
+        let cached = {
+            let guard = self
+                .dir_self_checks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(dir_rel).cloned()
+        };
+        if let Some(existing) = cached {
+            if matches!(existing.as_ref(), DirSelfCheck::Eligible) {
+                return match verify_dir_path_within_root(self.root, dir_rel) {
+                    Ok(Some(_)) => existing,
+                    Ok(None) => Arc::new(DirSelfCheck::Ineligible),
+                    Err(msg) => Arc::new(DirSelfCheck::Errors(vec![msg])),
+                };
+            }
+            return existing;
+        }
+        let check = Arc::new(validate_eligible_dir_self(self.root, dir_rel));
+        let mut guard = self
+            .dir_self_checks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(dir_rel.to_string(), Arc::clone(&check));
+        check
+    }
+
+    /// Test the supplied repo-relative file path against the configured
     /// excludes. Returns `false` when no excludes are set.
     pub fn excluded(&self, rel: &str) -> bool {
-        let Some(globs) = self.excludes else {
-            return false;
-        };
-        if globs.is_match(rel) {
-            return true;
-        }
-        let mut prefix = String::new();
-        for segment in rel
-            .split('/')
-            .take(rel.split('/').count().saturating_sub(1))
-        {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(segment);
-            if globs.is_match(&prefix)
-                || globs.is_match(format!("{prefix}/"))
-                || globs.is_match(format!("{prefix}/_"))
-            {
-                return true;
-            }
-        }
-        false
+        self.excludes.is_some_and(|g| path_excluded(g, rel, false))
+    }
+
+    /// Test a repo-relative directory path against the configured excludes,
+    /// including directory-shaped globs (`dir/`, `dir/**`).
+    pub fn dir_excluded(&self, rel: &str) -> bool {
+        self.excludes.is_some_and(|g| path_excluded(g, rel, true))
     }
 
     /// Inverse of [`excluded`]. Empty paths pass here; blank entry paths
@@ -60,6 +130,176 @@ impl<'a> MapperContext<'a> {
             return true;
         }
         !self.excluded(rel)
+    }
+
+    /// Bounded walk honoring `self.excludes` and recording truncation or
+    /// traversal errors on the context so the orchestrator skips stale-feature
+    /// GC and preserves existing feature ownership on an incomplete pass.
+    pub fn walk_files(&self, start: &Path, max_files: usize) -> Vec<String> {
+        let outcome = walk_files_bounded(self.root, start, max_files, self.excludes);
+        if outcome.truncated {
+            self.record_truncation(start, max_files);
+        }
+        for err in outcome.errors {
+            self.record_walk_error(err);
+        }
+        outcome.files
+    }
+
+    /// Bounded walk applying `max_files` only to files matching `pred`, while
+    /// still recording all traversal and ignore-file errors on the context.
+    pub(crate) fn walk_files_matching(
+        &self,
+        start: &Path,
+        max_files: usize,
+        pred: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        let outcome = walk_files_bounded_matching(self.root, start, max_files, self.excludes, pred);
+        if outcome.truncated {
+            self.record_truncation(start, max_files);
+        }
+        for err in outcome.errors {
+            self.record_walk_error(err);
+        }
+        outcome.files
+    }
+
+    /// Depth-1 file listing honoring `self.excludes` and recording traversal
+    /// errors on the context.
+    pub fn list_dir_files(&self, dir: &Path, pred: impl Fn(&str) -> bool) -> Vec<String> {
+        let outcome = list_dir_children_outcome(self.root, dir, self.excludes, false, &pred);
+        for err in outcome.errors {
+            self.record_walk_error(err);
+        }
+        outcome.files
+    }
+
+    /// Depth-1 subdirectory listing honoring `self.excludes` and recording
+    /// traversal errors on the context. Results are memoized per parent
+    /// directory so repeated sibling eligibility checks remain O(1).
+    pub fn list_dir_subdirs(&self, dir: &Path) -> Vec<String> {
+        let dir_rel = match resolve_subtree_start(self.root, dir, self.excludes) {
+            SubtreeStart::Eligible(rel) => rel,
+            SubtreeStart::Ineligible => return Vec::new(),
+            SubtreeStart::Error(msg) => {
+                self.record_walk_error(msg);
+                return Vec::new();
+            }
+        };
+        let snapshot = self.parent_snapshot(&dir_rel);
+        for err in &snapshot.errors {
+            self.record_walk_error(err.clone());
+        }
+        snapshot.subdirs_sorted.clone()
+    }
+
+    /// True when `dir` and every ancestor below `self.root` are real
+    /// non-symlink directories not excluded by skips, `[index].exclude_patterns`,
+    /// or `.gitignore`/`.ignore` rules. Records permission or ignore-loading
+    /// errors on `self` rather than collapsing them to a clean `false`.
+    pub(crate) fn is_eligible_dir(&self, dir: &Path) -> bool {
+        let dir_rel = match resolve_subtree_start(self.root, dir, self.excludes) {
+            SubtreeStart::Eligible(rel) => rel,
+            SubtreeStart::Ineligible => return false,
+            SubtreeStart::Error(msg) => {
+                self.record_walk_error(msg);
+                return false;
+            }
+        };
+        if !dir_rel.is_empty() {
+            let parent_rel = dir_rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            let snapshot = self.parent_snapshot(parent_rel);
+            if !snapshot.errors.is_empty() {
+                for err in &snapshot.errors {
+                    self.record_walk_error(err.clone());
+                }
+                return false;
+            }
+            if !snapshot.subdirs_set.contains(&dir_rel) {
+                return false;
+            }
+        }
+        match self.dir_self_check(&dir_rel).as_ref() {
+            DirSelfCheck::Eligible => true,
+            DirSelfCheck::Ineligible => false,
+            DirSelfCheck::Errors(errors) => {
+                for err in errors {
+                    self.record_walk_error(err.clone());
+                }
+                false
+            }
+        }
+    }
+
+    /// Read a discovered source or manifest file within the 1 MB mapper cap.
+    /// Missing files return `None` silently; unreadable, oversized, or
+    /// non-UTF-8 files record a read error on `self` so the orchestrator
+    /// preserves existing features and route edges.
+    pub(crate) fn read_source_file(&self, path: &Path) -> Option<String> {
+        let rel = rel_path(self.root, path);
+        if !self.allowed(&rel) {
+            return None;
+        }
+        match read_file_bounded_checked(path) {
+            BoundedRead::Content(raw) => Some(raw),
+            BoundedRead::Missing => None,
+            BoundedRead::TooLarge { bytes, cap } => {
+                self.record_read_error(format!(
+                    "`{rel}` exceeds {cap}-byte mapper read limit ({bytes} bytes)"
+                ));
+                None
+            }
+            BoundedRead::Error(err) => {
+                self.record_read_error(format!("cannot read `{rel}`: {err}"));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn record_truncation(&self, dir: &Path, limit: usize) {
+        let rel = rel_path(self.root, dir);
+        let target = if rel.is_empty() || rel == "." {
+            "."
+        } else {
+            rel.as_str()
+        };
+        self.record_issue(format!(
+            "directory walk of `{target}` exceeded {limit}-file limit"
+        ));
+    }
+
+    pub(crate) fn record_walk_error(&self, error: impl Into<String>) {
+        self.record_issue(format!("directory traversal error: {}", error.into()));
+    }
+
+    pub(crate) fn record_read_error(&self, error: impl Into<String>) {
+        self.record_issue(format!("source read error: {}", error.into()));
+    }
+
+    fn record_issue(&self, note: String) {
+        let mut guard = self
+            .walk_issues
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.contains(&note) {
+            guard.push(note);
+        }
+    }
+
+    pub(crate) fn take_walk_issues(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .walk_issues
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    pub(crate) fn clear_walk_issues(&self) {
+        self.walk_issues
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 }
 

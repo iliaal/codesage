@@ -11,7 +11,7 @@ use codesage_protocol::{FeatureConfidence, FeatureKind, Language};
 use regex::Regex;
 use tree_sitter::Parser;
 
-use crate::mappers::shared::{is_safe_file, read_to_string_bounded, walk_files};
+use crate::mappers::shared::{is_safe_file, resolve_config_rel_path};
 use crate::mappers::types::{FeatureMapper, FeatureSeed, MapperContext, SeedFile};
 use crate::nearby_tests::is_c_or_cpp_test_path;
 
@@ -26,7 +26,8 @@ impl FeatureMapper for CCppMapper {
     }
     fn map(&self, ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
         let root = ctx.root;
-        let files: Vec<String> = walk_files(root, root, 50_000, ctx.excludes)
+        let files: Vec<String> = ctx
+            .walk_files(root, 50_000)
             .into_iter()
             .filter(|p| is_c_or_cpp_source(p) || is_makefile(p) || is_cmake(p))
             .collect();
@@ -205,10 +206,9 @@ fn autotools_targets(ctx: &MapperContext, files: &[String]) -> Result<Vec<Featur
     let sources_re_template = r"(?m)^\s*{NAME}_SOURCES\s*=\s*(.+)$";
     for mf in makefile_am_files {
         let path = root.join(mf);
-        let body = read_to_string_bounded(&path)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let Some(body) = ctx.read_source_file(&path) else {
+            continue;
+        };
         let body = collapse_backslash_continuations(&body);
         let dir = parent_dir(mf);
         for cap in bin_re.captures_iter(&body) {
@@ -226,18 +226,22 @@ fn autotools_targets(ctx: &MapperContext, files: &[String]) -> Result<Vec<Featur
                     .iter()
                     .map(|s| expand_automake_vars(s, &dir))
                     .collect();
-                let entry_candidates = sources
+                let resolved_sources = resolve_target_sources(&dir, &sources);
+                if !sources.is_empty() && resolved_sources.is_empty() {
+                    continue;
+                }
+                let entry_candidates: Vec<String> = resolved_sources
                     .iter()
                     .filter(|s| is_c_or_cpp_compilable(s))
                     .cloned()
-                    .collect::<Vec<_>>();
-                let entry = pick_entry(root, &dir, &entry_candidates, name)
+                    .collect();
+                let entry = pick_entry_resolved(root, &entry_candidates, name)
                     .unwrap_or_else(|| mf.to_string());
                 if !ctx.allowed(&entry) {
                     continue;
                 }
                 let language = lang_for_path(&entry);
-                let owned_files = filter_target_sources(ctx, &dir, &sources);
+                let owned_files = filter_resolved_target_sources(ctx, &resolved_sources);
                 let context_files = filter_target_context(ctx, mf, "build target declaration");
                 out.push(FeatureSeed {
                     summary: format!("Makefile.am `bin_PROGRAMS` target declared in {mf}"),
@@ -283,18 +287,22 @@ fn autotools_targets(ctx: &MapperContext, files: &[String]) -> Result<Vec<Featur
                     .iter()
                     .map(|s| expand_automake_vars(s, &dir))
                     .collect();
-                let entry_candidates = sources
+                let resolved_sources = resolve_target_sources(&dir, &sources);
+                if !sources.is_empty() && resolved_sources.is_empty() {
+                    continue;
+                }
+                let entry_candidates: Vec<String> = resolved_sources
                     .iter()
                     .filter(|s| is_c_or_cpp_compilable(s))
                     .cloned()
-                    .collect::<Vec<_>>();
-                let entry = pick_entry(root, &dir, &entry_candidates, &name)
+                    .collect();
+                let entry = pick_entry_resolved(root, &entry_candidates, &name)
                     .unwrap_or_else(|| mf.to_string());
                 if !ctx.allowed(&entry) {
                     continue;
                 }
                 let language = lang_for_path(&entry);
-                let owned_files = filter_target_sources(ctx, &dir, &sources);
+                let owned_files = filter_resolved_target_sources(ctx, &resolved_sources);
                 let context_files = filter_target_context(ctx, mf, "build target declaration");
                 out.push(FeatureSeed {
                     summary: format!("Makefile.am `lib_LTLIBRARIES` target declared in {mf}"),
@@ -335,10 +343,9 @@ fn cmake_targets(ctx: &MapperContext, files: &[String]) -> Result<Vec<FeatureSee
     // String-aware walking ignores quoted command text and parentheses in paths.
     for cm in cmake_files {
         let path = root.join(cm);
-        let raw = read_to_string_bounded(&path)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let Some(raw) = ctx.read_source_file(&path) else {
+            continue;
+        };
         let body = strip_cmake_comments(&raw);
         let dir = parent_dir(cm);
         let project_name = cmake_project_name(&body);
@@ -380,12 +387,13 @@ fn cmake_targets(ctx: &MapperContext, files: &[String]) -> Result<Vec<FeatureSee
             if let Some(extra) = extra_sources.get(&name) {
                 all_sources.extend(extra.iter().cloned());
             }
-            let is_cuda = macro_is_cuda || all_sources.iter().any(|s| is_cuda_source(s));
             // Unresolved variables or absolute paths make target ownership uncertain.
             if all_sources.iter().any(|s| is_pathological_source(s)) {
                 continue;
             }
-            let compilable: Vec<String> = all_sources
+            let resolved_sources = resolve_target_sources(&dir, &all_sources);
+            let is_cuda = macro_is_cuda || resolved_sources.iter().any(|s| is_cuda_source(s));
+            let compilable: Vec<String> = resolved_sources
                 .iter()
                 .filter(|s| is_c_or_cpp_compilable(s))
                 .cloned()
@@ -395,17 +403,17 @@ fn cmake_targets(ctx: &MapperContext, files: &[String]) -> Result<Vec<FeatureSee
                 continue;
             }
             let entry =
-                pick_entry(root, &dir, &compilable, &name).unwrap_or_else(|| cm.to_string());
+                pick_entry_resolved(root, &compilable, &name).unwrap_or_else(|| cm.to_string());
             if !ctx.allowed(&entry) {
                 continue;
             }
             let language = lang_for_path(&entry);
-            let owned_files = filter_target_sources(ctx, &dir, &all_sources);
+            let owned_files = filter_resolved_target_sources(ctx, &resolved_sources);
             if owned_files.is_empty() {
                 continue;
             }
             let context_files = filter_target_context(ctx, cm, "CMake target declaration");
-            if is_cmake_test_executable(&name, &all_sources) {
+            if is_cmake_test_executable(&name, &resolved_sources) {
                 let test_paths: Vec<&SeedFile> = owned_files
                     .iter()
                     .filter(|f| is_c_or_cpp_test_path(&f.path))
@@ -478,31 +486,32 @@ fn cmake_targets(ctx: &MapperContext, files: &[String]) -> Result<Vec<FeatureSee
             if let Some(extra) = extra_sources.get(&name) {
                 all_sources.extend(extra.iter().cloned());
             }
-            let is_cuda = macro_is_cuda || all_sources.iter().any(|s| is_cuda_source(s));
             if all_sources.iter().any(|s| is_pathological_source(s)) {
                 continue;
             }
-            // Header-only libraries are valid; targets without any files are not.
-            if all_sources.is_empty() {
+            let resolved_sources = resolve_target_sources(&dir, &all_sources);
+            // Header-only libraries are valid; targets without any valid in-repo files are not.
+            if resolved_sources.is_empty() {
                 continue;
             }
-            let compilable: Vec<String> = all_sources
+            let is_cuda = macro_is_cuda || resolved_sources.iter().any(|s| is_cuda_source(s));
+            let compilable: Vec<String> = resolved_sources
                 .iter()
                 .filter(|s| is_c_or_cpp_compilable(s))
                 .cloned()
                 .collect();
             let entry_candidates: &[String] = if compilable.is_empty() {
-                &all_sources
+                &resolved_sources
             } else {
                 &compilable
             };
-            let entry =
-                pick_entry(root, &dir, entry_candidates, &name).unwrap_or_else(|| cm.to_string());
+            let entry = pick_entry_resolved(root, entry_candidates, &name)
+                .unwrap_or_else(|| cm.to_string());
             if !ctx.allowed(&entry) {
                 continue;
             }
             let language = lang_for_path(&entry);
-            let owned_files = filter_target_sources(ctx, &dir, &all_sources);
+            let owned_files = filter_resolved_target_sources(ctx, &resolved_sources);
             if owned_files.is_empty() {
                 continue;
             }
@@ -552,10 +561,29 @@ fn main_function_targets(
         }
         let abs = root.join(rel);
         // Gate allocations before reading; raw bytes allow non-UTF-8 C comments.
-        if !fs::metadata(&abs).is_ok_and(|m| m.len() <= 2_000_000) {
-            continue;
+        match fs::metadata(&abs) {
+            Ok(meta) if meta.len() <= 2_000_000 => {}
+            Ok(meta) => {
+                ctx.record_read_error(format!(
+                    "`{rel}` exceeds 2000000-byte C/C++ scan limit ({} bytes)",
+                    meta.len()
+                ));
+                continue;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                ctx.record_read_error(format!("cannot inspect `{rel}`: {err}"));
+                continue;
+            }
         }
-        let Ok(source) = fs::read(&abs) else { continue };
+        let source = match fs::read(&abs) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                ctx.record_read_error(format!("cannot read `{rel}`: {err}"));
+                continue;
+            }
+        };
         if !may_define_main(&source) {
             continue;
         }
@@ -672,40 +700,47 @@ fn read_target_sources(body: &str, name: &str, template: &str) -> Vec<String> {
         .collect()
 }
 
-fn pick_entry(root: &Path, dir: &str, candidates: &[String], target_name: &str) -> Option<String> {
+fn pick_entry_resolved(root: &Path, resolved: &[String], target_name: &str) -> Option<String> {
     // Rank by filename, without parsing candidate bodies.
-    if candidates.is_empty() {
+    if resolved.is_empty() {
         return None;
     }
-    for c in candidates {
-        let full = prefix_dir(dir, c);
-        if is_safe_file(root, &root.join(&full)) && full.rsplit('/').next() == Some(target_name) {
-            return Some(full);
+    for full in resolved {
+        if is_safe_file(root, &root.join(full)) && full.rsplit('/').next() == Some(target_name) {
+            return Some(full.clone());
         }
     }
-    let preferred: Vec<&String> = candidates
-        .iter()
-        .filter(|c| {
-            let b = c.rsplit('/').next().unwrap_or(c);
-            b.starts_with(target_name) || b.starts_with("main.")
-        })
-        .collect();
-    if let Some(p) = preferred.into_iter().next() {
-        return Some(prefix_dir(dir, p));
+    if let Some(p) = resolved.iter().find(|full| {
+        let b = full.rsplit('/').next().unwrap_or(full);
+        b.starts_with(target_name) || b.starts_with("main.")
+    }) {
+        return Some(p.clone());
     }
-    let first = candidates.first()?;
-    Some(prefix_dir(dir, first))
+    resolved.first().cloned()
 }
 
-fn prefix_dir(dir: &str, file: &str) -> String {
-    if dir.is_empty() || dir == "/" {
-        file.trim_start_matches('/').to_string()
-    } else if file.starts_with('/') || file.starts_with("./") {
-        let f = file.trim_start_matches("./");
-        format!("{}{}", dir, f)
-    } else {
-        format!("{}{}", dir, file)
+fn is_absolute_config_token(file: &str) -> bool {
+    file.starts_with('/')
+        || file.starts_with('\\')
+        || (file.len() >= 2
+            && file.as_bytes()[0].is_ascii_alphabetic()
+            && file.as_bytes()[1] == b':')
+}
+
+fn prefix_dir(dir: &str, file: &str) -> Option<String> {
+    if file.is_empty() || is_absolute_config_token(file) {
+        return None;
     }
+    let raw = if dir.is_empty() || dir == "/" {
+        file.to_string()
+    } else {
+        format!("{dir}{file}")
+    };
+    resolve_config_rel_path(&raw)
+}
+
+fn resolve_target_sources(dir: &str, sources: &[String]) -> Vec<String> {
+    sources.iter().filter_map(|s| prefix_dir(dir, s)).collect()
 }
 
 /// Build the `owned_files` set for a build-system target while honoring
@@ -713,13 +748,12 @@ fn prefix_dir(dir: &str, file: &str) -> String {
 /// `bin_PROGRAMS_SOURCES` / `add_executable(... a.c b.c ...)` but caught
 /// by `[index].exclude_patterns` must not appear in the feature record,
 /// otherwise the row references a file the structural indexer ignored.
-fn filter_target_sources(ctx: &MapperContext, dir: &str, sources: &[String]) -> Vec<SeedFile> {
-    sources
+fn filter_resolved_target_sources(ctx: &MapperContext, resolved: &[String]) -> Vec<SeedFile> {
+    resolved
         .iter()
-        .map(|s| prefix_dir(dir, s))
         .filter(|path| ctx.allowed(path))
         .map(|path| SeedFile {
-            path,
+            path: path.clone(),
             reason: "target source".to_string(),
         })
         .collect()
@@ -756,7 +790,7 @@ fn is_valid_target_name(s: &str) -> bool {
 
 /// Unresolved variables and absolute paths cannot produce reliable owned-file refs.
 fn is_pathological_source(s: &str) -> bool {
-    s.contains('$') || s.starts_with('/')
+    s.contains('$') || is_absolute_config_token(s)
 }
 
 /// Remove bracket and line comments while preserving newlines and string contents.
@@ -1454,10 +1488,7 @@ mod tests {
         let mut builder = globset::GlobSetBuilder::new();
         builder.add(globset::Glob::new("**/vendor/**").unwrap());
         let excludes = builder.build().unwrap();
-        let ctx = MapperContext {
-            root: dir.path(),
-            excludes: Some(&excludes),
-        };
+        let ctx = MapperContext::with_excludes(dir.path(), Some(&excludes));
         let seeds = CCppMapper.map(&ctx).unwrap();
         assert!(
             !seeds.iter().any(|s| s.title == "CMake library `vendored`"),
@@ -2151,5 +2182,110 @@ mod tests {
         }
         assert!(defined > 5_000, "defined={defined}");
         assert!(skipped > 1_000, "skipped={skipped}");
+    }
+
+    #[test]
+    fn cmake_parent_segment_resolves_before_exclusion_and_rejects_escape() {
+        use codesage_parser::discover::build_exclude_set;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "module/CMakeLists.txt",
+            "add_executable(svc main.c ../hidden.c ../../outside.c)\n",
+        );
+        write(root, "module/main.c", "int main(void) { return 0; }\n");
+        write(root, "hidden.c", "void h(void) {}\n");
+
+        let excludes = build_exclude_set(&["hidden.c".to_string()]).unwrap();
+        let seeds = CCppMapper
+            .map(&MapperContext::with_excludes(root, Some(&excludes)))
+            .unwrap();
+        let svc = seeds
+            .iter()
+            .find(|s| s.source == "cmake-bin" && s.entry_command.as_deref() == Some("svc"))
+            .expect("cmake svc seed");
+        let owned: Vec<&str> = svc.owned_files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            owned,
+            vec!["module/main.c"],
+            "../hidden.c must resolve to hidden.c and be excluded; ../../outside.c must be rejected: {owned:?}"
+        );
+
+        let clean = CCppMapper.map(&MapperContext::for_root(root)).unwrap();
+        let svc_clean = clean
+            .iter()
+            .find(|s| s.source == "cmake-bin" && s.entry_command.as_deref() == Some("svc"))
+            .expect("cmake svc seed without exclude");
+        let owned_clean: Vec<&str> = svc_clean
+            .owned_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            owned_clean,
+            vec!["module/main.c", "hidden.c"],
+            "in-repo ../hidden.c must persist canonically as hidden.c and drop ../../outside.c: {owned_clean:?}"
+        );
+    }
+
+    #[test]
+    fn cmake_classifies_resolved_sources_and_automake_rejects_absolute_tokens() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "CMakeLists.txt",
+            "add_executable(app tests/../main.c)\n",
+        );
+        write(root, "main.c", "int main(void) { return 0; }\n");
+
+        let seeds = CCppMapper.map(&MapperContext::for_root(root)).unwrap();
+        let app = seeds
+            .iter()
+            .find(|s| s.entry_command.as_deref() == Some("app"))
+            .expect("app must be classified as a CLI binary, not cmake-test");
+        assert_eq!(app.source, "cmake-bin");
+        assert_eq!(app.kind, FeatureKind::CliCommand);
+        assert_eq!(app.entry_path, "main.c");
+
+        let auto_dir = tempdir().unwrap();
+        let auto_root = auto_dir.path();
+        write(
+            auto_root,
+            "Makefile.am",
+            "bin_PROGRAMS = svc\nsvc_SOURCES = /tmp/svc.c\n",
+        );
+        write(auto_root, "tmp/svc.c", "void helper(void) {}\n");
+
+        let auto_seeds = CCppMapper.map(&MapperContext::for_root(auto_root)).unwrap();
+        assert!(
+            !auto_seeds.iter().any(|s| s.entry_path == "tmp/svc.c"
+                || s.owned_files.iter().any(|f| f.path == "tmp/svc.c")),
+            "root Automake must reject absolute /tmp/svc.c instead of claiming repo-relative tmp/svc.c: {auto_seeds:?}"
+        );
+    }
+
+    #[test]
+    fn cmake_preserves_literal_leading_space_filename_when_trimmed_name_is_excluded() {
+        use codesage_parser::discover::build_exclude_set;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(root, "CMakeLists.txt", "add_executable(app \" main.c\")\n");
+        write(root, " main.c", "int main(void) { return 0; }\n");
+
+        let excludes = build_exclude_set(&["main.c".to_string()]).unwrap();
+        let seeds = CCppMapper
+            .map(&MapperContext::with_excludes(root, Some(&excludes)))
+            .unwrap();
+        let app = seeds
+            .iter()
+            .find(|s| s.source == "cmake-bin" && s.entry_command.as_deref() == Some("app"))
+            .expect("quoted ` main.c` target must survive excluding `main.c`");
+        assert_eq!(app.entry_path, " main.c");
+        let owned: Vec<&str> = app.owned_files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(owned, vec![" main.c"]);
     }
 }

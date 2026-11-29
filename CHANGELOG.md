@@ -2,6 +2,9 @@
 
 ### Fixed
 
+- Feature mapping honors directory-shaped `[index].exclude_patterns` and root-anchored `.gitignore`/`.ignore` rules across all language mappers (bumping `MAPPER_OUTPUT_VERSION` to 13), propagates walk/read/ignore-file errors and exact cap truncations to skip stale-feature GC and preserve existing ownership/trust boundaries, and still purges explicitly excluded features on partial passes.
+- C++ trust-boundary detection matches `boost/asio/`, `asio/`, and `pqxx/` subheader prefixes (bumping structural `trust-boundaries` version to 10).
+- `Handle` validates relative paths losslessly (`Handle::normalize_relative_path` / `Handle::relative_path`, rejecting raw `#` and Unix literal `\`), omits unparseable handles from wire serialization and optional JSON schemas, escapes rejected-path diagnostics, and discloses `unsupported_paths` in coverage surveys and coverage fractions.
 - Hugging Face downloads enforce hard transport deadlines and `WorkControl` cancellation (including cancellable non-blocking TCP connects via `mio`, validated HTTP CONNECT proxy tunneling with IPv6 TLS support, strict RFC 3986 redirect/origin/IP policies, strong-ETag provenance Range resume, and shared `hf-hub` lock inodes) without leaking `WorkClass::Native` leases.
 - `Reranker` and `Embedder` validate ONNX output tensor dtype, rank, dimensions, and checked byte lengths before extraction and reject zero-output sessions without panicking.
 - `l2_normalized` and `pool_hidden` reject non-finite (`NaN`/`Inf`) embeddings and norm overflow while preserving finite zero-norm vectors.

@@ -80,7 +80,11 @@ impl ResolveVia {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ResolvedTarget {
     /// `sym:`, `file:`, `dir:`, `chunk:`, or `feat_` handle. Feed it back as
-    /// the target to name this candidate alone.
+    /// the target to name this candidate alone. Omitted when empty or invalid.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::handle::is_unparseable_handle_str"
+    )]
     pub handle: String,
     /// The symbol kind (`function`, `struct`, …) for a symbol, else the
     /// target kind (`file`, `dir`, `chunk`, `feature`, `route`, `command`).
@@ -170,9 +174,13 @@ impl TargetResolution {
         !self.resolved.is_empty() && self.resolved.iter().all(|c| !c.confident())
     }
 
-    /// Every candidate's handle, in resolution order.
+    /// Every candidate's valid handle, in resolution order.
     pub fn handles(&self) -> Vec<String> {
-        self.resolved.iter().map(|c| c.handle.clone()).collect()
+        self.resolved
+            .iter()
+            .filter(|c| crate::Handle::parse(&c.handle).is_some())
+            .map(|c| c.handle.clone())
+            .collect()
     }
 }
 
@@ -294,5 +302,43 @@ mod tests {
         assert!(!text.ambiguous);
         assert!(!text.guessed());
         assert_eq!(text.sole(), None);
+    }
+
+    #[test]
+    fn empty_resolved_target_handle_is_omitted_from_wire() {
+        let target = candidate("", ResolveVia::Exact);
+        let json = serde_json::to_value(&target).unwrap();
+        assert!(
+            json.get("handle").is_none(),
+            "empty handle must be omitted from JSON: {json}"
+        );
+        let back: ResolvedTarget = serde_json::from_value(json).unwrap();
+        assert_eq!(back, target);
+    }
+
+    #[test]
+    fn nonempty_invalid_resolved_target_handles_are_omitted_from_wire() {
+        for bad in [
+            "sym:src/a\\b.rs#foo",
+            "sym:src/a\nb.rs#foo",
+            "sym:src/a#b.rs#foo",
+            "not-a-handle",
+        ] {
+            let target = candidate(bad, ResolveVia::Exact);
+            let json = serde_json::to_value(&target).unwrap();
+            assert!(
+                json.get("handle").is_none(),
+                "invalid handle {bad:?} must be omitted from JSON: {json}"
+            );
+            let resolution = TargetResolution::new("foo", TargetKind::Symbol, vec![target], 1, 0);
+            assert!(
+                resolution.handles().is_empty(),
+                "handles() must exclude invalid handle {bad:?}"
+            );
+        }
+
+        let valid = candidate("sym:src/a.rs#foo", ResolveVia::Exact);
+        let json = serde_json::to_value(&valid).unwrap();
+        assert_eq!(json["handle"], serde_json::json!("sym:src/a.rs#foo"));
     }
 }

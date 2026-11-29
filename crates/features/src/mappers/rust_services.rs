@@ -5,7 +5,7 @@ use codesage_protocol::{FeatureConfidence, FeatureKind, Language};
 use tree_sitter::Node;
 
 use super::{cargo_toml_context, rel_path};
-use crate::mappers::shared::{is_safe_file, read_to_string_bounded, walk_files};
+use crate::mappers::shared::is_safe_file;
 use crate::mappers::types::{FeatureSeed, MapperContext};
 
 pub(super) fn seed_mcp_servers(
@@ -27,14 +27,14 @@ pub(super) fn seed_mcp_servers(
             .as_ref()
             .is_none_or(|roots| roots.iter().any(|path| root_namespace_uncertain(ctx, path))),
     };
-    for entry in walk_files(ctx.root, &pkg_dir.join("src"), 10_000, ctx.excludes) {
+    for entry in ctx.walk_files(&pkg_dir.join("src"), 10_000) {
         if !entry.ends_with(".rs")
             || !ctx.allowed(&entry)
             || codesage_parser::discover::is_test_like_path(&entry)
         {
             continue;
         }
-        let Ok(Some(source)) = read_to_string_bounded(&ctx.root.join(&entry)) else {
+        let Some(source) = ctx.read_source_file(&ctx.root.join(&entry)) else {
             continue;
         };
         if !source.contains("ServerHandler") {
@@ -90,7 +90,7 @@ fn read_manifest(ctx: &MapperContext, path: &Path) -> Option<toml::Value> {
     if !is_safe_file(ctx.root, path) || !ctx.allowed(&rel_path(ctx.root, path)) {
         return None;
     }
-    let source = read_to_string_bounded(path).ok()??;
+    let source = ctx.read_source_file(path)?;
     toml::from_str(&source).ok()
 }
 
@@ -221,7 +221,7 @@ fn cargo_roots(
         }
         let bin_dir = pkg_dir.join("src/bin");
         let mut names = BTreeSet::new();
-        for entry in walk_files(ctx.root, &bin_dir, 10_000, ctx.excludes) {
+        for entry in ctx.walk_files(&bin_dir, 10_000) {
             let path = ctx.root.join(&entry);
             let relative = path.strip_prefix(&bin_dir).ok()?;
             let parts: Vec<_> = relative.components().collect();
@@ -293,7 +293,7 @@ fn root_namespace_uncertain(ctx: &MapperContext, path: &Path) -> bool {
     if !is_safe_file(ctx.root, path) || !ctx.allowed(&rel_path(ctx.root, path)) {
         return true;
     }
-    let Ok(Some(source)) = read_to_string_bounded(path) else {
+    let Some(source) = ctx.read_source_file(path) else {
         return true;
     };
     let Ok(tree) = codesage_parser::parse::parse_file(source.as_bytes(), Language::Rust) else {
@@ -625,7 +625,7 @@ fn glob_preserves_rmcp(
     {
         return false;
     }
-    let Ok(Some(source)) = read_to_string_bounded(file) else {
+    let Some(source) = ctx.read_source_file(file) else {
         return false;
     };
     let Ok(tree) = codesage_parser::parse::parse_file(source.as_bytes(), Language::Rust) else {
@@ -1536,10 +1536,10 @@ mod tests {
             .unwrap();
         assert!(
             RustMapper
-                .map(&MapperContext {
-                    root: directory.path(),
-                    excludes: Some(&excludes),
-                })
+                .map(&MapperContext::with_excludes(
+                    directory.path(),
+                    Some(&excludes),
+                ))
                 .unwrap()
                 .iter()
                 .all(|seed| seed.kind != FeatureKind::Service)
@@ -1584,10 +1584,10 @@ mod tests {
             .build()
             .unwrap();
         let seeds = RustMapper
-            .map(&MapperContext {
-                root: directory.path(),
-                excludes: Some(&excludes),
-            })
+            .map(&MapperContext::with_excludes(
+                directory.path(),
+                Some(&excludes),
+            ))
             .unwrap();
         let names: Vec<_> = seeds
             .iter()

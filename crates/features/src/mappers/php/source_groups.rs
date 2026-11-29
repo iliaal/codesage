@@ -49,12 +49,12 @@ pub(super) fn extension_groups(
                 Path::new(file).extension().and_then(|ext| ext.to_str()),
                 Some("c" | "cc" | "cpp" | "cxx")
             ) {
-                entrypoints.extend(php_api_entries_in_file(ctx.root, file).into_iter().map(
-                    |entry| FeatureEntrypoint {
+                entrypoints.extend(php_api_entries_in_file(ctx, file).into_iter().map(|entry| {
+                    FeatureEntrypoint {
                         path: entry.entry_path,
                         symbol: entry.entry_symbol,
-                    },
-                ));
+                    }
+                }));
             }
         }
         let label = match &group.partition {

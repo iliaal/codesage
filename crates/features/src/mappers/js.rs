@@ -5,7 +5,7 @@
 //! `pages/**/*.{ts,tsx}`, React Router `<Route>` declarations.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Result;
 use codesage_protocol::{FeatureConfidence, FeatureKind, Language};
@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::mappers::shared::{
     AUTH_SENSITIVE_TAG, CommentSyntax, SOURCE_FILE_CAP, StringMode, collect_source_files,
-    is_safe_dir, is_safe_file, list_dir_subdirs, read_to_string_bounded, route_is_auth_sensitive,
-    should_skip, strip_comments, walk_files,
+    is_safe_dir, is_safe_file, normalize_config_rel_path, route_is_auth_sensitive, should_skip,
+    strip_comments,
 };
 use crate::mappers::types::{FeatureMapper, FeatureSeed, MapperContext, SeedFile};
 
@@ -52,21 +52,19 @@ impl FeatureMapper for JsMapper {
         let root = ctx.root;
         let mut seeds: Vec<FeatureSeed> = Vec::new();
         let pkg_path = root.join("package.json");
-        let pkg_at_root = if is_safe_file(root, &pkg_path) {
-            read_to_string_bounded(&pkg_path)
-                .ok()
-                .flatten()
+        let pkg_at_root = if is_safe_file(root, &pkg_path) && ctx.allowed("package.json") {
+            ctx.read_source_file(&pkg_path)
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         } else {
             None
         };
-        let packages = discover_packages(root, pkg_at_root.as_ref());
+        let packages = discover_packages(ctx, pkg_at_root.as_ref());
         let pm = detect_node_package_manager(root);
-        let turbo = read_turbo_config(root);
+        let turbo = read_turbo_config(ctx);
         for info in &packages {
             seeds.extend(package_seeds_for(ctx, info, pm));
         }
-        let scan_roots = next_scan_roots(&packages, root);
+        let scan_roots = next_scan_roots(ctx, &packages);
         for prefix in &scan_roots {
             seeds.extend(next_app_routes_at(ctx, prefix)?);
             seeds.extend(next_pages_routes_at(ctx, prefix)?);
@@ -170,15 +168,17 @@ fn package_seeds_for(ctx: &MapperContext, info: &PackageInfo, pm: NodePm) -> Vec
             _ => Vec::new(),
         };
         for (cmd, path) in entries {
-            let entry_rel = resolve_package_bin_entry(root, &info.root_rel, &path);
+            let normalized = normalize_package_path(&path);
+            if normalized.is_empty() {
+                continue;
+            }
+            let entry_rel = resolve_package_bin_entry(root, &info.root_rel, &normalized);
             let abs = root.join(&entry_rel);
-            if !is_safe_file(root, &abs) {
+            if !is_safe_file(root, &abs) || !ctx.allowed(&entry_rel) {
                 continue;
             }
             let language = language_for_entry(&entry_rel);
-            let summary = if entry_rel
-                == package_relative_path(&info.root_rel, &normalize_package_path(&path))
-            {
+            let summary = if entry_rel == package_relative_path(&info.root_rel, &normalized) {
                 format!("package.json bin `{cmd}` at {entry_rel}")
             } else {
                 format!("package.json bin `{cmd}` at {path}, source resolved to {entry_rel}")
@@ -325,19 +325,20 @@ fn package_seeds_for(ctx: &MapperContext, info: &PackageInfo, pm: NodePm) -> Vec
     out
 }
 
-fn discover_packages(root: &Path, root_pkg: Option<&Value>) -> Vec<PackageInfo> {
+fn discover_packages(ctx: &MapperContext, root_pkg: Option<&Value>) -> Vec<PackageInfo> {
+    let root = ctx.root;
     let mut roots: BTreeSet<String> = BTreeSet::new();
     if root_pkg.is_some() {
         roots.insert(String::new());
     }
-    let patterns = workspace_patterns(root, root_pkg);
+    let patterns = workspace_patterns(ctx, root_pkg);
     let excludes: Vec<String> = patterns
         .iter()
         .filter(|p| p.starts_with('!'))
         .filter_map(|p| normalize_workspace_pattern(&p[1..]))
         .collect();
     for include in patterns.iter().filter(|p| !p.starts_with('!')) {
-        for package_root in expand_workspace_pattern(root, include) {
+        for package_root in expand_workspace_pattern(ctx, include) {
             roots.insert(package_root);
         }
     }
@@ -346,16 +347,22 @@ fn discover_packages(root: &Path, root_pkg: Option<&Value>) -> Vec<PackageInfo> 
         .into_iter()
         .filter(|p| !is_excluded_workspace(p, &excludes))
     {
+        if !r.is_empty() && !ctx.is_eligible_dir(&root.join(&r)) {
+            continue;
+        }
         let manifest_rel = if r.is_empty() {
             "package.json".to_string()
         } else {
             format!("{r}/package.json")
         };
+        if !ctx.allowed(&manifest_rel) {
+            continue;
+        }
         let abs = root.join(&manifest_rel);
         if !is_safe_file(root, &abs) {
             continue;
         }
-        let Ok(Some(raw)) = read_to_string_bounded(&abs) else {
+        let Some(raw) = ctx.read_source_file(&abs) else {
             continue;
         };
         let Ok(pkg) = serde_json::from_str::<Value>(&raw) else {
@@ -373,7 +380,8 @@ fn discover_packages(root: &Path, root_pkg: Option<&Value>) -> Vec<PackageInfo> 
     out
 }
 
-fn workspace_patterns(root: &Path, root_pkg: Option<&Value>) -> Vec<String> {
+fn workspace_patterns(ctx: &MapperContext, root_pkg: Option<&Value>) -> Vec<String> {
+    let root = ctx.root;
     let mut patterns: BTreeSet<String> = BTreeSet::new();
     if let Some(pkg) = root_pkg {
         for p in package_workspace_patterns(pkg) {
@@ -382,7 +390,8 @@ fn workspace_patterns(root: &Path, root_pkg: Option<&Value>) -> Vec<String> {
     }
     let pnpm_ws = root.join("pnpm-workspace.yaml");
     if is_safe_file(root, &pnpm_ws)
-        && let Ok(Some(raw)) = read_to_string_bounded(&pnpm_ws)
+        && ctx.allowed("pnpm-workspace.yaml")
+        && let Some(raw) = ctx.read_source_file(&pnpm_ws)
     {
         for p in parse_pnpm_workspace(&raw) {
             patterns.insert(p);
@@ -392,7 +401,7 @@ fn workspace_patterns(root: &Path, root_pkg: Option<&Value>) -> Vec<String> {
     let has_explicit = patterns.iter().any(|p| !p.starts_with('!'));
     if !has_explicit {
         for fallback in ["packages", "apps", "extensions", "plugins"] {
-            if is_safe_dir(root, &root.join(fallback)) {
+            if ctx.is_eligible_dir(&root.join(fallback)) {
                 patterns.insert(format!("{fallback}/*"));
             }
         }
@@ -454,12 +463,24 @@ fn normalize_workspace_pattern(pattern: &str) -> Option<String> {
     let stripped = trimmed
         .strip_suffix("/package.json")
         .unwrap_or(trimmed)
-        .trim_end_matches('/');
-    let normalized = stripped.replace('\\', "/");
-    if normalized.starts_with('/') || normalized.split('/').any(|seg| seg == "..") {
+        .replace('\\', "/");
+    if stripped.starts_with('/') {
         return None;
     }
-    Some(normalized)
+    let mut parts = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
 }
 
 fn is_excluded_workspace(package_root: &str, excludes: &[String]) -> bool {
@@ -537,7 +558,8 @@ fn glob_segment_matches(segment: &str, candidate: &str) -> bool {
     Regex::new(&re).ok().is_some_and(|r| r.is_match(candidate))
 }
 
-fn expand_workspace_pattern(root: &Path, pattern: &str) -> Vec<String> {
+fn expand_workspace_pattern(ctx: &MapperContext, pattern: &str) -> Vec<String> {
+    let root = ctx.root;
     let Some(normalized) = normalize_workspace_pattern(pattern) else {
         return Vec::new();
     };
@@ -547,13 +569,13 @@ fn expand_workspace_pattern(root: &Path, pattern: &str) -> Vec<String> {
     if let Some(prefix) = normalized.strip_suffix("/**")
         && !has_workspace_glob(prefix)
     {
-        return discover_package_roots(root, prefix, 4);
+        return discover_package_roots(ctx, prefix, 4);
     }
     if let Some(parent) = normalized.strip_suffix("/*")
         && !has_workspace_glob(parent)
     {
         let mut out: Vec<String> = Vec::new();
-        for entry in safe_directory_entries(root, parent) {
+        for entry in safe_directory_entries(ctx, parent) {
             let candidate = format!("{parent}/{entry}");
             if is_safe_file(root, &root.join(&candidate).join("package.json")) {
                 out.push(candidate);
@@ -563,31 +585,31 @@ fn expand_workspace_pattern(root: &Path, pattern: &str) -> Vec<String> {
         return out;
     }
     if has_workspace_glob(&normalized) {
-        return expand_workspace_glob(root, &normalized);
+        return expand_workspace_glob(ctx, &normalized);
     }
-    if is_safe_dir(root, &root.join(&normalized))
-        && is_safe_file(root, &root.join(&normalized).join("package.json"))
-    {
+    let ws_dir = root.join(&normalized);
+    if ctx.is_eligible_dir(&ws_dir) && is_safe_file(root, &ws_dir.join("package.json")) {
         return vec![normalized];
     }
     Vec::new()
 }
 
-fn expand_workspace_glob(root: &Path, pattern: &str) -> Vec<String> {
+fn expand_workspace_glob(ctx: &MapperContext, pattern: &str) -> Vec<String> {
     let segments: Vec<&str> = pattern.split('/').collect();
     let mut out: Vec<String> = Vec::new();
-    visit_glob(root, "", &segments, &mut out);
+    visit_glob(ctx, "", &segments, &mut out);
     out.sort();
     out.dedup();
     out
 }
 
-fn visit_glob(root: &Path, base: &str, remaining: &[&str], out: &mut Vec<String>) {
+fn visit_glob(ctx: &MapperContext, base: &str, remaining: &[&str], out: &mut Vec<String>) {
+    let root = ctx.root;
+    if !base.is_empty() && !ctx.is_eligible_dir(&root.join(base)) {
+        return;
+    }
     let Some((segment, rest)) = remaining.split_first() else {
-        if !base.is_empty()
-            && is_safe_dir(root, &root.join(base))
-            && is_safe_file(root, &root.join(base).join("package.json"))
-        {
+        if !base.is_empty() && is_safe_file(root, &root.join(base).join("package.json")) {
             out.push(base.to_string());
         }
         return;
@@ -598,23 +620,23 @@ fn visit_glob(root: &Path, base: &str, remaining: &[&str], out: &mut Vec<String>
         } else {
             format!("{base}/{segment}")
         };
-        visit_glob(root, &next_base, rest, out);
+        visit_glob(ctx, &next_base, rest, out);
         return;
     }
     if *segment == "**" {
         // `**` consumes zero or more directory segments.
-        visit_glob(root, base, rest, out);
-        for entry in safe_directory_entries(root, base) {
+        visit_glob(ctx, base, rest, out);
+        for entry in safe_directory_entries(ctx, base) {
             let next_base = if base.is_empty() {
                 entry.clone()
             } else {
                 format!("{base}/{entry}")
             };
-            visit_glob(root, &next_base, remaining, out);
+            visit_glob(ctx, &next_base, remaining, out);
         }
         return;
     }
-    for entry in safe_directory_entries(root, base) {
+    for entry in safe_directory_entries(ctx, base) {
         if !glob_segment_matches(segment, &entry) {
             continue;
         }
@@ -623,20 +645,24 @@ fn visit_glob(root: &Path, base: &str, remaining: &[&str], out: &mut Vec<String>
         } else {
             format!("{base}/{entry}")
         };
-        visit_glob(root, &next_base, rest, out);
+        visit_glob(ctx, &next_base, rest, out);
     }
 }
 
-fn discover_package_roots(root: &Path, prefix: &str, max_depth: usize) -> Vec<String> {
+fn discover_package_roots(ctx: &MapperContext, prefix: &str, max_depth: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    discover_into(root, prefix, max_depth, &mut out);
+    discover_into(ctx, prefix, max_depth, &mut out);
     out.sort();
     out.dedup();
     out
 }
 
-fn discover_into(root: &Path, prefix: &str, remaining_depth: usize, out: &mut Vec<String>) {
-    if should_skip(prefix) {
+fn discover_into(ctx: &MapperContext, prefix: &str, remaining_depth: usize, out: &mut Vec<String>) {
+    let root = ctx.root;
+    if should_skip(prefix) || ctx.dir_excluded(prefix) {
+        return;
+    }
+    if !prefix.is_empty() && !ctx.is_eligible_dir(&root.join(prefix)) {
         return;
     }
     if is_safe_file(root, &root.join(prefix).join("package.json")) {
@@ -645,24 +671,25 @@ fn discover_into(root: &Path, prefix: &str, remaining_depth: usize, out: &mut Ve
     if remaining_depth == 0 {
         return;
     }
-    for entry in safe_directory_entries(root, prefix) {
+    for entry in safe_directory_entries(ctx, prefix) {
         let next = if prefix.is_empty() {
             entry
         } else {
             format!("{prefix}/{entry}")
         };
-        discover_into(root, &next, remaining_depth - 1, out);
+        discover_into(ctx, &next, remaining_depth - 1, out);
     }
 }
 
 /// Enumerate child directory names using the structural indexer's ignore rules.
-fn safe_directory_entries(root: &Path, prefix: &str) -> Vec<String> {
+fn safe_directory_entries(ctx: &MapperContext, prefix: &str) -> Vec<String> {
+    let root = ctx.root;
     let dir = if prefix.is_empty() {
         root.to_path_buf()
     } else {
         root.join(prefix)
     };
-    list_dir_subdirs(root, &dir, None)
+    ctx.list_dir_subdirs(&dir)
         .into_iter()
         .filter_map(|rel| rel.rsplit('/').next().map(String::from))
         .collect()
@@ -752,13 +779,14 @@ fn source_candidate_for_generated_bin(path: &str) -> Option<String> {
 }
 
 fn normalize_package_path(path: &str) -> String {
-    let p: PathBuf = PathBuf::from(path);
-    let s = p.to_string_lossy().into_owned();
-    s.replace('\\', "/").trim_start_matches("./").to_string()
+    normalize_config_rel_path(path).unwrap_or_default()
 }
 
 fn package_relative_path(package_root: &str, path: &str) -> String {
-    let stripped = path.trim_start_matches("./");
+    let mut stripped = path;
+    while let Some(rest) = stripped.strip_prefix("./") {
+        stripped = rest;
+    }
     if package_root.is_empty() || package_root == "." {
         return stripped.to_string();
     }
@@ -893,7 +921,7 @@ fn next_app_routes_at(ctx: &MapperContext, package_rel: &str) -> Result<Vec<Feat
     } else {
         format!("{}/app/", package_rel.trim_end_matches('/'))
     };
-    for rel in walk_files(root, &app_dir, 5_000, ctx.excludes) {
+    for rel in ctx.walk_files(&app_dir, 5_000) {
         let is_page = ends_with_any(&rel, &["/page.tsx", "/page.ts", "/page.jsx", "/page.js"]);
         let is_route = ends_with_any(
             &rel,
@@ -972,7 +1000,7 @@ fn next_pages_routes_at(ctx: &MapperContext, package_rel: &str) -> Result<Vec<Fe
     } else {
         format!("{}/pages/", package_rel.trim_end_matches('/'))
     };
-    for rel in walk_files(root, &pages_dir, 5_000, ctx.excludes) {
+    for rel in ctx.walk_files(&pages_dir, 5_000) {
         if !ends_with_any(&rel, &[".tsx", ".ts", ".jsx", ".js"]) {
             continue;
         }
@@ -1032,8 +1060,9 @@ fn next_pages_routes_at(ctx: &MapperContext, package_rel: &str) -> Result<Vec<Fe
     Ok(out)
 }
 
-/// Scan package roots and, when the root has no Next routes, conventional frontend dirs.
-fn next_scan_roots(packages: &[PackageInfo], root: &Path) -> Vec<String> {
+/// Scan package roots and, when the root has no eligible Next routes, conventional frontend dirs.
+fn next_scan_roots(ctx: &MapperContext, packages: &[PackageInfo]) -> Vec<String> {
+    let root = ctx.root;
     let mut out: Vec<String> = packages
         .iter()
         .map(|p| {
@@ -1044,20 +1073,19 @@ fn next_scan_roots(packages: &[PackageInfo], root: &Path) -> Vec<String> {
             }
         })
         .collect();
-    if out.is_empty() {
+    let root_has_next =
+        ctx.is_eligible_dir(&root.join("app")) || ctx.is_eligible_dir(&root.join("pages"));
+    if root_has_next && !out.iter().any(|s| s.is_empty()) {
         out.push(String::new());
     }
-    let root_has_next =
-        is_safe_dir(root, &root.join("app")) || is_safe_dir(root, &root.join("pages"));
-    let root_already_scanned = out.iter().any(|s| s.is_empty());
-    if !root_has_next && root_already_scanned {
+    if !root_has_next {
         for guess in ["frontend", "client", "web", "ui"] {
             let candidate = root.join(guess);
-            if !is_safe_dir(root, &candidate) {
+            if !ctx.is_eligible_dir(&candidate) {
                 continue;
             }
-            if is_safe_dir(root, &candidate.join("app"))
-                || is_safe_dir(root, &candidate.join("pages"))
+            if ctx.is_eligible_dir(&candidate.join("app"))
+                || ctx.is_eligible_dir(&candidate.join("pages"))
             {
                 let s = guess.to_string();
                 if !out.iter().any(|existing| existing == &s) {
@@ -1073,12 +1101,12 @@ struct TurboConfig {
     has_test_task: bool,
 }
 
-fn read_turbo_config(root: &Path) -> Option<TurboConfig> {
-    let path = root.join("turbo.json");
-    if !is_safe_file(root, &path) {
+fn read_turbo_config(ctx: &MapperContext) -> Option<TurboConfig> {
+    let path = ctx.root.join("turbo.json");
+    if !is_safe_file(ctx.root, &path) || !ctx.allowed("turbo.json") {
         return None;
     }
-    let raw = read_to_string_bounded(&path).ok().flatten()?;
+    let raw = ctx.read_source_file(&path)?;
     let value: Value = serde_json::from_str(&raw).ok()?;
     // Turbo 1.x uses `pipeline`, Turbo 2.x uses `tasks`. Either may
     // declare a `test` key.
@@ -1147,7 +1175,7 @@ fn react_router_routes(ctx: &MapperContext, packages: &[PackageInfo]) -> Result<
             if !is_safe_dir(root, &sub_root) {
                 continue;
             }
-            let files = walk_files(root, &sub_root, 10_000, ctx.excludes);
+            let files = ctx.walk_files(&sub_root, 10_000);
             for rel in files {
                 if !(rel.ends_with(".tsx")
                     || rel.ends_with(".ts")
@@ -1160,7 +1188,7 @@ fn react_router_routes(ctx: &MapperContext, packages: &[PackageInfo]) -> Result<
                     continue;
                 }
                 let abs = root.join(&rel);
-                let Ok(Some(raw)) = read_to_string_bounded(&abs) else {
+                let Some(raw) = ctx.read_source_file(&abs) else {
                     continue;
                 };
                 if !raw.contains("<Route") {
@@ -1373,7 +1401,7 @@ fn react_components(
             if !is_safe_dir(root, &sub_root) {
                 continue;
             }
-            let files = walk_files(root, &sub_root, 10_000, ctx.excludes);
+            let files = ctx.walk_files(&sub_root, 10_000);
             for rel in files {
                 if per_pkg_count >= COMPONENTS_CAP_PER_PACKAGE {
                     break;
@@ -1470,7 +1498,7 @@ fn node_server_routes(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
     )?;
 
     {
-        let files = walk_files(root, root, 10_000, ctx.excludes);
+        let files = ctx.walk_files(root, 10_000);
         for rel in files {
             if !(rel.ends_with(".ts")
                 || rel.ends_with(".tsx")
@@ -1487,7 +1515,7 @@ fn node_server_routes(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
                 continue;
             }
             let abs = root.join(&rel);
-            let Ok(Some(raw)) = read_to_string_bounded(&abs) else {
+            let Some(raw) = ctx.read_source_file(&abs) else {
                 continue;
             };
             if !raw.contains("express")
@@ -2837,5 +2865,124 @@ export default () => (<Routes><Route path="/" element={<Home/>}/></Routes>);"#,
             .filter(|s| s.source == "react-component")
             .count();
         assert_eq!(count, 100, "expected per-package cap of 100, got {count}");
+    }
+
+    #[test]
+    fn excluded_root_next_app_still_discovers_frontend_app_routes() {
+        use codesage_parser::discover::build_exclude_set;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(root, "app/page.tsx", "export default function Root() {}");
+        write(
+            root,
+            "frontend/app/dashboard/page.tsx",
+            "export default function Dashboard() {}",
+        );
+
+        let excludes = build_exclude_set(&["app".to_string()]).unwrap();
+        let seeds = JsMapper
+            .map(&MapperContext::with_excludes(root, Some(&excludes)))
+            .unwrap();
+        let next_entries: Vec<&str> = seeds
+            .iter()
+            .filter(|s| matches!(s.source, "next-app-page" | "next-app-route"))
+            .map(|s| s.entry_path.as_str())
+            .collect();
+        assert_eq!(
+            next_entries,
+            vec!["frontend/app/dashboard/page.tsx"],
+            "excluded root app/ must not suppress frontend/app discovery: {next_entries:?}"
+        );
+    }
+
+    #[test]
+    fn literal_node_workspace_under_gitignored_ancestor_is_skipped() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(root, ".gitignore", "packages/\n");
+        write(
+            root,
+            "package.json",
+            r#"{"name":"mono","workspaces":["packages/internal"]}"#,
+        );
+        write(
+            root,
+            "packages/internal/package.json",
+            r#"{"name":"@mono/internal"}"#,
+        );
+        write(
+            root,
+            "packages/internal/src/index.ts",
+            "export const secret = 1;\n",
+        );
+
+        let seeds = JsMapper.map(&MapperContext::for_root(root)).unwrap();
+        assert!(
+            !seeds
+                .iter()
+                .any(|s| s.entry_path.starts_with("packages/internal")),
+            "gitignored literal workspace must not be mapped: {seeds:?}"
+        );
+    }
+
+    #[test]
+    fn excluded_root_package_and_app_with_workspace_still_discovers_frontend_app() {
+        use codesage_parser::discover::build_exclude_set;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "package.json",
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+        );
+        write(root, "packages/api/package.json", r#"{"name":"@acme/api"}"#);
+        write(root, "packages/api/src/index.ts", "export const ok = 1;\n");
+        write(root, "app/page.tsx", "export default function Root() {}");
+        write(
+            root,
+            "frontend/app/dashboard/page.tsx",
+            "export default function Dashboard() {}",
+        );
+
+        let excludes = build_exclude_set(&["package.json".to_string(), "app".to_string()]).unwrap();
+        let seeds = JsMapper
+            .map(&MapperContext::with_excludes(root, Some(&excludes)))
+            .unwrap();
+        let next_entries: Vec<&str> = seeds
+            .iter()
+            .filter(|s| matches!(s.source, "next-app-page" | "next-app-route"))
+            .map(|s| s.entry_path.as_str())
+            .collect();
+        assert_eq!(
+            next_entries,
+            vec!["frontend/app/dashboard/page.tsx"],
+            "excluded root package.json + app/ with eligible workspace must still discover frontend/app: {next_entries:?}"
+        );
+    }
+
+    #[test]
+    fn package_json_bin_preserves_literal_leading_space_when_trimmed_name_is_excluded() {
+        use codesage_parser::discover::build_exclude_set;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "package.json",
+            r#"{"name":"cli","bin":{"tool":" bin.js"}}"#,
+        );
+        write(root, " bin.js", "#!/usr/bin/env node\nconsole.log('hi');\n");
+
+        let excludes = build_exclude_set(&["bin.js".to_string()]).unwrap();
+        let seeds = JsMapper
+            .map(&MapperContext::with_excludes(root, Some(&excludes)))
+            .unwrap();
+        let bin = seeds
+            .iter()
+            .find(|s| s.source == "package-json-bin" && s.entry_command.as_deref() == Some("tool"))
+            .expect("package.json bin ` bin.js` must survive excluding `bin.js`");
+        assert_eq!(bin.entry_path, " bin.js");
     }
 }

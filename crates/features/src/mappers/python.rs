@@ -9,7 +9,7 @@ use regex::Regex;
 
 use crate::mappers::shared::{
     AUTH_SENSITIVE_TAG, SOURCE_FILE_CAP, collect_source_files, is_safe_dir, is_safe_file,
-    read_to_string_bounded, route_is_auth_sensitive, strip_line_comments, walk_files,
+    route_is_auth_sensitive, strip_line_comments,
 };
 use crate::mappers::types::{FeatureMapper, FeatureSeed, MapperContext, SeedFile, SeedTest};
 
@@ -47,15 +47,15 @@ impl FeatureMapper for PythonMapper {
     }
     fn map(&self, ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
         let mut seeds: Vec<FeatureSeed> = Vec::new();
-        let pyproject_raw = read_pyproject(ctx.root);
+        let pyproject_raw = read_pyproject(ctx);
         let test_cmd = detect_python_test_command(ctx.root, pyproject_raw.as_deref());
         seeds.extend(python_project_seed(
             ctx,
             pyproject_raw.as_deref(),
             test_cmd.as_deref(),
         )?);
-        seeds.extend(pyproject_scripts(ctx)?);
-        seeds.extend(pyproject_poetry_scripts(ctx)?);
+        seeds.extend(pyproject_scripts(ctx, pyproject_raw.as_deref())?);
+        seeds.extend(pyproject_poetry_scripts(ctx, pyproject_raw.as_deref())?);
         seeds.extend(setup_py_entry_points(ctx)?);
         seeds.extend(setup_cfg_entry_points(ctx)?);
         // Share one bounded source scan across the four detectors.
@@ -70,12 +70,12 @@ impl FeatureMapper for PythonMapper {
     }
 }
 
-fn read_pyproject(root: &std::path::Path) -> Option<String> {
-    let path = root.join("pyproject.toml");
-    if !is_safe_file(root, &path) {
+fn read_pyproject(ctx: &MapperContext) -> Option<String> {
+    let path = ctx.root.join("pyproject.toml");
+    if !is_safe_file(ctx.root, &path) || !ctx.allowed("pyproject.toml") {
         return None;
     }
-    read_to_string_bounded(&path).ok().flatten()
+    ctx.read_source_file(&path)
 }
 
 /// Prefer uv, Poetry, or PDM only with a lockfile; tool metadata alone is ambiguous.
@@ -218,15 +218,23 @@ fn pyproject_project_name(pyproject: Option<&str>) -> Option<String> {
         .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
 }
 
-fn pyproject_scripts(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
-    pyproject_scripts_section(ctx, "project.scripts", "pyproject-script", |name| {
-        format!("Python script `{name}`")
-    })
-}
-
-fn pyproject_poetry_scripts(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
+fn pyproject_scripts(ctx: &MapperContext, pyproject: Option<&str>) -> Result<Vec<FeatureSeed>> {
     pyproject_scripts_section(
         ctx,
+        pyproject,
+        "project.scripts",
+        "pyproject-script",
+        |name| format!("Python script `{name}`"),
+    )
+}
+
+fn pyproject_poetry_scripts(
+    ctx: &MapperContext,
+    pyproject: Option<&str>,
+) -> Result<Vec<FeatureSeed>> {
+    pyproject_scripts_section(
+        ctx,
+        pyproject,
         "tool.poetry.scripts",
         "pyproject-poetry-script",
         |name| format!("Python script `{name}` (poetry)"),
@@ -235,20 +243,16 @@ fn pyproject_poetry_scripts(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
 
 fn pyproject_scripts_section(
     ctx: &MapperContext,
+    pyproject: Option<&str>,
     section: &str,
     source: &'static str,
     title_for: impl Fn(&str) -> String,
 ) -> Result<Vec<FeatureSeed>> {
-    let root = ctx.root;
     let mut out = Vec::new();
-    let path = root.join("pyproject.toml");
-    if !is_safe_file(root, &path) {
-        return Ok(out);
-    }
-    let Ok(Some(raw)) = read_to_string_bounded(&path) else {
+    let Some(raw) = pyproject else {
         return Ok(out);
     };
-    let body = strip_line_comments(&raw, '#');
+    let body = strip_line_comments(raw, '#');
     let Some(scripts_body) = extract_section(&body, section) else {
         return Ok(out);
     };
@@ -298,13 +302,12 @@ fn setup_py_entry_points(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
     let root = ctx.root;
     let mut out = Vec::new();
     let path = root.join("setup.py");
-    if !is_safe_file(root, &path) {
+    if !is_safe_file(root, &path) || !ctx.allowed("setup.py") {
         return Ok(out);
     }
-    let raw = read_to_string_bounded(&path)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let Some(raw) = ctx.read_source_file(&path) else {
+        return Ok(out);
+    };
     let console_re = Regex::new(r#"(?ms)['"]console_scripts['"]\s*:\s*\[([^\]]*)\]"#)?;
     let Some(cap) = console_re.captures(&raw) else {
         return Ok(out);
@@ -354,10 +357,10 @@ fn setup_cfg_entry_points(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
     let root = ctx.root;
     let mut out = Vec::new();
     let path = root.join("setup.cfg");
-    if !is_safe_file(root, &path) {
+    if !is_safe_file(root, &path) || !ctx.allowed("setup.cfg") {
         return Ok(out);
     }
-    let Ok(Some(raw)) = read_to_string_bounded(&path) else {
+    let Some(raw) = ctx.read_source_file(&path) else {
         return Ok(out);
     };
     let body = strip_line_comments(&raw, '#');
@@ -487,12 +490,9 @@ struct PyFile {
 fn collect_python_source_files(ctx: &MapperContext) -> Vec<PyFile> {
     let root = ctx.root;
     let mut out = Vec::new();
-    for rel in walk_files(root, root, 30_000, ctx.excludes) {
-        if !rel.ends_with(".py") {
-            continue;
-        }
+    for rel in ctx.walk_files_matching(root, 30_000, |rel| rel.ends_with(".py")) {
         let abs = root.join(&rel);
-        if let Ok(Some(contents)) = read_to_string_bounded(&abs) {
+        if let Some(contents) = ctx.read_source_file(&abs) {
             out.push(PyFile { rel, contents });
         }
     }
@@ -1183,14 +1183,12 @@ fn pytest_test_suites(ctx: &MapperContext, test_cmd: Option<&str>) -> Result<Vec
         if !is_safe_dir(root, &abs) {
             continue;
         }
-        for rel in walk_files(root, &abs, 5_000, ctx.excludes) {
-            if !is_pytest_file(&rel) {
-                continue;
-            }
-            test_files.push(rel);
-            if test_files.len() >= PYTEST_FILE_CAP {
+        for rel in ctx.walk_files_matching(&abs, 5_000, is_pytest_file) {
+            if test_files.len() == PYTEST_FILE_CAP {
+                ctx.record_truncation(&abs, PYTEST_FILE_CAP);
                 break 'outer;
             }
+            test_files.push(rel);
         }
     }
     if test_files.is_empty() {
@@ -1411,10 +1409,7 @@ acme = "acme.cli:main"
         let mut builder = globset::GlobSetBuilder::new();
         builder.add(globset::Glob::new("acme/**").unwrap());
         let excludes = builder.build().unwrap();
-        let ctx = MapperContext {
-            root: dir.path(),
-            excludes: Some(&excludes),
-        };
+        let ctx = MapperContext::with_excludes(dir.path(), Some(&excludes));
         let seeds = PythonMapper.map(&ctx).unwrap();
         let s = seeds
             .iter()
@@ -2402,5 +2397,39 @@ console_scripts =
             .find(|s| s.source == "setup-cfg-script" && s.entry_command.as_deref() == Some("acme"))
             .unwrap();
         assert_eq!(acme.entry_path, "acme/cli.py", "module resolution failed");
+    }
+
+    #[test]
+    fn non_python_files_in_src_do_not_trigger_pytest_walk_truncation() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(root, "pyproject.toml", "[project]\nname = \"assets-app\"\n");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for i in 0..5_010 {
+            std::fs::write(src.join(format!("asset_{i:05}.txt")), "").unwrap();
+        }
+        // Sorts lexicographically after every `asset_*.txt` file.
+        write(root, "src/zzz_app.py", "def run(): return 1\n");
+
+        let ctx = MapperContext::for_root(root);
+        let seeds = PythonMapper.map(&ctx).unwrap();
+        assert!(
+            ctx.take_walk_issues().is_empty(),
+            "non-Python assets in src/ must not trigger Python walk truncation"
+        );
+        let project = seeds
+            .iter()
+            .find(|s| s.source == "python-project")
+            .expect("python-project seed must exist");
+        let owned: Vec<&str> = project
+            .owned_files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(
+            owned.contains(&"src/zzz_app.py"),
+            "late-sorting Python source must not be crowded out by non-Python assets: {owned:?}"
+        );
     }
 }

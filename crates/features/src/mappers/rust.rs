@@ -10,8 +10,7 @@ use codesage_protocol::{FeatureConfidence, FeatureKind, Language};
 use regex::Regex;
 
 use crate::mappers::shared::{
-    is_safe_dir, is_safe_file, read_to_string_bounded, rel_path, sorted_read_dir,
-    strip_line_comments,
+    is_safe_dir, is_safe_file, normalize_config_rel_path, rel_path, strip_line_comments,
 };
 use crate::mappers::types::{FeatureMapper, FeatureSeed, MapperContext, SeedFile};
 
@@ -32,25 +31,21 @@ impl FeatureMapper for RustMapper {
         }
         let mut seeds = Vec::new();
         seed_for_package(ctx, root, &mut seeds, "cargo-root")?;
-        for member_dir in cargo_workspace_members(root, &manifest)? {
+        for member_dir in cargo_workspace_members(ctx, &manifest)? {
             let full = root.join(&member_dir);
-            if !is_safe_dir(root, &full) {
+            if !ctx.is_eligible_dir(&full) {
                 continue;
             }
             seed_for_package(ctx, &full, &mut seeds, "cargo-workspace-member")?;
         }
         // Conventional `crates/*` even when not declared in workspace.
         let crates_dir = root.join("crates");
-        if is_safe_dir(root, &crates_dir) {
-            for p in sorted_read_dir(&crates_dir) {
-                if !is_safe_dir(root, &p) {
-                    continue;
-                }
-                if !is_safe_file(root, &p.join("Cargo.toml")) {
-                    continue;
-                }
-                seed_for_package(ctx, &p, &mut seeds, "cargo-workspace-member")?;
+        for sub_rel in ctx.list_dir_subdirs(&crates_dir) {
+            let p = root.join(&sub_rel);
+            if !is_safe_file(root, &p.join("Cargo.toml")) {
+                continue;
             }
+            seed_for_package(ctx, &p, &mut seeds, "cargo-workspace-member")?;
         }
         Ok(seeds)
     }
@@ -70,7 +65,7 @@ fn seed_for_package(
     if ctx.excluded(&rel_path(root, &manifest)) {
         return Ok(());
     }
-    let pkg_name = read_package_name(&manifest).unwrap_or_else(|| {
+    let pkg_name = read_package_name(ctx, &manifest).unwrap_or_else(|| {
         pkg_dir
             .file_name()
             .and_then(|s| s.to_str())
@@ -124,77 +119,70 @@ fn seed_for_package(
         }
     }
     let bin_dir = pkg_dir.join("src/bin");
-    if is_safe_dir(root, &bin_dir) {
-        for p in sorted_read_dir(&bin_dir) {
-            if let Some(file_name) = p.file_name().and_then(|s| s.to_str())
-                && file_name.ends_with(".rs")
-                && is_safe_file(root, &p)
-            {
-                let bin_name = file_name.trim_end_matches(".rs").to_string();
-                let entry_rel = rel_path(root, &p);
-                if !ctx.allowed(&entry_rel) {
-                    continue;
-                }
-                seeds.push(FeatureSeed {
-                    summary: format!("Cargo bin target at {entry_rel}"),
-                    source: "cargo-bin",
-                    confidence: FeatureConfidence::High,
-                    entry_symbol: Some("main".to_string()),
-                    entry_command: Some(bin_name.clone()),
-                    tags: vec!["rust".to_string(), "cli".to_string()],
-                    owned_files: binary_owned_files(ctx, pkg_dir, &p),
-                    context_files: cargo_toml_context(ctx, pkg_dir),
-                    test_prefixes: vec![rel_path(root, &pkg_dir.join("tests"))],
-                    ..FeatureSeed::new(
-                        FeatureKind::CliCommand,
-                        Language::Rust,
-                        format!("Rust binary `{bin_name}` ({pkg_name})"),
-                        entry_rel,
-                    )
-                });
+    for entry_rel in ctx.list_dir_files(&bin_dir, |rel| rel.ends_with(".rs")) {
+        let p = root.join(&entry_rel);
+        if let Some(file_name) = p.file_name().and_then(|s| s.to_str())
+            && is_safe_file(root, &p)
+        {
+            let bin_name = file_name.trim_end_matches(".rs").to_string();
+            if !ctx.allowed(&entry_rel) {
+                continue;
             }
+            seeds.push(FeatureSeed {
+                summary: format!("Cargo bin target at {entry_rel}"),
+                source: "cargo-bin",
+                confidence: FeatureConfidence::High,
+                entry_symbol: Some("main".to_string()),
+                entry_command: Some(bin_name.clone()),
+                tags: vec!["rust".to_string(), "cli".to_string()],
+                owned_files: binary_owned_files(ctx, pkg_dir, &p),
+                context_files: cargo_toml_context(ctx, pkg_dir),
+                test_prefixes: vec![rel_path(root, &pkg_dir.join("tests"))],
+                ..FeatureSeed::new(
+                    FeatureKind::CliCommand,
+                    Language::Rust,
+                    format!("Rust binary `{bin_name}` ({pkg_name})"),
+                    entry_rel,
+                )
+            });
         }
     }
     services::seed_mcp_servers(ctx, pkg_dir, &pkg_name, seeds);
     let tests_dir = pkg_dir.join("tests");
-    if is_safe_dir(root, &tests_dir) {
-        for p in sorted_read_dir(&tests_dir) {
-            if let Some(file_name) = p.file_name().and_then(|s| s.to_str())
-                && file_name.ends_with(".rs")
-                && is_safe_file(root, &p)
-            {
-                let test_name = file_name.trim_end_matches(".rs").to_string();
-                let entry_rel = rel_path(root, &p);
-                if !ctx.allowed(&entry_rel) {
-                    continue;
-                }
-                seeds.push(FeatureSeed {
-                    summary: format!("Integration test file at {entry_rel}"),
-                    source: "rust-integration-test",
-                    entry_command: Some(test_command.clone()),
-                    tags: vec!["rust".to_string(), "test".to_string()],
-                    ..FeatureSeed::new(
-                        FeatureKind::TestSuite,
-                        Language::Rust,
-                        format!("Rust integration test `{test_name}` ({pkg_name})"),
-                        entry_rel.clone(),
-                    )
-                });
+    for entry_rel in ctx.list_dir_files(&tests_dir, |rel| rel.ends_with(".rs")) {
+        let p = root.join(&entry_rel);
+        if let Some(file_name) = p.file_name().and_then(|s| s.to_str())
+            && is_safe_file(root, &p)
+        {
+            let test_name = file_name.trim_end_matches(".rs").to_string();
+            if !ctx.allowed(&entry_rel) {
+                continue;
             }
+            seeds.push(FeatureSeed {
+                summary: format!("Integration test file at {entry_rel}"),
+                source: "rust-integration-test",
+                entry_command: Some(test_command.clone()),
+                tags: vec!["rust".to_string(), "test".to_string()],
+                ..FeatureSeed::new(
+                    FeatureKind::TestSuite,
+                    Language::Rust,
+                    format!("Rust integration test `{test_name}` ({pkg_name})"),
+                    entry_rel.clone(),
+                )
+            });
         }
     }
     Ok(())
 }
 
 fn library_owned_files(ctx: &MapperContext, pkg_dir: &Path, entry_path: &str) -> Vec<SeedFile> {
-    use crate::mappers::shared::walk_files;
     let src_dir = pkg_dir.join("src");
     if !is_safe_dir(ctx.root, &src_dir) {
         return Vec::new();
     }
     // walk_files yields root-relative paths; include the workspace member prefix.
     let bin_prefix = format!("{}/", rel_path(ctx.root, &src_dir.join("bin")));
-    walk_files(ctx.root, &src_dir, 10_000, ctx.excludes)
+    ctx.walk_files(&src_dir, 10_000)
         .into_iter()
         .filter(|rel| rel.ends_with(".rs") && rel != entry_path && !rel.starts_with(&bin_prefix))
         .filter(|rel| ctx.allowed(rel))
@@ -241,9 +229,9 @@ fn binary_owned_files(ctx: &MapperContext, pkg_dir: &Path, entry: &Path) -> Vec<
             continue;
         }
         if !is_entry {
-            owned.insert(relative);
+            owned.insert(relative.clone());
         }
-        let Ok(Some(source)) = read_to_string_bounded(&file) else {
+        let Some(source) = ctx.read_source_file(&ctx.root.join(&relative)) else {
             continue;
         };
         let Ok(tree) = codesage_parser::parse::parse_file(source.as_bytes(), Language::Rust) else {
@@ -394,8 +382,8 @@ fn cargo_toml_context(ctx: &MapperContext, pkg_dir: &Path) -> Vec<SeedFile> {
     }]
 }
 
-fn read_package_name(manifest_path: &Path) -> Option<String> {
-    let raw = read_to_string_bounded(manifest_path).ok().flatten()?;
+fn read_package_name(ctx: &MapperContext, manifest_path: &Path) -> Option<String> {
+    let raw = ctx.read_source_file(manifest_path)?;
     let stripped = strip_line_comments(&raw, '#');
     let pkg_start = Regex::new(r"(?m)^\s*\[package\]\s*$")
         .ok()?
@@ -414,8 +402,12 @@ fn read_package_name(manifest_path: &Path) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
-fn cargo_workspace_members(root: &Path, manifest: &Path) -> Result<Vec<String>> {
-    let Ok(Some(raw)) = read_to_string_bounded(manifest) else {
+fn cargo_workspace_members(ctx: &MapperContext, manifest: &Path) -> Result<Vec<String>> {
+    let root = ctx.root;
+    if !ctx.allowed(&rel_path(root, manifest)) {
+        return Ok(Vec::new());
+    }
+    let Some(raw) = ctx.read_source_file(manifest) else {
         return Ok(Vec::new());
     };
     let stripped = strip_line_comments(&raw, '#');
@@ -437,39 +429,30 @@ fn cargo_workspace_members(root: &Path, manifest: &Path) -> Result<Vec<String>> 
     let mut out = Vec::new();
     for cap in string_re.captures_iter(inside) {
         if let Some(v) = cap.get(1) {
-            let s = v.as_str().trim_end_matches('/').to_string();
-            if s.contains('*') || s.contains('?') {
+            let raw_member = v.as_str();
+            if raw_member.contains('*') || raw_member.contains('?') {
                 // The dedicated crates_dir walk already covers `crates/*`.
-                if let Some(prefix) = s.strip_suffix("/*")
+                if let Some(raw_prefix) = raw_member.trim_end_matches('/').strip_suffix("/*")
+                    && !raw_prefix.contains('*')
+                    && !raw_prefix.contains('?')
+                    && let Some(prefix) = normalize_config_rel_path(raw_prefix)
                     && prefix != "crates"
-                    && !prefix.is_empty()
-                    && !prefix.contains('*')
-                    && !prefix.contains('?')
-                    && !prefix.contains("..")
                 {
-                    let base = root.join(prefix);
-                    if is_safe_dir(root, &base) {
-                        for p in sorted_read_dir(&base) {
-                            if p.is_dir() && p.join("Cargo.toml").is_file() && is_safe_dir(root, &p)
-                            {
-                                let rel = rel_path(root, &p);
-                                if !rel.is_empty() {
-                                    out.push(rel);
-                                }
-                            }
+                    let base = root.join(&prefix);
+                    for rel in ctx.list_dir_subdirs(&base) {
+                        let p = root.join(&rel);
+                        if is_safe_file(root, &p.join("Cargo.toml")) {
+                            out.push(rel);
                         }
                     }
                 }
                 continue;
             }
-            if s.is_empty() || s.contains("..") {
+            let Some(s) = normalize_config_rel_path(raw_member) else {
                 continue;
-            }
-            if s == "." {
-                continue;
-            }
+            };
             let full = root.join(&s);
-            if !is_safe_dir(root, &full) {
+            if !ctx.is_eligible_dir(&full) {
                 continue;
             }
             out.push(s);
@@ -662,5 +645,30 @@ mod tests {
             .map(|s| s.entry_path.as_str())
             .collect();
         assert_eq!(bins, vec!["src/bin/alpha.rs", "src/bin/zeta.rs"]);
+    }
+
+    #[test]
+    fn cargo_workspace_member_preserves_literal_trailing_space_directory() {
+        use codesage_parser::discover::build_exclude_set;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Cargo.toml", "[workspace]\nmembers = [\"pkg \"]\n");
+        write(
+            root,
+            "pkg /Cargo.toml",
+            "[package]\nname = \"spaced\"\nversion = \"0.1.0\"\n",
+        );
+        write(root, "pkg /src/lib.rs", "pub fn hi() {}\n");
+
+        let excludes = build_exclude_set(&["pkg/".to_string()]).unwrap();
+        let seeds = RustMapper
+            .map(&MapperContext::with_excludes(root, Some(&excludes)))
+            .unwrap();
+        let lib = seeds
+            .iter()
+            .find(|s| s.title == "Rust library `spaced`")
+            .expect("workspace member `pkg ` must stay distinct from excluded `pkg/`");
+        assert_eq!(lib.entry_path, "pkg /src/lib.rs");
     }
 }

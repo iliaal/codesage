@@ -58,6 +58,10 @@ pub struct DescribeSection {
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DescribeCard {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::handle::is_unparseable_handle_str"
+    )]
     pub handle: String,
     pub kind: TargetKind,
     pub sections: BTreeMap<String, DescribeSection>,

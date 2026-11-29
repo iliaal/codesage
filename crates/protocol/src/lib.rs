@@ -246,40 +246,30 @@ impl Symbol {
             self.overloaded.then_some(self.line_start),
         )
     }
-}
 
-/// Declare the computed `handle` field on a schema whose type emits it from
-/// a manual `Serialize` impl, so `outputSchema` matches the wire.
-fn declare_string_property(schema: &mut schemars::Schema, name: &str, description: &str) {
-    let Some(object) = schema.as_object_mut() else {
-        return;
-    };
-    let properties = object
-        .entry("properties")
-        .or_insert_with(|| serde_json::Value::Object(Default::default()));
-    if let Some(properties) = properties.as_object_mut() {
-        properties.insert(
-            name.to_string(),
-            serde_json::json!({"type": "string", "description": description}),
-        );
-    }
-    let required = object
-        .entry("required")
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    if let Some(required) = required.as_array_mut()
-        && !required.iter().any(|r| r == name)
-    {
-        required.push(serde_json::Value::String(name.to_string()));
+    /// Validated counterpart to [`Symbol::handle`]; `None` when `file_path`
+    /// fails [`Handle::is_valid_path`] or the effective symbol name is empty.
+    pub fn try_handle(&self) -> Option<Handle> {
+        let qualified = if self.qualified_name.is_empty() {
+            &self.name
+        } else {
+            &self.qualified_name
+        };
+        Handle::try_symbol(
+            self.file_path.as_str(),
+            qualified.as_str(),
+            self.overloaded.then_some(self.line_start),
+        )
     }
 }
 
 fn declare_symbol_handle(schema: &mut schemars::Schema) {
-    declare_string_property(
+    declare_omittable_string_property(
         schema,
         "handle",
         "`sym:<file_path>#<qualified_name>`; `@<line_start>` is appended only when several \
-         definitions in the file share the qualified name. Emitted on every symbol row; input \
-         acceptance arrives with the resolver.",
+         definitions in the file share the qualified name. Omitted when the path or symbol \
+         cannot form a valid handle.",
     );
 }
 
@@ -310,15 +300,20 @@ fn declare_reference_handles(schema: &mut schemars::Schema) {
 }
 
 fn declare_chunk_handle(schema: &mut schemars::Schema) {
-    declare_string_property(
+    declare_omittable_string_property(
         schema,
         "handle",
-        "`chunk:<file_path>:<start_line>-<end_line>` handle of this chunk.",
+        "`chunk:<file_path>:<start_line>-<end_line>` handle of this chunk; omitted when the \
+         path or line range cannot form a valid handle.",
     );
 }
 
 fn declare_file_handle(schema: &mut schemars::Schema) {
-    declare_string_property(schema, "handle", "`file:<path>` handle of this file.");
+    declare_omittable_string_property(
+        schema,
+        "handle",
+        "`file:<path>` handle of this file; omitted when the path cannot form a valid handle.",
+    );
 }
 
 /// Where a definition can be named from. Coarser than any one language's
@@ -347,18 +342,22 @@ str_enum!(Visibility {
 impl Serialize for Symbol {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
+        let handle = self.try_handle().map(|h| h.to_string());
         let emit_qualified = self.qualified_name != self.name;
         let emit_rationale = !self.rationale.is_empty();
         let emit_visibility = self.visibility.is_some();
         let emit_signature = self.signature.is_some();
-        let len = 6
+        let len = 5
+            + usize::from(handle.is_some())
             + usize::from(emit_qualified)
             + usize::from(emit_rationale)
             + usize::from(emit_visibility)
             + usize::from(emit_signature)
             + usize::from(self.is_test);
         let mut s = serializer.serialize_struct("Symbol", len)?;
-        s.serialize_field("handle", &self.handle().to_string())?;
+        if let Some(handle) = &handle {
+            s.serialize_field("handle", handle)?;
+        }
         s.serialize_field("name", &self.name)?;
         if emit_qualified {
             s.serialize_field("qualified_name", &self.qualified_name)?;
@@ -660,11 +659,12 @@ pub struct Reference {
 
 impl Reference {
     /// `sym:<from_file>#<from_symbol>`, the enclosing symbol; `None` at file
-    /// scope. Carries `@<line_start>` when `from_line` is set.
+    /// scope or when the path/symbol cannot form a valid handle. Carries
+    /// `@<line_start>` when `from_line` is set.
     pub fn from_handle(&self) -> Option<Handle> {
         self.from_symbol
             .as_deref()
-            .map(|q| Handle::symbol(self.from_file.as_str(), q, self.from_line))
+            .and_then(|q| Handle::try_symbol(self.from_file.as_str(), q, self.from_line))
     }
 }
 
@@ -672,9 +672,10 @@ impl Serialize for Reference {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let from = self.from_handle().map(|h| h.to_string());
+        let to = self.to.as_deref().filter(|h| Handle::parse(h).is_some());
         let len = 5
             + usize::from(from.is_some())
-            + usize::from(self.to.is_some())
+            + usize::from(to.is_some())
             + usize::from(self.lazy)
             + usize::from(self.is_test);
         let mut s = serializer.serialize_struct("Reference", len)?;
@@ -684,7 +685,7 @@ impl Serialize for Reference {
             s.serialize_field("from", from)?;
         }
         s.serialize_field("to_name", &self.to_name)?;
-        if let Some(to) = &self.to {
+        if let Some(to) = to {
             s.serialize_field("to", to)?;
         }
         s.serialize_field("kind", &self.kind)?;
@@ -728,7 +729,10 @@ pub struct FindReferencesRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DependencyEntry {
     /// `file:<file_path>`. Omitted when the path is not repository-relative.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::handle::is_unparseable_handle_str"
+    )]
     pub handle: String,
     pub file_path: String,
     #[serde(default)]
@@ -806,6 +810,11 @@ pub struct CoverageSurvey {
     pub oversized: usize,
     /// Recognized language, but the indexer could not open the file.
     pub unreadable: usize,
+    /// Non-excluded files skipped because their path cannot form a valid handle
+    /// (for example, non-UTF-8 bytes, control characters, or a literal
+    /// backslash on Unix).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub unsupported_paths: usize,
     /// Files in a supported language that gitignore hides from indexing.
     /// Usually intentional; the most common answer to "why isn't this indexed".
     pub gitignored_source: usize,
@@ -818,9 +827,11 @@ pub struct CoverageSurvey {
 
 impl CoverageSurvey {
     /// Share of walked, non-excluded files that indexing can see, 0.0..=1.0.
-    /// Returns 1.0 for an empty repo rather than dividing by zero.
+    /// Includes non-excluded `unsupported_paths` in the denominator so skipped
+    /// filenames reduce reported coverage. Returns 1.0 for an empty repo rather
+    /// than dividing by zero.
     pub fn covered_fraction(&self) -> f64 {
-        let total = self.covered_total + self.uncovered_total;
+        let total = self.covered_total + self.uncovered_total + self.unsupported_paths;
         if total == 0 {
             return 1.0;
         }
@@ -956,17 +967,28 @@ impl SearchResult {
     pub fn handle(&self) -> Handle {
         Handle::chunk(self.file_path.as_str(), self.start_line, self.end_line)
     }
+
+    /// Validated counterpart to [`SearchResult::handle`]; `None` when
+    /// `file_path` fails [`Handle::is_valid_path`] or `start_line > end_line`.
+    pub fn try_handle(&self) -> Option<Handle> {
+        Handle::try_chunk(self.file_path.as_str(), self.start_line, self.end_line)
+    }
 }
 
 impl Serialize for SearchResult {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
+        let handle = self.try_handle().map(|h| h.to_string());
         let emit_symbols = !self.symbols.is_empty();
         let mut s = serializer.serialize_struct(
             "SearchResult",
-            7 + usize::from(emit_symbols) + usize::from(self.trace.is_some()),
+            6 + usize::from(handle.is_some())
+                + usize::from(emit_symbols)
+                + usize::from(self.trace.is_some()),
         )?;
-        s.serialize_field("handle", &self.handle().to_string())?;
+        if let Some(handle) = &handle {
+            s.serialize_field("handle", handle)?;
+        }
         s.serialize_field("file_path", &self.file_path)?;
         s.serialize_field("language", &self.language)?;
         s.serialize_field("content", &self.content)?;
@@ -1172,7 +1194,10 @@ pub struct ImpactReason {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ImpactEntry {
     /// `file:<file_path>`. Omitted when the path is not repository-relative.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::handle::is_unparseable_handle_str"
+    )]
     pub handle: String,
     pub file_path: String,
     pub distance: u32,
@@ -1262,7 +1287,10 @@ pub struct ContextBundle {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CoChangeEntry {
     /// `file:<file>`. Omitted when the path is not repository-relative.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::handle::is_unparseable_handle_str"
+    )]
     pub handle: String,
     pub file: String,
     /// Raw decayed co-change weight. `find_coupling` ranks by this value
@@ -1788,7 +1816,10 @@ pub struct CycleEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ClusteredDirectory {
     /// `dir:<directory>`. Omitted when the path is not repository-relative.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::handle::is_unparseable_handle_str"
+    )]
     pub handle: String,
     pub directory: String,
     pub count: u32,
@@ -1803,7 +1834,10 @@ pub struct ClusteredDirectory {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CoupledTestEntry {
     /// `file:<file>`. Omitted when the path is not repository-relative.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::handle::is_unparseable_handle_str"
+    )]
     pub handle: String,
     pub file: String,
     /// Raw decayed co-change weight with `source`. The bucket is ordered by
@@ -1837,7 +1871,10 @@ pub struct CoupledTestEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReachableTestEntry {
     /// `file:<path>`. Omitted when the path is not repository-relative.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::handle::is_unparseable_handle_str"
+    )]
     pub handle: String,
     /// Repo-relative path of the test file, as the index stores it.
     pub path: String,
@@ -2578,7 +2615,11 @@ pub struct ImpactOptions {
 /// (name + kind + line, no body) so a dense file collapses to a compact list.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SiblingSymbol {
-    /// `sym:` handle of the sibling's definition.
+    /// `sym:` handle of the sibling's definition; omitted when invalid.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::handle::is_unparseable_handle_str"
+    )]
     pub handle: String,
     pub name: String,
     pub kind: SymbolKind,
@@ -2679,7 +2720,11 @@ pub struct BranchOverlap {
 /// origin and is not called by anything in the path.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CallPathStep {
-    /// `sym:` handle of this step's definition.
+    /// `sym:` handle of this step's definition; omitted when invalid.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::handle::is_unparseable_handle_str"
+    )]
     pub handle: String,
     pub name: String,
     pub qualified_name: String,
@@ -2783,7 +2828,10 @@ pub struct TraceSymbol {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TraceFrame {
     /// `file:<path>` of the indexed file the frame resolved to (the matched symbol's file when resolution came from a qualified name); omitted for ambiguous and unresolved frames.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[serde(
+        skip_serializing_if = "crate::handle::is_unparseable_handle_opt",
+        default
+    )]
     #[schemars(with = "String")]
     pub handle: Option<String>,
     /// Position in `frames`, 0 = innermost frame of stack 0 (see
@@ -2974,7 +3022,10 @@ pub struct ProjectOverview {
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OverviewModule {
-    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[serde(
+        skip_serializing_if = "crate::handle::is_unparseable_handle_opt",
+        default
+    )]
     pub handle: Option<String>,
     pub path: String,
     pub files: usize,
@@ -2991,6 +3042,10 @@ pub struct OverviewModule {
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OverviewHotSymbol {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::handle::is_unparseable_handle_str"
+    )]
     pub handle: String,
     pub fan_in: u32,
     /// Name-based reference sites can conflate definitions and omit dynamic uses.
@@ -4127,6 +4182,239 @@ mod tests {
         assert!(json.get("symbols").is_none(), "{json}");
         let back: SearchResult = serde_json::from_value(json).unwrap();
         assert_eq!(back.handle().to_string(), "chunk:src/lib.rs:3-9");
+    }
+
+    #[test]
+    fn wire_omits_handles_when_path_is_unparseable() {
+        let mut sym = symbol_fixture("open");
+        sym.file_path = "src/a\\b.rs".to_string();
+        let sym_json = serde_json::to_value(&sym).unwrap();
+        assert!(
+            sym_json.get("handle").is_none(),
+            "Symbol must omit unparseable handle: {sym_json}"
+        );
+
+        let r = Reference {
+            macro_mask: 0,
+            from_file: "src/a\\b.rs".to_string(),
+            from_symbol: Some("caller".to_string()),
+            to_name: "open".to_string(),
+            kind: ReferenceKind::Call,
+            line: 12,
+            col: 0,
+            lazy: false,
+            type_checking: false,
+            to: None,
+            from_line: None,
+            is_test: false,
+        };
+        let ref_json = serde_json::to_value(&r).unwrap();
+        assert!(
+            ref_json.get("from").is_none(),
+            "Reference must omit unparseable from handle: {ref_json}"
+        );
+
+        let chunk = SearchResult {
+            trace: None,
+            file_path: "src/a\\b.rs".to_string(),
+            language: Language::Rust,
+            content: "fn main() {}".to_string(),
+            start_line: 3,
+            end_line: 9,
+            score: 0.5,
+            symbols: Vec::new(),
+        };
+        let chunk_json = serde_json::to_value(&chunk).unwrap();
+        assert!(
+            chunk_json.get("handle").is_none(),
+            "SearchResult must omit unparseable handle: {chunk_json}"
+        );
+
+        let inverted = SearchResult {
+            file_path: "src/lib.rs".to_string(),
+            start_line: 9,
+            end_line: 3,
+            ..chunk
+        };
+        let inverted_json = serde_json::to_value(&inverted).unwrap();
+        assert!(
+            inverted_json.get("handle").is_none(),
+            "SearchResult must omit inverted-range handle: {inverted_json}"
+        );
+    }
+
+    #[test]
+    fn reference_to_omits_nonempty_invalid_handles_and_preserves_valid_ones() {
+        for bad in [
+            "sym:src/a\\b.rs#foo",
+            "sym:src/a\nb.rs#foo",
+            "sym:src/a#b.rs#foo",
+            "",
+            "not-a-handle",
+        ] {
+            let r = Reference {
+                macro_mask: 0,
+                from_file: "src/a.rs".to_string(),
+                from_symbol: Some("caller".to_string()),
+                to_name: "foo".to_string(),
+                kind: ReferenceKind::Call,
+                line: 12,
+                col: 0,
+                lazy: false,
+                type_checking: false,
+                to: Some(bad.to_string()),
+                from_line: None,
+                is_test: false,
+            };
+            let json = serde_json::to_value(&r).unwrap();
+            assert!(
+                json.get("to").is_none(),
+                "Reference.to must omit invalid handle {bad:?}: {json}"
+            );
+            assert_eq!(json["from"], "sym:src/a.rs#caller");
+        }
+
+        let valid = Reference {
+            macro_mask: 0,
+            from_file: "src/a.rs".to_string(),
+            from_symbol: Some("caller".to_string()),
+            to_name: "foo".to_string(),
+            kind: ReferenceKind::Call,
+            line: 12,
+            col: 0,
+            lazy: false,
+            type_checking: false,
+            to: Some("sym:src/b.rs#foo".to_string()),
+            from_line: None,
+            is_test: false,
+        };
+        let json = serde_json::to_value(&valid).unwrap();
+        assert_eq!(json["to"], "sym:src/b.rs#foo");
+    }
+
+    #[test]
+    fn remaining_handle_fields_omit_invalid_handles_and_schemas_match_wire() {
+        for bad in [
+            "sym:src/a\\b.rs#foo",
+            "sym:src/a\nb.rs#foo",
+            "sym:src/a#b.rs#foo",
+            "",
+            "not-a-handle",
+        ] {
+            let sibling = SiblingSymbol {
+                handle: bad.to_string(),
+                name: "foo".to_string(),
+                kind: SymbolKind::Function,
+                line: 1,
+            };
+            let sibling_json = serde_json::to_value(&sibling).unwrap();
+            assert!(
+                sibling_json.get("handle").is_none(),
+                "SiblingSymbol must omit invalid handle {bad:?}: {sibling_json}"
+            );
+
+            let step = CallPathStep {
+                handle: bad.to_string(),
+                name: "foo".to_string(),
+                qualified_name: "foo".to_string(),
+                file_path: "src/a.rs".to_string(),
+                line_start: 1,
+                call_line: None,
+            };
+            let step_json = serde_json::to_value(&step).unwrap();
+            assert!(
+                step_json.get("handle").is_none(),
+                "CallPathStep must omit invalid handle {bad:?}: {step_json}"
+            );
+
+            let hot = OverviewHotSymbol {
+                handle: bad.to_string(),
+                fan_in: 3,
+                counts_floor: true,
+            };
+            let hot_json = serde_json::to_value(&hot).unwrap();
+            assert!(
+                hot_json.get("handle").is_none(),
+                "OverviewHotSymbol must omit invalid handle {bad:?}: {hot_json}"
+            );
+
+            let card = DescribeCard {
+                handle: bad.to_string(),
+                kind: TargetKind::Symbol,
+                sections: std::collections::BTreeMap::new(),
+            };
+            let card_json = serde_json::to_value(&card).unwrap();
+            assert!(
+                card_json.get("handle").is_none(),
+                "DescribeCard must omit invalid handle {bad:?}: {card_json}"
+            );
+        }
+
+        let valid_sibling = serde_json::to_value(SiblingSymbol {
+            handle: "sym:src/a.rs#foo".to_string(),
+            name: "foo".to_string(),
+            kind: SymbolKind::Function,
+            line: 1,
+        })
+        .unwrap();
+        assert_eq!(valid_sibling["handle"], "sym:src/a.rs#foo");
+
+        let valid_step = serde_json::to_value(CallPathStep {
+            handle: "sym:src/a.rs#foo".to_string(),
+            name: "foo".to_string(),
+            qualified_name: "foo".to_string(),
+            file_path: "src/a.rs".to_string(),
+            line_start: 1,
+            call_line: None,
+        })
+        .unwrap();
+        assert_eq!(valid_step["handle"], "sym:src/a.rs#foo");
+
+        let valid_hot = serde_json::to_value(OverviewHotSymbol {
+            handle: "sym:src/a.rs#foo".to_string(),
+            fan_in: 3,
+            counts_floor: true,
+        })
+        .unwrap();
+        assert_eq!(valid_hot["handle"], "sym:src/a.rs#foo");
+
+        // Schemas for types that can omit `handle` must declare `handle` as optional string.
+        for (name, schema) in [
+            ("Symbol", schemars::schema_for!(Symbol)),
+            ("SearchResult", schemars::schema_for!(SearchResult)),
+            ("RiskAssessment", schemars::schema_for!(RiskAssessment)),
+            ("SiblingSymbol", schemars::schema_for!(SiblingSymbol)),
+            ("CallPathStep", schemars::schema_for!(CallPathStep)),
+            (
+                "OverviewHotSymbol",
+                schemars::schema_for!(OverviewHotSymbol),
+            ),
+            ("DescribeCard", schemars::schema_for!(DescribeCard)),
+        ] {
+            let value = serde_json::to_value(&schema).unwrap();
+            assert_eq!(
+                value["properties"]["handle"]["type"],
+                serde_json::json!("string"),
+                "{name}: schema must declare string `handle`: {value}"
+            );
+            assert!(
+                !value["required"]
+                    .as_array()
+                    .is_some_and(|req| req.iter().any(|k| k == "handle")),
+                "{name}: omittable `handle` must not be required in schema: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_fraction_counts_unsupported_paths_in_denominator() {
+        let survey = CoverageSurvey {
+            covered_total: 1,
+            uncovered_total: 0,
+            unsupported_paths: 2,
+            ..CoverageSurvey::default()
+        };
+        assert!((survey.covered_fraction() - (1.0 / 3.0)).abs() < 1e-9);
     }
 }
 

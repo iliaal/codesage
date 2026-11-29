@@ -35,7 +35,7 @@ struct TypeInfo {
 impl JavaTypeContext {
     pub fn from_sources(sources: &[(&str, &[u8])]) -> Result<Self> {
         ensure!(
-            sources.len() < 50_000,
+            sources.len() <= 50_000,
             "Java declaration discovery reached its 50000-file limit"
         );
         let mut context = Self::default();
@@ -50,7 +50,7 @@ impl JavaTypeContext {
 
     pub fn from_files(root: &Path, paths: &[String]) -> Result<Self> {
         ensure!(
-            paths.len() < 50_000,
+            paths.len() <= 50_000,
             "Java declaration discovery reached its 50000-file limit"
         );
         let mut context = Self::default();

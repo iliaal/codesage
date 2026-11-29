@@ -1,12 +1,15 @@
 //! Shared helpers for per-language mappers: safe directory walks (realpath
 //! + escape detection), normalized path strings, and glob-style listing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::Result;
+use codesage_protocol::Handle;
 use globset::GlobSet;
+use ignore::gitignore::GitignoreBuilder;
 
 use crate::mappers::types::MapperContext;
 
@@ -17,9 +20,48 @@ pub fn is_inside_root(root: &Path, candidate: &Path) -> bool {
     real_candidate.starts_with(&real_root)
 }
 
+fn has_no_symlink_ancestors(root: &Path, candidate: &Path) -> bool {
+    let Ok(rel) = candidate.strip_prefix(root) else {
+        return false;
+    };
+    let mut stack: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut components = rel.components().peekable();
+    while let Some(component) = components.next() {
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return false;
+                }
+            }
+            Component::Normal(seg) => {
+                stack.push(seg);
+                let mut cur = root.to_path_buf();
+                for s in &stack {
+                    cur.push(s);
+                }
+                let Ok(meta) = fs::symlink_metadata(&cur) else {
+                    return false;
+                };
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+                if components.peek().is_some() && !meta.is_dir() {
+                    return false;
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => return false,
+        }
+    }
+    true
+}
+
 /// File exists, is a regular file, is inside `root` after symlink check, and
-/// is not itself a symlink. Returns false on any I/O error.
+/// neither it nor any ancestor below `root` is a symlink. Returns false on any I/O error.
 pub fn is_safe_file(root: &Path, candidate: &Path) -> bool {
+    if !has_no_symlink_ancestors(root, candidate) {
+        return false;
+    }
     let Ok(meta) = fs::symlink_metadata(candidate) else {
         return false;
     };
@@ -29,9 +71,12 @@ pub fn is_safe_file(root: &Path, candidate: &Path) -> bool {
     is_inside_root(root, candidate)
 }
 
-/// Directory exists, is a real directory (not a symlink), and is inside
-/// `root` after canonicalization.
+/// Directory exists, is a real directory (not a symlink), has no symlink
+/// ancestors below `root`, and is inside `root` after canonicalization.
 pub fn is_safe_dir(root: &Path, candidate: &Path) -> bool {
+    if !has_no_symlink_ancestors(root, candidate) {
+        return false;
+    }
     let Ok(meta) = fs::symlink_metadata(candidate) else {
         return false;
     };
@@ -42,60 +87,635 @@ pub fn is_safe_dir(root: &Path, candidate: &Path) -> bool {
 }
 
 /// Convert an absolute path inside `root` to a repo-relative POSIX string.
-/// Falls back to the absolute path when it is outside `root`.
+/// Falls back to the un-aliased relative or absolute string when the path is
+/// `root` itself, outside `root`, or rejected by [`Handle::relative_path`].
 pub fn rel_path(root: &Path, abs: &Path) -> String {
+    if let Some(rel) = Handle::relative_path(root, abs) {
+        return rel;
+    }
     let stripped = abs.strip_prefix(root).unwrap_or(abs);
     let s = stripped.to_string_lossy().into_owned();
-    s.replace('\\', "/")
+    #[cfg(windows)]
+    let s = s.replace('\\', "/");
+    s
+}
+
+/// Normalize a repository-relative path read from a manifest or build config
+/// (such as `composer.json`, `package.json`, `Cargo.toml`, or `CMakeLists.txt`)
+/// into canonical POSIX form before exclusion matching and persistence,
+/// preserving literal whitespace in path components.
+pub(crate) fn normalize_config_rel_path(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let slash_norm = raw.replace('\\', "/");
+    if slash_norm.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in slash_norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join("/");
+    Handle::is_valid_path(&joined).then_some(joined)
+}
+
+/// Lexically normalize a config-sourced relative path, resolving in-repository
+/// `..` segments (such as `module/../hidden.c` -> `hidden.c`) while preserving
+/// literal whitespace in path components and rejecting paths that escape the
+/// repository root, are absolute, are empty, or fail [`Handle::is_valid_path`].
+pub(crate) fn resolve_config_rel_path(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let slash_norm = raw.replace('\\', "/");
+    if slash_norm.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in slash_norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            parts.pop()?;
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join("/");
+    Handle::is_valid_path(&joined).then_some(joined)
+}
+
+/// Result of a bounded directory walk or listing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WalkOutcome {
+    pub files: Vec<String>,
+    pub truncated: bool,
+    pub errors: Vec<String>,
+}
+
+pub(crate) enum SubtreeStart {
+    Eligible(String),
+    Ineligible,
+    Error(String),
+}
+
+/// Cached root-anchored traversal snapshot of one parent directory's direct
+/// eligible child directories, shared by [`Arc`] on [`MapperContext`] to answer
+/// repeated `list_dir_subdirs` and O(1) `is_eligible_dir` queries without
+/// cloning sibling collections.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParentDirSnapshot {
+    pub subdirs_sorted: Vec<String>,
+    pub subdirs_set: HashSet<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum DirSelfCheck {
+    Eligible,
+    Ineligible,
+    Errors(Vec<String>),
+}
+
+pub(crate) enum BoundedRead {
+    Content(String),
+    Missing,
+    TooLarge { bytes: u64, cap: u64 },
+    Error(String),
+}
+
+pub(crate) const MAPPER_READ_CAP_BYTES: u64 = 1_000_000;
+
+pub(crate) fn read_file_bounded_checked(path: &Path) -> BoundedRead {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err) if is_missing_path_error(&err) => return BoundedRead::Missing,
+        Err(err) => return BoundedRead::Error(err.to_string()),
+    };
+    if meta.len() > MAPPER_READ_CAP_BYTES {
+        return BoundedRead::TooLarge {
+            bytes: meta.len(),
+            cap: MAPPER_READ_CAP_BYTES,
+        };
+    }
+    match fs::read_to_string(path) {
+        Ok(raw) => BoundedRead::Content(raw),
+        Err(err) if is_missing_path_error(&err) => BoundedRead::Missing,
+        Err(err) => BoundedRead::Error(err.to_string()),
+    }
+}
+
+fn is_missing_path_error(err: &std::io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+fn validate_ignore_file_readable_utf8(file: &Path) -> std::result::Result<bool, String> {
+    // Follow symlinks with `fs::metadata` to match `ignore 0.4.35`'s `gipath.exists()`.
+    match fs::metadata(file) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(err) if is_missing_path_error(&err) => return Ok(false),
+        Err(err) => return Err(format!("cannot inspect `{}`: {err}", file.display())),
+    }
+    let bytes = match fs::read(file) {
+        Ok(b) => b,
+        Err(err) if is_missing_path_error(&err) => return Ok(false),
+        Err(err) => return Err(format!("cannot read `{}`: {err}", file.display())),
+    };
+    if let Err(err) = std::str::from_utf8(&bytes) {
+        return Err(format!("invalid UTF-8 in `{}`: {err}", file.display()));
+    }
+    Ok(true)
+}
+
+fn validate_ignore_file_readable_and_valid(
+    dir: &Path,
+    file: &Path,
+) -> std::result::Result<(), String> {
+    if !validate_ignore_file_readable_utf8(file)? {
+        return Ok(());
+    }
+    let mut builder = GitignoreBuilder::new(dir);
+    if let Some(err) = builder.add(file) {
+        return Err(err.to_string());
+    }
+    builder.build().map(|_| ()).map_err(|err| err.to_string())
+}
+
+fn check_ignore_files_readable(dir: &Path, errors: &mut Vec<String>) {
+    for name in [".ignore", ".gitignore"] {
+        if let Err(err) = validate_ignore_file_readable_and_valid(dir, &dir.join(name)) {
+            errors.push(err);
+        }
+    }
+    match git_info_exclude_path(dir) {
+        Ok(Some(exclude_file)) => {
+            if let Err(err) = validate_ignore_file_readable_and_valid(dir, &exclude_file) {
+                errors.push(err);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => errors.push(err),
+    }
+}
+
+/// Validate inherited ignore files in ancestor directories above `start`,
+/// matching `ignore::dir::Ignore::add_parents` (0.4.35) so an undecodable or
+/// unreadable parent rule cannot silently vanish from a clean scan.
+fn check_ancestor_ignore_files_readable(start: &Path, errors: &mut Vec<String>) {
+    let base = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+    for ancestor in base.parent().into_iter().flat_map(Path::ancestors) {
+        check_ignore_files_readable(ancestor, errors);
+    }
+}
+
+fn read_first_line(path: &Path) -> std::result::Result<Option<String>, std::io::Error> {
+    use std::io::BufRead;
+    let file = fs::File::open(path)?;
+    let reader = std::io::BufReader::new(file);
+    match reader.lines().next() {
+        Some(Ok(line)) => Ok(Some(line)),
+        Some(Err(err)) => Err(err),
+        None => Ok(None),
+    }
+}
+
+/// Mirror `ignore::dir::resolve_git_commondir` (0.4.35): read `.git/info/exclude`
+/// for normal repositories and ONLY `<commondir>/info/exclude` for linked
+/// worktrees, preserving exact first-line contents identically to `ignore`.
+fn git_info_exclude_path(dir: &Path) -> std::result::Result<Option<PathBuf>, String> {
+    let dot_git = dir.join(".git");
+    let meta = match fs::metadata(&dot_git) {
+        Ok(m) => m,
+        Err(err) if is_missing_path_error(&err) => return Ok(None),
+        Err(err) => return Err(format!("cannot inspect `{}`: {err}", dot_git.display())),
+    };
+    if meta.is_dir() {
+        return Ok(Some(dot_git.join("info/exclude")));
+    }
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let Some(first_line) = read_first_line(&dot_git)
+        .map_err(|err| format!("cannot read `{}`: {err}", dot_git.display()))?
+    else {
+        return Ok(None);
+    };
+    let Some(gitdir_raw) = first_line.strip_prefix("gitdir: ") else {
+        return Ok(None);
+    };
+    // Match `ignore 0.4.35` verbatim: `PathBuf::from(gitdir_raw)` without rebasing onto `dir`.
+    let real_git_dir = PathBuf::from(gitdir_raw);
+    let commondir_path = real_git_dir.join("commondir");
+    let Some(common_line) = (match read_first_line(&commondir_path) {
+        Ok(line) => line,
+        Err(err) if is_missing_path_error(&err) => return Ok(None),
+        Err(err) => {
+            return Err(format!("cannot read `{}`: {err}", commondir_path.display()));
+        }
+    }) else {
+        return Ok(None);
+    };
+    let commondir = if common_line.starts_with('.') {
+        real_git_dir.join(&common_line)
+    } else {
+        PathBuf::from(&common_line)
+    };
+    Ok(Some(commondir.join("info/exclude")))
+}
+
+/// Perform pure lexical + root-directory + exclude/skip validation for `start`
+/// WITHOUT probing descendant paths on disk. VCS ignore rules and descendant
+/// filesystem checks are applied by `WalkBuilder::new(root)` so gitignored
+/// unreadable ancestors (e.g. `.gitignore` `/private/` with mode `000`) are
+/// pruned cleanly without producing spurious `PermissionDenied` errors.
+pub(crate) fn resolve_subtree_start(
+    root: &Path,
+    start: &Path,
+    excludes: Option<&GlobSet>,
+) -> SubtreeStart {
+    let Ok(rel_raw) = start.strip_prefix(root) else {
+        return SubtreeStart::Ineligible;
+    };
+    let root_meta = match fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(err) if is_missing_path_error(&err) => return SubtreeStart::Ineligible,
+        Err(err) => return SubtreeStart::Error(format!("cannot inspect `.`: {err}")),
+    };
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+        return SubtreeStart::Ineligible;
+    }
+
+    if rel_raw.as_os_str().is_empty()
+        || rel_raw.components().all(|c| matches!(c, Component::CurDir))
+    {
+        return SubtreeStart::Eligible(String::new());
+    }
+
+    let Some(rel_str) = Handle::normalize_relative_path(rel_raw) else {
+        return SubtreeStart::Ineligible;
+    };
+
+    let mut rel_acc = String::new();
+    for seg in rel_str.split('/') {
+        if !rel_acc.is_empty() {
+            rel_acc.push('/');
+        }
+        rel_acc.push_str(seg);
+
+        if should_skip(&rel_acc) || excludes.is_some_and(|g| path_excluded(g, &rel_acc, true)) {
+            return SubtreeStart::Ineligible;
+        }
+    }
+
+    SubtreeStart::Eligible(rel_str)
+}
+
+/// Enumerate all eligible non-symlink direct subdirectories of `parent_rel`
+/// via a single root-anchored `WalkBuilder::new(root)` traversal so callers
+/// can cache sibling eligibility in O(1) while preserving exact repository-root
+/// ignore semantics.
+pub(crate) fn list_dir_subdirs_snapshot(
+    root: &Path,
+    parent_rel: &str,
+    excludes: Option<&GlobSet>,
+) -> ParentDirSnapshot {
+    let parent_depth = if parent_rel.is_empty() {
+        0
+    } else {
+        parent_rel.split('/').count()
+    };
+    let target_depth = parent_depth + 1;
+    let parent_prefix = if parent_rel.is_empty() {
+        String::new()
+    } else {
+        format!("{parent_rel}/")
+    };
+    let walker =
+        filtered_walk_builder_from_root(root, parent_rel, excludes, Some(target_depth)).build();
+    let mut eligible_subdirs: BTreeSet<String> = BTreeSet::new();
+    let mut errors: Vec<String> = Vec::new();
+    check_ancestor_ignore_files_readable(root, &mut errors);
+    for result in walker {
+        let entry = match result {
+            Ok(e) => e,
+            Err(err) => {
+                errors.push(err.to_string());
+                continue;
+            }
+        };
+        if let Some(err) = entry.error() {
+            errors.push(err.to_string());
+        }
+        let Some(ft) = entry.file_type() else {
+            continue;
+        };
+        if entry.depth() <= parent_depth {
+            if ft.is_dir() && !ft.is_symlink() {
+                check_ignore_files_readable(entry.path(), &mut errors);
+            }
+            continue;
+        }
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let Some(rel) = Handle::relative_path(root, entry.path()) else {
+            continue;
+        };
+        if !parent_prefix.is_empty() && !rel.starts_with(&parent_prefix) {
+            continue;
+        }
+        if should_skip(&rel) {
+            continue;
+        }
+        if excludes.is_some_and(|g| path_excluded(g, &rel, true)) {
+            continue;
+        }
+        eligible_subdirs.insert(rel);
+    }
+    let subdirs_sorted: Vec<String> = eligible_subdirs.into_iter().collect();
+    let subdirs_set: HashSet<String> = subdirs_sorted.iter().cloned().collect();
+    ParentDirSnapshot {
+        subdirs_sorted,
+        subdirs_set,
+        errors,
+    }
+}
+
+/// Verify that `root` and every component of `dir_rel` beneath it exist as
+/// real non-symlink directories and remain inside `root` after canonicalization.
+/// Returns `Ok(Some(abs))` when valid, `Ok(None)` when missing, non-directory,
+/// symlinked, or outside `root`, and `Err(msg)` on non-missing metadata errors.
+pub(crate) fn verify_dir_path_within_root(
+    root: &Path,
+    dir_rel: &str,
+) -> std::result::Result<Option<PathBuf>, String> {
+    let mut cur = root.to_path_buf();
+    match fs::symlink_metadata(&cur) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Ok(None),
+        Err(err) if is_missing_path_error(&err) => return Ok(None),
+        Err(err) => return Err(format!("cannot inspect `.`: {err}")),
+    }
+    if !dir_rel.is_empty() {
+        let mut rel_acc = String::new();
+        for seg in dir_rel.split('/') {
+            if !rel_acc.is_empty() {
+                rel_acc.push('/');
+            }
+            rel_acc.push_str(seg);
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                Ok(_) => return Ok(None),
+                Err(err) if is_missing_path_error(&err) => return Ok(None),
+                Err(err) => return Err(format!("cannot inspect `{rel_acc}`: {err}")),
+            }
+        }
+        if !is_inside_root(root, &cur) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(cur))
+}
+
+/// Validate that `dir_rel` (already admitted by its parent snapshot's ignore
+/// rules) has no symlink components beneath `root`, is readable, and has valid
+/// ignore files. Rejects post-snapshot directory symlink replacement without
+/// following the symlink, and isolates errors strictly to `dir_rel`.
+pub(crate) fn validate_eligible_dir_self(root: &Path, dir_rel: &str) -> DirSelfCheck {
+    let cur = match verify_dir_path_within_root(root, dir_rel) {
+        Ok(Some(path)) => path,
+        Ok(None) => return DirSelfCheck::Ineligible,
+        Err(msg) => return DirSelfCheck::Errors(vec![msg]),
+    };
+    let label = if dir_rel.is_empty() { "." } else { dir_rel };
+    let mut errors = Vec::new();
+    if let Err(err) = fs::read_dir(&cur) {
+        errors.push(format!("cannot read `{label}`: {err}"));
+    }
+    check_ignore_files_readable(&cur, &mut errors);
+    if errors.is_empty() {
+        DirSelfCheck::Eligible
+    } else {
+        DirSelfCheck::Errors(errors)
+    }
+}
+
+/// Test whether `rel` (a repo-relative POSIX path) or any of its ancestor
+/// directories matches `globs`. When `is_dir` is true, directory-shaped globs
+/// (`dir/`, `dir/**`) also match `rel` itself.
+pub(crate) fn path_excluded(globs: &GlobSet, rel: &str, is_dir: bool) -> bool {
+    if rel.is_empty() || rel == "." {
+        return false;
+    }
+    if matches_exclude_entry(globs, rel, is_dir) {
+        return true;
+    }
+    let mut prefix = String::new();
+    let mut parts = rel.split('/').peekable();
+    while let Some(segment) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(segment);
+        if matches_exclude_entry(globs, &prefix, true) {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_exclude_entry(globs: &GlobSet, rel: &str, is_dir: bool) -> bool {
+    if globs.is_match(rel) {
+        return true;
+    }
+    if !is_dir {
+        return false;
+    }
+    globs.is_match(format!("{rel}/")) || globs.is_match(format!("{rel}/_"))
+}
+
+/// Build an `ignore::WalkBuilder` always rooted at `root` so subtree walks and
+/// listings share the exact repository-root ignore context (lexical matcher
+/// roots, inherited parent rules, worktree excludes, and global gitignore).
+/// When `start_rel` is non-empty, `filter_entry` prunes every sibling outside
+/// the ancestor chain leading to `start_rel` and `start_rel`'s own subtree.
+fn filtered_walk_builder_from_root(
+    root: &Path,
+    start_rel: &str,
+    excludes: Option<&GlobSet>,
+    max_depth: Option<usize>,
+) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder.hidden(true).git_ignore(true).require_git(false);
+    if let Some(depth) = max_depth {
+        builder.max_depth(Some(depth));
+    }
+    let root_owned = root.to_path_buf();
+    let start_owned = start_rel.to_string();
+    let start_prefix = if start_rel.is_empty() {
+        String::new()
+    } else {
+        format!("{start_rel}/")
+    };
+    let excludes_owned = excludes.cloned();
+    builder.filter_entry(move |entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        if entry.file_type().is_some_and(|ft| ft.is_symlink()) {
+            return false;
+        }
+        let Some(rel) = Handle::relative_path(&root_owned, entry.path()) else {
+            return false;
+        };
+        let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+        if !start_owned.is_empty() {
+            let on_prefix_path = is_dir
+                && (rel == start_owned
+                    || (start_owned.len() > rel.len()
+                        && start_owned.starts_with(rel.as_str())
+                        && start_owned.as_bytes()[rel.len()] == b'/'));
+            let inside_start = rel.starts_with(&start_prefix);
+            if !on_prefix_path && !inside_start {
+                return false;
+            }
+        }
+        if should_skip(&rel) {
+            return false;
+        }
+        if let Some(ref globs) = excludes_owned
+            && path_excluded(globs, &rel, is_dir)
+        {
+            return false;
+        }
+        true
+    });
+    builder
 }
 
 /// Walk a directory subtree under `start`, yielding repo-relative file
-/// paths. Honors `.gitignore`, the project's `[index].exclude_patterns`
-/// when supplied, and a built-in hard-exclude list, so ignored sibling
-/// worktrees, vendored deps, build output, and editor caches don't leak
-/// into mapper output. Symlinks are skipped. Bounded by
-/// `max_files`; returns the partial set when exceeded.
-pub fn walk_files(
+/// paths, whether traversal exceeded `max_files`, and any traversal errors.
+/// Honors `.gitignore`, the project's `[index].exclude_patterns` (including
+/// directory-shaped excludes pruned before descent), and the built-in
+/// hard-exclude list. Symlinks and paths unsupported by [`Handle`] are skipped.
+pub fn walk_files_bounded(
     root: &Path,
     start: &Path,
     max_files: usize,
     excludes: Option<&GlobSet>,
-) -> Vec<String> {
-    if !is_safe_dir(root, start) {
-        return Vec::new();
-    }
-    if should_skip(&rel_path(root, start)) {
-        return Vec::new();
-    }
-    let walker = ignore::WalkBuilder::new(start)
-        .hidden(true)
-        .git_ignore(true)
-        .require_git(false)
-        .build();
+) -> WalkOutcome {
+    walk_files_bounded_matching(root, start, max_files, excludes, |_| true)
+}
+
+/// Bounded walk that applies `max_files` only to repo-relative files matching
+/// `pred`, while still validating ignore files and recording all traversal errors.
+pub fn walk_files_bounded_matching(
+    root: &Path,
+    start: &Path,
+    max_files: usize,
+    excludes: Option<&GlobSet>,
+    pred: impl Fn(&str) -> bool,
+) -> WalkOutcome {
+    let start_rel = match resolve_subtree_start(root, start, excludes) {
+        SubtreeStart::Eligible(rel) => rel,
+        SubtreeStart::Ineligible => return WalkOutcome::default(),
+        SubtreeStart::Error(msg) => {
+            return WalkOutcome {
+                errors: vec![msg],
+                ..WalkOutcome::default()
+            };
+        }
+    };
+    let start_prefix = if start_rel.is_empty() {
+        String::new()
+    } else {
+        format!("{start_rel}/")
+    };
+    let walker = filtered_walk_builder_from_root(root, &start_rel, excludes, None).build();
 
     // Traverse fully before sorting/truncation so the cap is independent of readdir order.
     let mut out: Vec<String> = Vec::new();
-    for entry in walker.flatten() {
+    let mut errors: Vec<String> = Vec::new();
+    check_ancestor_ignore_files_readable(root, &mut errors);
+    for result in walker {
+        let entry = match result {
+            Ok(e) => e,
+            Err(err) => {
+                errors.push(err.to_string());
+                continue;
+            }
+        };
+        if let Some(err) = entry.error() {
+            errors.push(err.to_string());
+        }
         let path = entry.path();
         let Some(ft) = entry.file_type() else {
             continue;
         };
+        if ft.is_dir() && !ft.is_symlink() {
+            check_ignore_files_readable(path, &mut errors);
+            continue;
+        }
         if !ft.is_file() || ft.is_symlink() {
             continue;
         }
-        let rel = rel_path(root, path);
+        let Some(rel) = Handle::relative_path(root, path) else {
+            continue;
+        };
+        if !start_prefix.is_empty() && !rel.starts_with(&start_prefix) {
+            continue;
+        }
         if should_skip(&rel) {
             continue;
         }
-        if excludes.is_some_and(|g| g.is_match(&rel)) {
+        if excludes.is_some_and(|g| path_excluded(g, &rel, false)) {
+            continue;
+        }
+        if !pred(&rel) {
             continue;
         }
         out.push(rel);
     }
     out.sort();
     out.dedup();
+    let truncated = out.len() > max_files;
     out.truncate(max_files);
-    out
+    WalkOutcome {
+        files: out,
+        truncated,
+        errors,
+    }
+}
+
+/// Walk a directory subtree under `start`, yielding repo-relative file
+/// paths. Compatibility wrapper over [`walk_files_bounded`] when callers do
+/// not need truncation detection.
+pub fn walk_files(
+    root: &Path,
+    start: &Path,
+    max_files: usize,
+    excludes: Option<&GlobSet>,
+) -> Vec<String> {
+    walk_files_bounded(root, start, max_files, excludes).files
 }
 
 /// Exclude dependency, build, cache, and worktree directories even without
@@ -116,45 +736,75 @@ pub fn should_skip(rel: &str) -> bool {
     false
 }
 
-fn list_dir_children(
+pub(crate) fn list_dir_children_outcome(
     root: &Path,
     dir: &Path,
     excludes: Option<&GlobSet>,
     want_dirs: bool,
     pred: &dyn Fn(&str) -> bool,
-) -> Vec<String> {
-    if !is_safe_dir(root, dir) {
-        return Vec::new();
-    }
-    if should_skip(&rel_path(root, dir)) {
-        return Vec::new();
-    }
-    let walker = ignore::WalkBuilder::new(dir)
-        .max_depth(Some(1))
-        .hidden(true)
-        .git_ignore(true)
-        .require_git(false)
-        .build();
+) -> WalkOutcome {
+    let start_rel = match resolve_subtree_start(root, dir, excludes) {
+        SubtreeStart::Eligible(rel) => rel,
+        SubtreeStart::Ineligible => return WalkOutcome::default(),
+        SubtreeStart::Error(msg) => {
+            return WalkOutcome {
+                errors: vec![msg],
+                ..WalkOutcome::default()
+            };
+        }
+    };
+    let start_depth = if start_rel.is_empty() {
+        0
+    } else {
+        start_rel.split('/').count()
+    };
+    let target_depth = start_depth + 1;
+    let start_prefix = if start_rel.is_empty() {
+        String::new()
+    } else {
+        format!("{start_rel}/")
+    };
+    let walker =
+        filtered_walk_builder_from_root(root, &start_rel, excludes, Some(target_depth)).build();
     let mut out: Vec<String> = Vec::new();
-    for entry in walker.flatten() {
-        // WalkBuilder yields the walk root itself at depth 0; skip it.
-        if entry.path() == dir {
-            continue;
+    let mut errors: Vec<String> = Vec::new();
+    check_ancestor_ignore_files_readable(root, &mut errors);
+    for result in walker {
+        let entry = match result {
+            Ok(e) => e,
+            Err(err) => {
+                errors.push(err.to_string());
+                continue;
+            }
+        };
+        if let Some(err) = entry.error() {
+            errors.push(err.to_string());
         }
         let Some(ft) = entry.file_type() else {
             continue;
         };
+        if entry.depth() <= start_depth {
+            if ft.is_dir() && !ft.is_symlink() {
+                check_ignore_files_readable(entry.path(), &mut errors);
+            }
+            continue;
+        }
         if ft.is_symlink() {
             continue;
         }
         if want_dirs != ft.is_dir() {
             continue;
         }
-        let rel = rel_path(root, entry.path());
+        let Some(rel) = Handle::relative_path(root, entry.path()) else {
+            continue;
+        };
+        if !start_prefix.is_empty() && !rel.starts_with(&start_prefix) {
+            continue;
+        }
         if should_skip(&rel) {
             continue;
         }
-        if excludes.is_some_and(|g| g.is_match(&rel)) {
+        if excludes.is_some_and(|g| path_excluded(g, &rel, want_dirs)) {
             continue;
         }
         if !pred(&rel) {
@@ -163,7 +813,21 @@ fn list_dir_children(
         out.push(rel);
     }
     out.sort();
-    out
+    WalkOutcome {
+        files: out,
+        truncated: false,
+        errors,
+    }
+}
+
+fn list_dir_children(
+    root: &Path,
+    dir: &Path,
+    excludes: Option<&GlobSet>,
+    want_dirs: bool,
+    pred: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    list_dir_children_outcome(root, dir, excludes, want_dirs, pred).files
 }
 
 /// Cap on per-feature source-file enumeration. Keeps the routing-only
@@ -185,10 +849,8 @@ pub fn collect_source_files(
     // Truncate after the global sort so directory order cannot bias survivors.
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for dir in scan_dirs {
-        for rel in walk_files(ctx.root, dir, walk_cap, ctx.excludes) {
-            if !ext_pred(&rel) || exclude_pred(&rel) {
-                continue;
-            }
+        for rel in ctx.walk_files_matching(dir, walk_cap, |rel| ext_pred(rel) && !exclude_pred(rel))
+        {
             seen.insert(rel);
         }
     }
@@ -570,6 +1232,64 @@ mod tests {
         let walked = walk_files(root, root, 2, None);
         assert_eq!(walked, vec!["a.rs".to_string(), "b.rs".to_string()]);
         assert_eq!(walked, walk_files(root, root, 2, None));
+
+        let bounded = walk_files_bounded(root, root, 2, None);
+        assert!(bounded.truncated);
+        assert_eq!(bounded.files, vec!["a.rs".to_string(), "b.rs".to_string()]);
+
+        let exact = walk_files_bounded(root, root, 4, None);
+        assert!(!exact.truncated, "exact fit must not mark truncated");
+        assert_eq!(exact.files.len(), 4);
+    }
+
+    #[test]
+    fn walk_and_list_dir_prune_directory_shaped_excludes() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("a_excluded/nested")).unwrap();
+        fs::write(root.join("a_excluded/nested/drop.js"), b"// drop").unwrap();
+        fs::create_dir_all(root.join("slash_excluded")).unwrap();
+        fs::write(root.join("slash_excluded/drop.js"), b"// drop").unwrap();
+        fs::create_dir_all(root.join("glob_excluded")).unwrap();
+        fs::write(root.join("glob_excluded/drop.js"), b"// drop").unwrap();
+        fs::create_dir_all(root.join("a_excluded_keep")).unwrap();
+        fs::write(root.join("a_excluded_keep/keep.js"), b"// keep").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/server.js"), b"// keep").unwrap();
+
+        let mut builder = globset::GlobSetBuilder::new();
+        for pat in ["a_excluded", "slash_excluded/", "glob_excluded/**"] {
+            builder.add(globset::Glob::new(pat).unwrap());
+        }
+        let excludes = builder.build().unwrap();
+
+        let outcome = walk_files_bounded(root, root, 10, Some(&excludes));
+        assert!(!outcome.truncated);
+        assert_eq!(
+            outcome.files,
+            vec![
+                "a_excluded_keep/keep.js".to_string(),
+                "src/server.js".to_string()
+            ]
+        );
+        assert!(
+            walk_files_bounded(root, &root.join("a_excluded/nested"), 10, Some(&excludes))
+                .files
+                .is_empty()
+        );
+        assert_eq!(
+            list_dir_subdirs(root, root, Some(&excludes)),
+            vec!["a_excluded_keep".to_string(), "src".to_string()]
+        );
+        assert!(
+            list_dir_files(
+                root,
+                &root.join("a_excluded/nested"),
+                Some(&excludes),
+                |_| { true }
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -702,5 +1422,679 @@ mod tests {
         // Django-style: no verb at the URL layer, GET-equivalent default.
         assert!(!route_is_auth_sensitive("", "/articles"));
         assert!(route_is_auth_sensitive("", "/admin/users"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_subtree_start_rejects_symlinked_ancestor_and_gitignore_dir() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("excluded_tree/Http/Controllers")).unwrap();
+        fs::write(
+            root.join("excluded_tree/Http/Controllers/UserController.php"),
+            "<?php class UserController {}",
+        )
+        .unwrap();
+        symlink(root.join("excluded_tree"), root.join("app")).unwrap();
+
+        let mut builder = globset::GlobSetBuilder::new();
+        builder.add(globset::Glob::new("excluded_tree").unwrap());
+        let excludes = builder.build().unwrap();
+
+        let nested = root.join("app/Http/Controllers");
+        assert!(
+            !is_safe_dir(root, &nested),
+            "symlinked ancestor must fail is_safe_dir"
+        );
+        assert!(
+            walk_files_bounded(root, &nested, 100, Some(&excludes))
+                .files
+                .is_empty(),
+            "walk starting below symlinked ancestor must not map aliased excluded tree"
+        );
+        assert!(
+            list_dir_files(root, &nested, Some(&excludes), |_| true).is_empty(),
+            "list_dir_files starting below symlinked ancestor must not list aliased tree"
+        );
+
+        // Directory-only .gitignore on an ancestor must block explicit subtree starts.
+        fs::write(root.join(".gitignore"), "ignored_app/\n").unwrap();
+        fs::create_dir_all(root.join("ignored_app/Http/Controllers")).unwrap();
+        fs::write(
+            root.join("ignored_app/Http/Controllers/SecretController.php"),
+            "<?php class SecretController {}",
+        )
+        .unwrap();
+        let ignored_nested = root.join("ignored_app/Http/Controllers");
+        assert!(
+            walk_files_bounded(root, &ignored_nested, 100, None)
+                .files
+                .is_empty(),
+            "directory-only .gitignore on ancestor must block explicit walk start"
+        );
+        assert!(
+            list_dir_files(root, &ignored_nested, None, |_| true).is_empty(),
+            "directory-only .gitignore on ancestor must block explicit list_dir_files start"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_and_list_dir_reject_unix_literal_backslash_filenames() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/ok.rs"), "fn ok() {}").unwrap();
+        fs::write(root.join("src/a\\b.rs"), "fn bad() {}").unwrap();
+
+        let walked = walk_files_bounded(root, root, 100, None);
+        assert_eq!(walked.files, vec!["src/ok.rs".to_string()]);
+        assert!(walked.errors.is_empty());
+
+        let listed = list_dir_files(root, &root.join("src"), None, |_| true);
+        assert_eq!(listed, vec!["src/ok.rs".to_string()]);
+
+        assert_eq!(
+            rel_path(root, &root.join("src/a\\b.rs")),
+            "src/a\\b.rs",
+            "rel_path on Unix must not alias literal backslash to slash"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_and_list_dir_report_unreadable_subtree_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let locked = root.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("hidden.rs"), "fn hidden() {}").unwrap();
+        fs::write(root.join("ok.rs"), "fn ok() {}").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _guard = Restore(locked.clone());
+
+        if fs::read_dir(&locked).is_ok() {
+            // Running with root/CAP_DAC_OVERRIDE bypasses 0o000 permissions.
+            return;
+        }
+
+        let walked = walk_files_bounded(root, root, 100, None);
+        assert!(
+            !walked.errors.is_empty(),
+            "unreadable subtree must report a walk error"
+        );
+        assert_eq!(walked.files, vec!["ok.rs".to_string()]);
+
+        let listed = list_dir_children_outcome(root, &locked, None, false, &|_| true);
+        assert!(
+            !listed.errors.is_empty(),
+            "unreadable explicit directory must report a listing error"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_and_malformed_gitignore_surface_walk_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Malformed glob in .gitignore attaches an error to DirEntry::error().
+        let bad_dir = tempdir().unwrap();
+        let bad_root = bad_dir.path();
+        fs::write(bad_root.join(".gitignore"), "[z-a]\n").unwrap();
+        fs::write(bad_root.join("ok.rs"), "fn ok() {}").unwrap();
+        let bad_walk = walk_files_bounded(bad_root, bad_root, 100, None);
+        assert!(
+            !bad_walk.errors.is_empty(),
+            "malformed .gitignore must surface via DirEntry::error()"
+        );
+        let bad_list = list_dir_children_outcome(bad_root, bad_root, None, false, &|_| true);
+        assert!(
+            !bad_list.errors.is_empty(),
+            "list_dir_children must surface malformed .gitignore error"
+        );
+
+        // Unreadable .gitignore (chmod 000) must also surface as a walk error.
+        let perm_dir = tempdir().unwrap();
+        let perm_root = perm_dir.path();
+        let gi = perm_root.join(".gitignore");
+        fs::write(&gi, "secret/\n").unwrap();
+        fs::write(perm_root.join("ok.rs"), "fn ok() {}").unwrap();
+        fs::set_permissions(&gi, fs::Permissions::from_mode(0o000)).unwrap();
+
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+            }
+        }
+        let _guard = Restore(gi.clone());
+
+        if fs::File::open(&gi).is_ok() {
+            return;
+        }
+        let perm_walk = walk_files_bounded(perm_root, perm_root, 100, None);
+        assert!(
+            !perm_walk.errors.is_empty(),
+            "unreadable .gitignore must surface as a walk error"
+        );
+    }
+
+    #[test]
+    fn explicit_subtree_start_matches_root_walk_ignore_parity() {
+        // 1. Nested .git marker must NOT stop outer .gitignore under require_git(false).
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join(".gitignore"), "sub/blocked/\n").unwrap();
+        fs::create_dir_all(root.join("sub/.git")).unwrap();
+        fs::create_dir_all(root.join("sub/blocked")).unwrap();
+        fs::write(root.join("sub/blocked/a.rs"), "fn a() {}").unwrap();
+        fs::create_dir_all(root.join("sub/kept")).unwrap();
+        fs::write(root.join("sub/kept/b.rs"), "fn b() {}").unwrap();
+
+        let root_walk = walk_files_bounded(root, root, 100, None);
+        let explicit_blocked = walk_files_bounded(root, &root.join("sub/blocked"), 100, None);
+        let explicit_kept = walk_files_bounded(root, &root.join("sub/kept"), 100, None);
+        assert_eq!(root_walk.files, vec!["sub/kept/b.rs".to_string()]);
+        assert_eq!(
+            explicit_blocked.files,
+            Vec::<String>::new(),
+            "explicit start under nested .git must match root walk"
+        );
+        assert_eq!(explicit_kept.files, vec!["sub/kept/b.rs".to_string()]);
+
+        // 2. Non-git repo honors .gitignore identically for root and explicit start.
+        let nongit = tempdir().unwrap();
+        let ng_root = nongit.path();
+        fs::write(ng_root.join(".gitignore"), "gen/\n").unwrap();
+        fs::create_dir_all(ng_root.join("gen/deep")).unwrap();
+        fs::write(ng_root.join("gen/deep/x.rs"), "fn x() {}").unwrap();
+        assert_eq!(
+            walk_files_bounded(ng_root, ng_root, 100, None).files,
+            walk_files_bounded(ng_root, &ng_root.join("gen/deep"), 100, None).files
+        );
+
+        // 3. Linked worktree consults ONLY shared commondir info/exclude, matching WalkBuilder.
+        let wt = tempdir().unwrap();
+        let main = wt.path().join("main");
+        let linked = wt.path().join("linked");
+        fs::create_dir_all(main.join("private_dir")).unwrap();
+        fs::create_dir_all(main.join("shared_dir")).unwrap();
+        fs::write(main.join("private_dir/a.rs"), "fn a() {}").unwrap();
+        fs::write(main.join("shared_dir/b.rs"), "fn b() {}").unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&main, &["init", "-q"]);
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-qm", "init"]);
+        git(&main, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        // Write a private worktree-only info/exclude AND a shared commondir info/exclude.
+        let dot_git_raw = fs::read_to_string(linked.join(".git")).unwrap();
+        let private_gitdir = PathBuf::from(
+            dot_git_raw
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("gitdir: ")
+                .unwrap(),
+        );
+        fs::create_dir_all(private_gitdir.join("info")).unwrap();
+        fs::write(private_gitdir.join("info/exclude"), "private_dir/\n").unwrap();
+        fs::write(main.join(".git/info/exclude"), "shared_dir/\n").unwrap();
+
+        let root_wt = walk_files_bounded(&linked, &linked, 100, None);
+        let explicit_private = walk_files_bounded(&linked, &linked.join("private_dir"), 100, None);
+        let explicit_shared = walk_files_bounded(&linked, &linked.join("shared_dir"), 100, None);
+        assert_eq!(root_wt.files, vec!["private_dir/a.rs".to_string()]);
+        assert_eq!(
+            explicit_private.files,
+            vec!["private_dir/a.rs".to_string()],
+            "explicit start must match WalkBuilder and ignore private worktree exclude"
+        );
+        assert!(
+            explicit_shared.files.is_empty(),
+            "explicit start must match WalkBuilder and honor shared commondir exclude"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_utf8_ignore_file_and_symlinked_or_relative_gitdir_match_walker() {
+        // 1. Invalid UTF-8 in .ignore must surface as a walk error on both root and explicit starts.
+        let utf8_dir = tempdir().unwrap();
+        let utf8_root = utf8_dir.path();
+        fs::create_dir_all(utf8_root.join(".hidden_routes")).unwrap();
+        fs::write(utf8_root.join(".hidden_routes/server.js"), "// route").unwrap();
+        fs::write(utf8_root.join(".ignore"), b"\xff\xfe\n").unwrap();
+
+        let root_utf8 = walk_files_bounded(utf8_root, utf8_root, 100, None);
+        assert!(
+            !root_utf8.errors.is_empty(),
+            "invalid UTF-8 .ignore must record a walk error"
+        );
+        let explicit_utf8 =
+            walk_files_bounded(utf8_root, &utf8_root.join(".hidden_routes"), 100, None);
+        assert!(
+            !explicit_utf8.errors.is_empty(),
+            "explicit start under invalid UTF-8 .ignore must record an error"
+        );
+
+        // 2. Symlinked .gitignore and .ignore files must apply identically on root & explicit starts.
+        let sym_dir = tempdir().unwrap();
+        let sym_root = sym_dir.path();
+        let rules = tempdir().unwrap();
+        fs::write(rules.path().join("gi_rules"), "blocked_gi/\n").unwrap();
+        fs::write(rules.path().join("ig_rules"), "blocked_ig/\n").unwrap();
+        symlink(rules.path().join("gi_rules"), sym_root.join(".gitignore")).unwrap();
+        symlink(rules.path().join("ig_rules"), sym_root.join(".ignore")).unwrap();
+        fs::create_dir_all(sym_root.join("blocked_gi/sub")).unwrap();
+        fs::write(sym_root.join("blocked_gi/sub/a.rs"), "fn a() {}").unwrap();
+        fs::create_dir_all(sym_root.join("blocked_ig/sub")).unwrap();
+        fs::write(sym_root.join("blocked_ig/sub/b.rs"), "fn b() {}").unwrap();
+        fs::create_dir_all(sym_root.join("kept")).unwrap();
+        fs::write(sym_root.join("kept/c.rs"), "fn c() {}").unwrap();
+
+        let root_sym = walk_files_bounded(sym_root, sym_root, 100, None);
+        assert_eq!(root_sym.files, vec!["kept/c.rs".to_string()]);
+        assert!(
+            walk_files_bounded(sym_root, &sym_root.join("blocked_gi/sub"), 100, None)
+                .files
+                .is_empty(),
+            "explicit start must honor symlinked .gitignore identically to WalkBuilder"
+        );
+        assert!(
+            walk_files_bounded(sym_root, &sym_root.join("blocked_ig/sub"), 100, None)
+                .files
+                .is_empty(),
+            "explicit start must honor symlinked .ignore identically to WalkBuilder"
+        );
+
+        // 3. Linked worktree with relative `gitdir:` must match WalkBuilder identically.
+        let rel_dir = tempdir().unwrap();
+        let main = rel_dir.path().join("main");
+        let linked = rel_dir.path().join("linked");
+        fs::create_dir_all(main.join(".git/info")).unwrap();
+        fs::create_dir_all(main.join(".git/worktrees/linked")).unwrap();
+        fs::write(main.join(".git/worktrees/linked/commondir"), "../..\n").unwrap();
+        fs::write(main.join(".git/info/exclude"), "sub/\n").unwrap();
+        fs::create_dir_all(linked.join("sub")).unwrap();
+        fs::write(
+            linked.join(".git"),
+            "gitdir: ../main/.git/worktrees/linked\n",
+        )
+        .unwrap();
+        fs::write(linked.join("sub/a.rs"), "fn a() {}").unwrap();
+
+        let root_rel = walk_files_bounded(&linked, &linked, 100, None);
+        let explicit_rel = walk_files_bounded(&linked, &linked.join("sub"), 100, None);
+        assert_eq!(
+            explicit_rel.files, root_rel.files,
+            "relative worktree gitdir must agree between root walk and explicit subtree start"
+        );
+    }
+
+    #[test]
+    fn root_walk_validates_inherited_ancestor_ignore_files() {
+        let outer = tempdir().unwrap();
+        let root = outer.path().join("repo");
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        fs::write(root.join(".hidden/a.rs"), "fn a() {}").unwrap();
+        fs::write(outer.path().join(".ignore"), b"\xff\xfe\n").unwrap();
+
+        let walked = walk_files_bounded(&root, &root, 100, None);
+        assert!(
+            !walked.errors.is_empty(),
+            "root walk must surface invalid UTF-8 in inherited parent .ignore"
+        );
+        let listed = list_dir_children_outcome(&root, &root, None, false, &|_| true);
+        assert!(
+            !listed.errors.is_empty(),
+            "root dir listing must surface invalid UTF-8 in inherited parent .ignore"
+        );
+    }
+
+    #[test]
+    fn commondir_preserves_trailing_space_matching_walker() {
+        let dir = tempdir().unwrap();
+        let shared_common = dir.path().join("common ");
+        let worktree_git = dir.path().join("wt_git");
+        let linked = dir.path().join("linked");
+        fs::create_dir_all(shared_common.join("info")).unwrap();
+        fs::write(shared_common.join("info/exclude"), "blocked/\n").unwrap();
+        fs::create_dir_all(&worktree_git).unwrap();
+        fs::write(
+            worktree_git.join("commondir"),
+            format!("{}\n", shared_common.display()),
+        )
+        .unwrap();
+        fs::create_dir_all(linked.join("blocked")).unwrap();
+        fs::write(linked.join("blocked/secret.rs"), "fn s() {}").unwrap();
+        fs::create_dir_all(linked.join("kept")).unwrap();
+        fs::write(linked.join("kept/ok.rs"), "fn ok() {}").unwrap();
+        fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", worktree_git.display()),
+        )
+        .unwrap();
+
+        let root_walk = walk_files_bounded(&linked, &linked, 100, None);
+        assert!(root_walk.errors.is_empty(), "{:?}", root_walk.errors);
+        assert_eq!(root_walk.files, vec!["kept/ok.rs".to_string()]);
+
+        let explicit_blocked = walk_files_bounded(&linked, &linked.join("blocked"), 100, None);
+        assert!(
+            explicit_blocked.errors.is_empty(),
+            "{:?}",
+            explicit_blocked.errors
+        );
+        assert!(
+            explicit_blocked.files.is_empty(),
+            "explicit subtree start must preserve trailing space in commondir to match root walk: {:?}",
+            explicit_blocked.files
+        );
+    }
+
+    #[test]
+    fn walk_files_bounded_matching_caps_only_matching_candidates_and_keeps_errors() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..20 {
+            fs::write(root.join(format!("note_{i:02}.txt")), "text").unwrap();
+        }
+        fs::write(root.join("app.py"), "print('hi')\n").unwrap();
+
+        let py_only = walk_files_bounded_matching(root, root, 5, None, |r| r.ends_with(".py"));
+        assert!(!py_only.truncated, "non-.py files must not trigger .py cap");
+        assert!(py_only.errors.is_empty(), "{:?}", py_only.errors);
+        assert_eq!(py_only.files, vec!["app.py".to_string()]);
+
+        let txt_capped = walk_files_bounded_matching(root, root, 5, None, |r| r.ends_with(".txt"));
+        assert!(
+            txt_capped.truncated,
+            "matching candidates exceeding cap must still report truncated"
+        );
+        assert_eq!(txt_capped.files.len(), 5);
+
+        // Traversal/ignore errors still surface even when no files exceed the cap.
+        fs::create_dir_all(root.join("bad")).unwrap();
+        fs::write(root.join("bad/.ignore"), b"\xff\xfe\n").unwrap();
+        let with_err = walk_files_bounded_matching(root, root, 5, None, |r| r.ends_with(".py"));
+        assert!(!with_err.truncated);
+        assert!(
+            !with_err.errors.is_empty(),
+            "filtered bounded walk must still surface ignore/traversal errors"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignored_unreadable_ancestor_prunes_cleanly_while_eligible_unreadable_surfaces_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join(".gitignore"), "/private/\n").unwrap();
+        let private_dir = root.join("private");
+        let open_dir = root.join("open_dir");
+        let searchable_unreadable = root.join("searchable_unreadable");
+        fs::create_dir_all(private_dir.join("nested")).unwrap();
+        fs::write(private_dir.join("nested/secret.rs"), "fn s() {}").unwrap();
+        fs::create_dir_all(open_dir.join("nested")).unwrap();
+        fs::write(open_dir.join("nested/visible.rs"), "fn v() {}").unwrap();
+        fs::create_dir_all(&searchable_unreadable).unwrap();
+
+        fs::set_permissions(&private_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        // Mode 0o111 allows stat/lookup of `.ignore`/`.gitignore` (yielding NotFound)
+        // while denying `read_dir`, isolating the directory-read PermissionDenied check.
+        fs::set_permissions(&searchable_unreadable, fs::Permissions::from_mode(0o111)).unwrap();
+
+        struct Restore(Vec<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+        let _guard = Restore(vec![
+            private_dir.clone(),
+            open_dir.clone(),
+            searchable_unreadable.clone(),
+        ]);
+
+        if fs::read_dir(&private_dir).is_ok() {
+            // Running with root/CAP_DAC_OVERRIDE bypasses restrictive directory permissions.
+            return;
+        }
+
+        let ignored_walk = walk_files_bounded(root, &private_dir.join("nested"), 100, None);
+        assert!(
+            ignored_walk.errors.is_empty(),
+            "gitignored unreadable ancestor must be pruned without error: {:?}",
+            ignored_walk.errors
+        );
+        assert!(ignored_walk.files.is_empty());
+
+        let ignored_list =
+            list_dir_children_outcome(root, &private_dir.join("nested"), None, false, &|_| true);
+        assert!(
+            ignored_list.errors.is_empty(),
+            "listing under gitignored unreadable ancestor must prune cleanly: {:?}",
+            ignored_list.errors
+        );
+        assert!(ignored_list.files.is_empty());
+
+        let ctx = MapperContext::for_root(root);
+        fs::create_dir_all(root.join("ok_dir")).unwrap();
+        assert!(ctx.is_eligible_dir(&root.join("ok_dir")));
+        assert!(
+            ctx.take_walk_issues().is_empty(),
+            "unrelated eligible sibling must not inherit unreadable sibling errors"
+        );
+
+        assert!(!ctx.is_eligible_dir(&private_dir));
+        assert!(!ctx.is_eligible_dir(&private_dir.join("nested")));
+        assert!(
+            ctx.take_walk_issues().is_empty(),
+            "direct and nested eligibility checks on gitignored unreadable dir must not record errors"
+        );
+
+        let eligible_walk = walk_files_bounded(root, &open_dir.join("nested"), 100, None);
+        assert!(
+            !eligible_walk.errors.is_empty(),
+            "eligible unreadable ancestor must surface PermissionDenied on subtree walk"
+        );
+
+        let eligible_list =
+            list_dir_children_outcome(root, &open_dir.join("nested"), None, false, &|_| true);
+        assert!(
+            !eligible_list.errors.is_empty(),
+            "eligible unreadable ancestor must surface PermissionDenied on subtree listing"
+        );
+
+        assert!(!ctx.is_eligible_dir(&searchable_unreadable));
+        let direct_issues = ctx.take_walk_issues();
+        assert!(
+            direct_issues
+                .iter()
+                .any(|e| e.contains("cannot read `searchable_unreadable`")),
+            "direct eligibility check on 0o111 searchable-unreadable dir must report read_dir PermissionDenied: {direct_issues:?}"
+        );
+
+        assert!(ctx.is_eligible_dir(&root.join("ok_dir")));
+        assert!(
+            ctx.take_walk_issues().is_empty(),
+            "re-checking ok_dir must not replay searchable_unreadable errors"
+        );
+
+        assert!(!ctx.is_eligible_dir(&open_dir.join("nested")));
+        assert!(
+            !ctx.take_walk_issues().is_empty(),
+            "eligibility check under eligible unreadable ancestor must record PermissionDenied"
+        );
+    }
+
+    #[test]
+    fn admitted_child_malformed_gitignore_surfaces_parse_error_on_direct_eligibility() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("routes")).unwrap();
+        fs::write(root.join("routes/.gitignore"), "[z-a]\n").unwrap();
+        fs::write(root.join("routes/web.php"), "<?php\n").unwrap();
+        fs::create_dir_all(root.join("app")).unwrap();
+
+        let ctx = MapperContext::for_root(root);
+        assert!(
+            ctx.is_eligible_dir(&root.join("app")),
+            "healthy sibling must remain eligible"
+        );
+        assert!(
+            ctx.take_walk_issues().is_empty(),
+            "healthy sibling must not inherit routes/.gitignore parse error"
+        );
+
+        assert!(
+            !ctx.is_eligible_dir(&root.join("routes")),
+            "malformed routes/.gitignore must reject direct eligibility"
+        );
+        let issues = ctx.take_walk_issues();
+        assert!(
+            !issues.is_empty(),
+            "malformed routes/.gitignore must record a parse error"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_replacement_after_parent_snapshot_is_rejected_without_reading_target() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let outside = tempdir().unwrap();
+        // Put invalid UTF-8 .ignore in external dir so following the symlink would leak an error.
+        fs::write(outside.path().join(".ignore"), b"\xff\xfe\n").unwrap();
+        fs::create_dir_all(outside.path().join("leaf")).unwrap();
+        fs::write(outside.path().join("leaf/.ignore"), b"\xff\xfe\n").unwrap();
+
+        fs::create_dir_all(root.join("packages/pkg")).unwrap();
+        fs::create_dir_all(root.join("packages/warm_pkg")).unwrap();
+        fs::create_dir_all(root.join("packages/nested/leaf")).unwrap();
+        let ctx = MapperContext::for_root(root);
+        let listed = ctx.list_dir_subdirs(&root.join("packages"));
+        assert_eq!(
+            listed,
+            vec![
+                "packages/nested".to_string(),
+                "packages/pkg".to_string(),
+                "packages/warm_pkg".to_string(),
+            ]
+        );
+
+        // Case 1: parent snapshot warm, child self-check cold.
+        fs::remove_dir(root.join("packages/pkg")).unwrap();
+        symlink(outside.path(), root.join("packages/pkg")).unwrap();
+        assert!(
+            !ctx.is_eligible_dir(&root.join("packages/pkg")),
+            "post-snapshot symlink replacement must be rejected"
+        );
+        assert!(
+            ctx.take_walk_issues().is_empty(),
+            "rejected symlink replacement must not read external target or record errors"
+        );
+
+        // Case 2: child eligibility cache warm before child is replaced by a symlink.
+        assert!(
+            ctx.is_eligible_dir(&root.join("packages/warm_pkg")),
+            "real directory must initially pass eligibility"
+        );
+        assert!(ctx.take_walk_issues().is_empty());
+        fs::remove_dir(root.join("packages/warm_pkg")).unwrap();
+        symlink(outside.path(), root.join("packages/warm_pkg")).unwrap();
+        assert!(
+            !ctx.is_eligible_dir(&root.join("packages/warm_pkg")),
+            "cached eligible child replaced by symlink must be rejected on recheck"
+        );
+        assert!(
+            ctx.take_walk_issues().is_empty(),
+            "rechecking symlink-replaced child must not record errors"
+        );
+
+        // Case 3: child eligibility cache warm before an ancestor component is replaced by a symlink.
+        assert!(
+            ctx.is_eligible_dir(&root.join("packages/nested/leaf")),
+            "real nested directory must initially pass eligibility"
+        );
+        assert!(ctx.take_walk_issues().is_empty());
+        fs::remove_dir_all(root.join("packages/nested")).unwrap();
+        symlink(outside.path(), root.join("packages/nested")).unwrap();
+        assert!(
+            !ctx.is_eligible_dir(&root.join("packages/nested/leaf")),
+            "cached eligible child under symlink-replaced ancestor must be rejected on recheck"
+        );
+        assert!(
+            ctx.take_walk_issues().is_empty(),
+            "rechecking child under symlink-replaced ancestor must not record errors"
+        );
+    }
+
+    #[test]
+    fn sibling_dir_eligibility_checks_share_one_parent_traversal() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join(".gitignore"), "packages/ignored_pkg/\n").unwrap();
+        for i in 0..200 {
+            fs::create_dir_all(root.join(format!("packages/pkg_{i:03}"))).unwrap();
+        }
+        fs::create_dir_all(root.join("packages/ignored_pkg")).unwrap();
+
+        let ctx = MapperContext::for_root(root);
+        let listed = ctx.list_dir_subdirs(&root.join("packages"));
+        assert_eq!(listed.len(), 200);
+        assert_eq!(
+            ctx.dir_snapshot_loads(),
+            1,
+            "listing packages/ must perform exactly 1 parent traversal"
+        );
+        for i in 0..200 {
+            assert!(ctx.is_eligible_dir(&root.join(format!("packages/pkg_{i:03}"))));
+        }
+        assert!(!ctx.is_eligible_dir(&root.join("packages/ignored_pkg")));
+        assert!(!ctx.is_eligible_dir(&root.join("packages/missing_pkg")));
+        assert_eq!(
+            ctx.dir_snapshot_loads(),
+            1,
+            "all 202 sibling eligibility checks under packages/ must hit the single cached parent snapshot"
+        );
     }
 }

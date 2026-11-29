@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use crate::mappers::shared::{
     AUTH_SENSITIVE_TAG, CommentSyntax, SOURCE_FILE_CAP, StringMode, collect_source_files,
-    is_safe_dir, is_safe_file, list_dir_files, list_dir_subdirs, read_to_string_bounded, rel_path,
-    route_is_auth_sensitive, strip_comments, walk_files,
+    is_safe_dir, is_safe_file, normalize_config_rel_path, rel_path, route_is_auth_sensitive,
+    strip_comments,
 };
 use crate::mappers::types::{FeatureMapper, FeatureSeed, MapperContext, SeedFile, SeedTest};
 
@@ -26,50 +26,52 @@ impl FeatureMapper for PhpMapper {
     fn map(&self, ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
         let root = ctx.root;
         let mut seeds: Vec<FeatureSeed> = Vec::new();
-        let composer = read_composer(root);
+        let composer = read_composer(ctx);
         if let Some(c) = &composer {
-            seeds.extend(composer_seeds(root, c));
+            seeds.extend(composer_seeds(ctx, c));
             seeds.extend(composer_script_seeds(c));
         }
         seeds.extend(php_src_extensions(ctx)?);
-        seeds.extend(php_extension_at_root(root)?);
-        let routes = parse_laravel_routes(root)?;
+        seeds.extend(php_extension_at_root(ctx)?);
+        let routes = parse_laravel_routes(ctx)?;
         seeds.extend(laravel_route_seeds(&routes));
         if is_laravel_project(root, composer.as_ref()) {
-            seeds.extend(laravel_project_seed(root, composer.as_ref())?);
-            seeds.extend(laravel_controllers(root, &routes)?);
-            seeds.extend(laravel_form_requests(root)?);
-            seeds.extend(laravel_artisan_commands(root)?);
-            seeds.extend(laravel_jobs(root)?);
-            seeds.extend(laravel_services(root)?);
-            seeds.extend(laravel_models(root)?);
-            seeds.extend(laravel_migrations(root)?);
-            seeds.extend(laravel_seeders(root)?);
-            seeds.extend(laravel_test_suites(root)?);
+            seeds.extend(laravel_project_seed(ctx, composer.as_ref())?);
+            seeds.extend(laravel_controllers(ctx, &routes)?);
+            seeds.extend(laravel_form_requests(ctx)?);
+            seeds.extend(laravel_artisan_commands(ctx)?);
+            seeds.extend(laravel_jobs(ctx)?);
+            seeds.extend(laravel_services(ctx)?);
+            seeds.extend(laravel_models(ctx)?);
+            seeds.extend(laravel_migrations(ctx)?);
+            seeds.extend(laravel_seeders(ctx)?);
+            seeds.extend(laravel_test_suites(ctx)?);
         }
-        // Filter centrally so framework helpers need no MapperContext.
         seeds.retain(|s| ctx.allowed(&s.entry_path));
         Ok(seeds)
     }
 }
 
-fn read_composer(root: &Path) -> Option<Value> {
-    let path = root.join("composer.json");
-    if !is_safe_file(root, &path) {
+fn read_composer(ctx: &MapperContext) -> Option<Value> {
+    let path = ctx.root.join("composer.json");
+    if !is_safe_file(ctx.root, &path) || !ctx.allowed("composer.json") {
         return None;
     }
-    let raw = read_to_string_bounded(&path).ok().flatten()?;
+    let raw = ctx.read_source_file(&path)?;
     serde_json::from_str(&raw).ok()
 }
 
-fn composer_seeds(root: &Path, composer: &Value) -> Vec<FeatureSeed> {
+fn composer_seeds(ctx: &MapperContext, composer: &Value) -> Vec<FeatureSeed> {
+    let root = ctx.root;
     let mut out = Vec::new();
     if let Some(bins) = composer.get("bin").and_then(|v| v.as_array()) {
         for b in bins {
             let Some(rel) = b.as_str() else { continue };
-            let entry = rel.trim_start_matches("./").to_string();
+            let Some(entry) = normalize_config_rel_path(rel) else {
+                continue;
+            };
             let abs = root.join(&entry);
-            if !is_safe_file(root, &abs) {
+            if !is_safe_file(root, &abs) || !ctx.allowed(&entry) {
                 continue;
             }
             let command = entry
@@ -117,9 +119,27 @@ fn composer_seeds(root: &Path, composer: &Value) -> Vec<FeatureSeed> {
                 if path.is_empty() {
                     continue;
                 }
-                let entry = path.trim_end_matches('/').to_string();
-                let abs = root.join(&entry);
-                if !is_safe_dir(root, &abs) {
+                let entry = match normalize_config_rel_path(&path) {
+                    Some(norm) => norm,
+                    None => {
+                        let slash_norm = path.replace('\\', "/");
+                        if !slash_norm.starts_with('/')
+                            && slash_norm
+                                .split('/')
+                                .all(|seg| seg.is_empty() || seg == ".")
+                        {
+                            ".".to_string()
+                        } else {
+                            continue;
+                        }
+                    }
+                };
+                let abs = if entry == "." {
+                    root.to_path_buf()
+                } else {
+                    root.join(&entry)
+                };
+                if !ctx.is_eligible_dir(&abs) {
                     continue;
                 }
                 out.push(FeatureSeed {
@@ -151,10 +171,7 @@ fn php_src_extensions(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
     let root = ctx.root;
     let mut out = Vec::new();
     let ext_dir = root.join("ext");
-    if !is_safe_dir(root, &ext_dir) {
-        return Ok(out);
-    }
-    for sub_rel in list_dir_subdirs(root, &ext_dir, None) {
+    for sub_rel in ctx.list_dir_subdirs(&ext_dir) {
         let p = root.join(&sub_rel);
         let has_m4 = is_safe_file(root, &p.join("config.m4"));
         let has_w32 = is_safe_file(root, &p.join("config.w32"));
@@ -170,7 +187,7 @@ fn php_src_extensions(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
         let ext_rel = rel_path(root, &p);
         let tests_dir = p.join("tests");
         let tests: Vec<SeedTest> = if is_safe_dir(root, &tests_dir) {
-            list_phpt_files(root, &tests_dir, 20)
+            list_phpt_files(ctx, &tests_dir, 20)
                 .into_iter()
                 .map(|path| SeedTest {
                     path,
@@ -225,12 +242,12 @@ struct PhpApiEntry {
 }
 
 fn php_extension_api_seeds(
-    root: &Path,
+    ctx: &MapperContext,
     dir: &Path,
     context_files: Vec<SeedFile>,
     test_prefixes: Vec<String>,
 ) -> Vec<FeatureSeed> {
-    php_extension_api_entries(root, dir)
+    php_extension_api_entries(ctx, dir)
         .into_iter()
         .map(|entry| FeatureSeed {
             summary: entry.summary,
@@ -250,19 +267,17 @@ fn php_extension_api_seeds(
         .collect()
 }
 
-fn php_extension_api_entries(root: &Path, dir: &Path) -> Vec<PhpApiEntry> {
+fn php_extension_api_entries(ctx: &MapperContext, dir: &Path) -> Vec<PhpApiEntry> {
     let mut out = Vec::new();
-    for source_path in php_extension_api_source_files(root, dir) {
-        out.extend(php_api_entries_in_file(root, &source_path));
+    for source_path in php_extension_api_source_files(ctx, dir) {
+        out.extend(php_api_entries_in_file(ctx, &source_path));
     }
     out
 }
 
-fn php_extension_api_source_files(root: &Path, dir: &Path) -> Vec<String> {
-    // The orchestrator filters excluded paths before persistence.
-    let ctx = MapperContext::for_root(root);
+fn php_extension_api_source_files(ctx: &MapperContext, dir: &Path) -> Vec<String> {
     collect_source_files(
-        &ctx,
+        ctx,
         &[dir.to_path_buf()],
         10_000,
         |rel| rel.ends_with(".c") || rel.ends_with(".cc") || rel.ends_with(".cpp"),
@@ -275,9 +290,9 @@ fn php_extension_api_source_files(root: &Path, dir: &Path) -> Vec<String> {
     )
 }
 
-fn php_api_entries_in_file(root: &Path, entry_path: &str) -> Vec<PhpApiEntry> {
-    let path = root.join(entry_path);
-    let Ok(Some(raw)) = read_to_string_bounded(&path) else {
+fn php_api_entries_in_file(ctx: &MapperContext, entry_path: &str) -> Vec<PhpApiEntry> {
+    let path = ctx.root.join(entry_path);
+    let Some(raw) = ctx.read_source_file(&path) else {
         return Vec::new();
     };
     let code = strip_c_comments_and_strings(&strip_if_zero_blocks(&raw));
@@ -513,8 +528,8 @@ fn push_seed_file(root: &Path, files: &mut Vec<SeedFile>, path: &str, reason: &s
     }
 }
 
-fn list_phpt_files(root: &Path, dir: &Path, max: usize) -> Vec<String> {
-    list_dir_files(root, dir, None, |rel| rel.ends_with(".phpt"))
+fn list_phpt_files(ctx: &MapperContext, dir: &Path, max: usize) -> Vec<String> {
+    ctx.list_dir_files(dir, |rel| rel.ends_with(".phpt"))
         .into_iter()
         .take(max)
         .collect()
@@ -523,13 +538,14 @@ fn list_phpt_files(root: &Path, dir: &Path, max: usize) -> Vec<String> {
 /// Require `config.m4`/`config.w32` and `php_<name>.h` to distinguish extensions
 /// from generic autotools projects. Emit an extension seed plus component seeds
 /// for `<name>_<part>.{c,cpp,cc}`, with matching headers attached.
-fn php_extension_at_root(root: &Path) -> Result<Vec<FeatureSeed>> {
+fn php_extension_at_root(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
+    let root = ctx.root;
     let has_config_m4 = is_safe_file(root, &root.join("config.m4"));
     let has_config_w32 = is_safe_file(root, &root.join("config.w32"));
     if !has_config_m4 && !has_config_w32 {
         return Ok(Vec::new());
     }
-    let Some(ext_name) = detect_root_extension_name(root) else {
+    let Some(ext_name) = detect_root_extension_name(ctx) else {
         return Ok(Vec::new());
     };
     let entry_config = if has_config_m4 {
@@ -599,7 +615,7 @@ fn php_extension_at_root(root: &Path) -> Result<Vec<FeatureSeed>> {
     });
     let api_context = root_php_extension_api_context(root, &ext_name, entry_config, &header_path);
     seeds.extend(php_extension_api_seeds(
-        root,
+        ctx,
         root,
         api_context,
         vec!["tests".to_string()],
@@ -607,7 +623,7 @@ fn php_extension_at_root(root: &Path) -> Result<Vec<FeatureSeed>> {
 
     let prefix = format!("{ext_name}_");
     let mut module_files: Vec<(String, String)> = Vec::new(); // (filename, stem)
-    for fname in list_dir_files(root, root, None, |rel| rel.starts_with(&prefix)) {
+    for fname in ctx.list_dir_files(root, |rel| rel.starts_with(&prefix)) {
         let Some(stem) = fname
             .strip_suffix(".cpp")
             .or_else(|| fname.strip_suffix(".cc"))
@@ -674,20 +690,22 @@ fn php_extension_at_root(root: &Path) -> Result<Vec<FeatureSeed>> {
 /// header. Preference order: a header matching the directory name (the
 /// dominant convention), then the first `php_*.h` in alphabetical order.
 /// Skips generated `_arginfo.h` / `_internal.h` headers.
-fn detect_root_extension_name(root: &Path) -> Option<String> {
+fn detect_root_extension_name(ctx: &MapperContext) -> Option<String> {
+    let root = ctx.root;
     let dir_name = root
         .file_name()
         .and_then(|s| s.to_str())
         .map(|s| s.trim_start_matches("php_").to_string())
         .unwrap_or_default();
     if !dir_name.is_empty() {
-        let cand = root.join(format!("php_{dir_name}.h"));
-        if is_safe_file(root, &cand) {
+        let rel = format!("php_{dir_name}.h");
+        let cand = root.join(&rel);
+        if is_safe_file(root, &cand) && ctx.allowed(&rel) {
             return Some(dir_name);
         }
     }
     let mut candidates: Vec<String> = Vec::new();
-    for fname in list_dir_files(root, root, None, |rel| {
+    for fname in ctx.list_dir_files(root, |rel| {
         rel.starts_with("php_")
             && rel.ends_with(".h")
             && !rel.contains("_arginfo")
@@ -791,10 +809,15 @@ fn laravel_auth_method(verb: &str, registration: &str, verb_offset: usize) -> St
     }
 }
 
-fn parse_laravel_routes(root: &Path) -> Result<Vec<LaravelRoute>> {
+fn parse_laravel_routes(ctx: &MapperContext) -> Result<Vec<LaravelRoute>> {
+    let root = ctx.root;
     let mut out = Vec::new();
     let routes_dir = root.join("routes");
-    if !is_safe_dir(root, &routes_dir) {
+    if !ctx.is_eligible_dir(&routes_dir) {
+        return Ok(out);
+    }
+    if let Err(err) = std::fs::read_dir(&routes_dir) {
+        ctx.record_walk_error(format!("cannot read `routes`: {err}"));
         return Ok(out);
     }
     // Capture fluent calls before the verb so each registration inherits its prefixes.
@@ -815,15 +838,36 @@ fn parse_laravel_routes(root: &Path) -> Result<Vec<LaravelRoute>> {
         r#"(?ms)Route::((?:[A-Za-z_]\w*\s*\((?:[^;{}'"]|'[^']*'|"[^"]*")*?\)\s*->\s*)*)group\s*\(\s*(?:(\[(?:[^\[\]]|\[[^\]]*\])*\])\s*,\s*)?(?:function\s*\([^)]*\)(?:\s*use\s*\([^)]*\))?|fn\s*\([^)]*\))\s*\{"#,
     )?;
     for file in ["web.php", "api.php", "console.php", "channels.php"] {
+        let rel = format!("routes/{file}");
+        if !ctx.allowed(&rel) {
+            continue;
+        }
         let path = routes_dir.join(file);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => {
+                ctx.record_walk_error(format!("cannot inspect `routes/{file}`: {err}"));
+                continue;
+            }
+        }
         if !is_safe_file(root, &path) {
             continue;
         }
         let rel = rel_path(root, &path);
-        let raw = read_to_string_bounded(&path)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        if !ctx.allowed(&rel) {
+            continue;
+        }
+        let Some(raw) = ctx.read_source_file(&path) else {
+            continue;
+        };
         // Comments must not create routes; preserve literal paths and match offsets.
         let scanned = strip_php_comments_preserving_strings(&raw);
         let imports = parse_php_use_imports(&raw);
@@ -1194,8 +1238,8 @@ fn route_uri_with_prefixes(prefixes: &[String], uri: &str) -> String {
 
 /// Link route files to handler methods using the parser's Namespace\Class\method
 /// naming convention. Closures and unresolved class/action pairs emit no edge.
-pub(crate) fn laravel_route_handler_refs(root: &Path) -> Result<Vec<Reference>> {
-    let routes = parse_laravel_routes(root)?;
+pub(crate) fn laravel_route_handler_refs(ctx: &MapperContext) -> Result<Vec<Reference>> {
+    let routes = parse_laravel_routes(ctx)?;
     let mut refs = Vec::new();
     for r in &routes {
         let (Some(class), Some(action)) = (&r.controller_class, &r.action) else {
@@ -1274,19 +1318,17 @@ fn is_laravel_project(root: &Path, composer: Option<&Value>) -> bool {
 }
 
 /// Map controllers to the routes that target them.
-fn laravel_controllers(root: &Path, routes: &[LaravelRoute]) -> Result<Vec<FeatureSeed>> {
+fn laravel_controllers(ctx: &MapperContext, routes: &[LaravelRoute]) -> Result<Vec<FeatureSeed>> {
+    let root = ctx.root;
     let controllers_dir = root.join("app/Http/Controllers");
     if !is_safe_dir(root, &controllers_dir) {
         return Ok(Vec::new());
     }
-    let files = walk_php_files(root, &controllers_dir, 500);
+    let files = walk_php_files(ctx, &controllers_dir, 500);
     let mut out = Vec::with_capacity(files.len());
     for rel in files {
         let abs = root.join(&rel);
-        let raw = read_to_string_bounded(&abs)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let raw = ctx.read_source_file(&abs).unwrap_or_default();
         let class_short = rel
             .rsplit('/')
             .next()
@@ -1362,12 +1404,13 @@ fn laravel_controllers(root: &Path, routes: &[LaravelRoute]) -> Result<Vec<Featu
     Ok(out)
 }
 
-fn laravel_form_requests(root: &Path) -> Result<Vec<FeatureSeed>> {
+fn laravel_form_requests(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
+    let root = ctx.root;
     let requests_dir = root.join("app/Http/Requests");
     if !is_safe_dir(root, &requests_dir) {
         return Ok(Vec::new());
     }
-    let files = walk_php_files(root, &requests_dir, 500);
+    let files = walk_php_files(ctx, &requests_dir, 500);
     let mut out = Vec::with_capacity(files.len());
     for rel in files {
         let class_short = rel
@@ -1403,21 +1446,19 @@ fn laravel_form_requests(root: &Path) -> Result<Vec<FeatureSeed>> {
 }
 
 /// Use the literal Artisan signature's command name, falling back to the class name.
-fn laravel_artisan_commands(root: &Path) -> Result<Vec<FeatureSeed>> {
+fn laravel_artisan_commands(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
+    let root = ctx.root;
     let commands_dir = root.join("app/Console/Commands");
     if !is_safe_dir(root, &commands_dir) {
         return Ok(Vec::new());
     }
     let signature_re =
         Regex::new(r#"\$signature\s*=\s*['"]([^'"\s{]+)"#).expect("signature regex must compile");
-    let files = walk_php_files(root, &commands_dir, 500);
+    let files = walk_php_files(ctx, &commands_dir, 500);
     let mut out = Vec::with_capacity(files.len());
     for rel in files {
         let abs = root.join(&rel);
-        let raw = read_to_string_bounded(&abs)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let raw = ctx.read_source_file(&abs).unwrap_or_default();
         let class_short = rel
             .rsplit('/')
             .next()
@@ -1529,7 +1570,8 @@ fn composer_script_seeds(composer: &Value) -> Vec<FeatureSeed> {
 }
 
 /// Give shared Laravel metadata a project-level owner alongside narrower features.
-fn laravel_project_seed(root: &Path, composer: Option<&Value>) -> Result<Vec<FeatureSeed>> {
+fn laravel_project_seed(ctx: &MapperContext, composer: Option<&Value>) -> Result<Vec<FeatureSeed>> {
+    let root = ctx.root;
     let mut owned: Vec<SeedFile> = Vec::new();
     for (name, reason) in [
         ("composer.json", "Laravel project metadata"),
@@ -1537,7 +1579,7 @@ fn laravel_project_seed(root: &Path, composer: Option<&Value>) -> Result<Vec<Fea
         ("artisan", "Artisan entrypoint"),
         ("bootstrap/app.php", "application bootstrap"),
     ] {
-        if is_safe_file(root, &root.join(name)) {
+        if is_safe_file(root, &root.join(name)) && ctx.allowed(name) {
             owned.push(SeedFile {
                 path: name.to_string(),
                 reason: reason.to_string(),
@@ -1604,7 +1646,7 @@ fn laravel_project_seed(root: &Path, composer: Option<&Value>) -> Result<Vec<Fea
 }
 
 fn laravel_class_dir_seeds(
-    root: &Path,
+    ctx: &MapperContext,
     dir: &str,
     source: &'static str,
     kind: FeatureKind,
@@ -1612,11 +1654,12 @@ fn laravel_class_dir_seeds(
     summary_prefix: &str,
     tags: &[&str],
 ) -> Result<Vec<FeatureSeed>> {
+    let root = ctx.root;
     let base = root.join(dir);
     if !is_safe_dir(root, &base) {
         return Ok(Vec::new());
     }
-    let files = walk_php_files(root, &base, 1000);
+    let files = walk_php_files(ctx, &base, 1000);
     let mut out = Vec::with_capacity(files.len());
     for rel in files {
         let class_short = rel
@@ -1646,9 +1689,9 @@ fn laravel_class_dir_seeds(
     Ok(out)
 }
 
-fn laravel_jobs(root: &Path) -> Result<Vec<FeatureSeed>> {
+fn laravel_jobs(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
     laravel_class_dir_seeds(
-        root,
+        ctx,
         "app/Jobs",
         "laravel-job",
         FeatureKind::Job,
@@ -1658,9 +1701,9 @@ fn laravel_jobs(root: &Path) -> Result<Vec<FeatureSeed>> {
     )
 }
 
-fn laravel_services(root: &Path) -> Result<Vec<FeatureSeed>> {
+fn laravel_services(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
     laravel_class_dir_seeds(
-        root,
+        ctx,
         "app/Services",
         "laravel-service",
         FeatureKind::Service,
@@ -1670,9 +1713,9 @@ fn laravel_services(root: &Path) -> Result<Vec<FeatureSeed>> {
     )
 }
 
-fn laravel_models(root: &Path) -> Result<Vec<FeatureSeed>> {
+fn laravel_models(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
     laravel_class_dir_seeds(
-        root,
+        ctx,
         "app/Models",
         "laravel-model",
         FeatureKind::Service,
@@ -1683,9 +1726,9 @@ fn laravel_models(root: &Path) -> Result<Vec<FeatureSeed>> {
 }
 
 /// Group migrations into one configuration feature rather than one per file.
-fn laravel_migrations(root: &Path) -> Result<Vec<FeatureSeed>> {
+fn laravel_migrations(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
     laravel_grouped_dir_seed(
-        root,
+        ctx,
         "database/migrations",
         "laravel-migration",
         "Laravel migrations",
@@ -1700,9 +1743,9 @@ fn laravel_migrations(root: &Path) -> Result<Vec<FeatureSeed>> {
     )
 }
 
-fn laravel_seeders(root: &Path) -> Result<Vec<FeatureSeed>> {
+fn laravel_seeders(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
     laravel_grouped_dir_seed(
-        root,
+        ctx,
         "database/seeders",
         "laravel-seeder",
         "Laravel seeders",
@@ -1712,18 +1755,19 @@ fn laravel_seeders(root: &Path) -> Result<Vec<FeatureSeed>> {
 }
 
 fn laravel_grouped_dir_seed(
-    root: &Path,
+    ctx: &MapperContext,
     dir: &str,
     source: &'static str,
     title: &str,
     file_reason: &str,
     tags: &[&str],
 ) -> Result<Vec<FeatureSeed>> {
+    let root = ctx.root;
     let base = root.join(dir);
     if !is_safe_dir(root, &base) {
         return Ok(Vec::new());
     }
-    let files = walk_php_files(root, &base, 500);
+    let files = walk_php_files(ctx, &base, 500);
     if files.is_empty() {
         return Ok(Vec::new());
     }
@@ -1750,7 +1794,8 @@ fn laravel_grouped_dir_seed(
     }])
 }
 
-fn laravel_test_suites(root: &Path) -> Result<Vec<FeatureSeed>> {
+fn laravel_test_suites(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
+    let root = ctx.root;
     let mut out = Vec::new();
     for suite in ["Unit", "Feature", "Integration", "Browser"] {
         let rel = format!("tests/{suite}");
@@ -1758,7 +1803,7 @@ fn laravel_test_suites(root: &Path) -> Result<Vec<FeatureSeed>> {
         if !is_safe_dir(root, &base) {
             continue;
         }
-        let files = walk_php_files(root, &base, 500);
+        let files = walk_php_files(ctx, &base, 500);
         if files.is_empty() {
             continue;
         }
@@ -1803,15 +1848,19 @@ fn php_declared_class_fqcn(source: &str) -> Option<String> {
     Some(format!("{ns}\\{class}"))
 }
 
-fn walk_php_files(root: &Path, dir: &Path, max: usize) -> Vec<String> {
+fn walk_php_files(ctx: &MapperContext, dir: &Path, max: usize) -> Vec<String> {
     // Raw-walk cap: `max` counts .php files, but walk_files caps total
     // entries walked. 20x headroom covers directories where .php files are
     // a minority without unbounding the walk.
-    let mut out: Vec<String> = walk_files(root, dir, max.saturating_mul(20), None)
+    let mut out: Vec<String> = ctx
+        .walk_files(dir, max.saturating_mul(20))
         .into_iter()
         .filter(|rel| rel.ends_with(".php"))
         .collect();
-    out.truncate(max);
+    if out.len() > max {
+        ctx.record_truncation(dir, max);
+        out.truncate(max);
+    }
     out
 }
 
@@ -1928,7 +1977,7 @@ mod tests {
              Route::match(['GET', $method], '/mixed', fn () => null);\n\
              Route::match(['get', \"head\",], '/lower', fn () => null);\n",
         );
-        let routes = parse_laravel_routes(dir.path()).unwrap();
+        let routes = parse_laravel_routes(&MapperContext::for_root(dir.path())).unwrap();
         assert_eq!(routes[0].verb, "MATCH", "the route identity keeps its verb");
         assert_eq!(routes[1].verb, "MATCH");
         assert_eq!(routes[0].auth_method, "GET");
@@ -3025,6 +3074,104 @@ Route::get('/users', [Users::class, 'index']);
             ctrl.summary.contains("1 routes"),
             "UserController didn't get its alias-resolved route: {}",
             ctrl.summary
+        );
+    }
+
+    #[test]
+    fn composer_psr4_dot_slash_path_normalizes_and_respects_directory_exclude() {
+        use codesage_parser::discover::build_exclude_set;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "composer.json",
+            r#"{"name":"acme/lib","autoload":{"psr-4":{"App\\":"./foo/","Keep\\":"./bar//"}}}"#,
+        );
+        write(
+            root,
+            "foo/Hidden.php",
+            "<?php namespace App; class Hidden {}",
+        );
+        write(
+            root,
+            "bar/Visible.php",
+            "<?php namespace Keep; class Visible {}",
+        );
+
+        let excludes = build_exclude_set(&["foo".to_string()]).unwrap();
+        let seeds = PhpMapper
+            .map(&MapperContext::with_excludes(root, Some(&excludes)))
+            .unwrap();
+        let psr4: Vec<&str> = seeds
+            .iter()
+            .filter(|s| s.source == "composer-psr4")
+            .map(|s| s.entry_path.as_str())
+            .collect();
+        assert_eq!(
+            psr4,
+            vec!["bar"],
+            "./foo/ must be excluded by `foo` and ./bar// must normalize to `bar`: {psr4:?}"
+        );
+    }
+
+    #[test]
+    fn composer_psr4_root_dot_anchors_are_preserved() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "composer.json",
+            r#"{"name":"acme/lib","autoload":{"psr-4":{"RootDot\\":".","RootDotSlash\\":"./"}}}"#,
+        );
+        let seeds = PhpMapper.map(&MapperContext::for_root(root)).unwrap();
+        let psr4: Vec<(&str, &str)> = seeds
+            .iter()
+            .filter(|s| s.source == "composer-psr4")
+            .map(|s| {
+                (
+                    s.entry_symbol.as_deref().unwrap_or(""),
+                    s.entry_path.as_str(),
+                )
+            })
+            .collect();
+        assert!(
+            psr4.contains(&("RootDot", ".")),
+            "`.` PSR-4 root must remain anchored at `.`: {psr4:?}"
+        );
+        assert!(
+            psr4.contains(&("RootDotSlash", ".")),
+            "`./` PSR-4 root must remain anchored at `.`: {psr4:?}"
+        );
+    }
+
+    #[test]
+    fn composer_psr4_preserves_literal_leading_space_directory() {
+        use codesage_parser::discover::build_exclude_set;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(" foo")).unwrap();
+        write(root, " foo/Bar.php", "<?php namespace App; class Bar {}\n");
+        write(
+            root,
+            "composer.json",
+            r#"{"name":"acme/lib","autoload":{"psr-4":{"App\\":" foo/"}}}"#,
+        );
+
+        let excludes = build_exclude_set(&["foo/".to_string()]).unwrap();
+        let seeds = PhpMapper
+            .map(&MapperContext::with_excludes(root, Some(&excludes)))
+            .unwrap();
+        let psr4: Vec<&str> = seeds
+            .iter()
+            .filter(|s| s.source == "composer-psr4")
+            .map(|s| s.entry_path.as_str())
+            .collect();
+        assert_eq!(
+            psr4,
+            vec![" foo"],
+            "PSR-4 path ` foo/` must stay distinct from excluded `foo/`: {psr4:?}"
         );
     }
 }

@@ -21,9 +21,7 @@ use anyhow::Result;
 use codesage_protocol::{FeatureKind, Language};
 use regex::Regex;
 
-use crate::mappers::shared::{
-    is_safe_file, list_dir_files, read_to_string_bounded, should_skip, walk_files,
-};
+use crate::mappers::shared::{is_safe_file, rel_path, should_skip};
 use crate::mappers::types::{FeatureMapper, FeatureSeed, MapperContext, SeedFile, SeedTest};
 
 pub struct GoMapper;
@@ -56,7 +54,7 @@ impl FeatureMapper for GoMapper {
         if !is_safe_file(root, &go_mod) {
             return Ok(Vec::new());
         }
-        let module_path = read_module_path(&go_mod);
+        let module_path = read_module_path(ctx, &go_mod);
         let packages = discover_packages(ctx, module_path.as_deref())?;
         let by_import: HashMap<String, GoPackage> = packages
             .iter()
@@ -78,8 +76,11 @@ impl FeatureMapper for GoMapper {
     }
 }
 
-fn read_module_path(go_mod: &Path) -> Option<String> {
-    let raw = read_to_string_bounded(go_mod).ok().flatten()?;
+fn read_module_path(ctx: &MapperContext, go_mod: &Path) -> Option<String> {
+    if !ctx.allowed("go.mod") {
+        return None;
+    }
+    let raw = ctx.read_source_file(go_mod)?;
     let re = Regex::new(r"(?m)^\s*module\s+(\S+)").ok()?;
     re.captures(&raw)
         .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
@@ -88,7 +89,7 @@ fn read_module_path(go_mod: &Path) -> Option<String> {
 fn discover_packages(ctx: &MapperContext, module_path: Option<&str>) -> Result<Vec<GoPackage>> {
     let root = ctx.root;
     let mut by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for rel in walk_files(root, root, 20_000, ctx.excludes) {
+    for rel in ctx.walk_files(root, 20_000) {
         if !rel.ends_with(".go") {
             continue;
         }
@@ -148,14 +149,18 @@ fn is_skipped_go_dir(root: &Path, dir_rel: &str) -> bool {
 fn read_go_package_name(ctx: &MapperContext, dir_rel: &str) -> Option<String> {
     let pkg_re = Regex::new(r"(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)").ok()?;
     // Mixed-package directories use the first visible file's clause.
-    for rel in list_dir_files(ctx.root, &ctx.root.join(dir_rel), ctx.excludes, |name| {
+    for rel in ctx.list_dir_files(&ctx.root.join(dir_rel), |name| {
         name.ends_with(".go") && !name.ends_with("_test.go")
     }) {
         let path = ctx.root.join(&rel);
         if !is_safe_file(ctx.root, &path) {
             continue;
         }
-        let Ok(Some(raw)) = read_to_string_bounded(&path) else {
+        let name = rel.rsplit('/').next().unwrap_or(&rel);
+        if is_generated_go_file(ctx, &path, name) {
+            continue;
+        }
+        let Some(raw) = ctx.read_source_file(&path) else {
             continue;
         };
         if let Some(cap) = pkg_re.captures(&raw)
@@ -169,9 +174,7 @@ fn read_go_package_name(ctx: &MapperContext, dir_rel: &str) -> Option<String> {
 
 fn collect_package_files(ctx: &MapperContext, dir_rel: &str) -> Result<GoPackageFiles> {
     let mut files = GoPackageFiles::default();
-    for rel in list_dir_files(ctx.root, &ctx.root.join(dir_rel), ctx.excludes, |name| {
-        name.ends_with(".go")
-    }) {
+    for rel in ctx.list_dir_files(&ctx.root.join(dir_rel), |name| name.ends_with(".go")) {
         let path = ctx.root.join(&rel);
         if !is_safe_file(ctx.root, &path) {
             continue;
@@ -181,7 +184,7 @@ fn collect_package_files(ctx: &MapperContext, dir_rel: &str) -> Result<GoPackage
             files.tests.push(rel);
             continue;
         }
-        if is_generated_go_file(&path, name) {
+        if is_generated_go_file(ctx, &path, name) {
             files.generated.push(rel);
             continue;
         }
@@ -193,7 +196,7 @@ fn collect_package_files(ctx: &MapperContext, dir_rel: &str) -> Result<GoPackage
     Ok(files)
 }
 
-fn is_generated_go_file(abs: &Path, file_name: &str) -> bool {
+fn is_generated_go_file(ctx: &MapperContext, abs: &Path, file_name: &str) -> bool {
     let suffix_re = Regex::new(r"\.pb\.go$|_gen\.go$|_generated\.go$|\.sql\.go$|_sqlc\.go$")
         .expect("static regex");
     if suffix_re.is_match(file_name) {
@@ -204,11 +207,17 @@ fn is_generated_go_file(abs: &Path, file_name: &str) -> bool {
     let mut head_bytes = Vec::with_capacity(2_000);
     {
         use std::io::Read;
-        let Ok(file) = std::fs::File::open(abs) else {
-            return false;
+        let file = match std::fs::File::open(abs) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(err) => {
+                ctx.record_read_error(format!("cannot read `{}`: {err}", rel_path(ctx.root, abs)));
+                return false;
+            }
         };
         let mut take = file.take(2_000);
-        if take.read_to_end(&mut head_bytes).is_err() {
+        if let Err(err) = take.read_to_end(&mut head_bytes) {
+            ctx.record_read_error(format!("cannot read `{}`: {err}", rel_path(ctx.root, abs)));
             return false;
         }
     }
@@ -254,7 +263,7 @@ fn collect_import_context(
     let mut refs: Vec<SeedFile> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for file in owned_files {
-        let Ok(Some(raw)) = read_to_string_bounded(&root.join(file)) else {
+        let Some(raw) = ctx.read_source_file(&root.join(file)) else {
             continue;
         };
         for imported in extract_go_imports(&raw) {
@@ -817,10 +826,7 @@ mod tests {
         let mut builder = GlobSetBuilder::new();
         builder.add(Glob::new("**/a_excluded.go").unwrap());
         let excludes = builder.build().unwrap();
-        let ctx = MapperContext {
-            root: dir.path(),
-            excludes: Some(&excludes),
-        };
+        let ctx = MapperContext::with_excludes(dir.path(), Some(&excludes));
         let seeds = GoMapper.map(&ctx).unwrap();
         let entry_paths: Vec<&str> = seeds.iter().map(|s| s.entry_path.as_str()).collect();
         assert!(

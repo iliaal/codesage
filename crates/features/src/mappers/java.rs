@@ -5,7 +5,7 @@ use codesage_parser::parse::parse_file;
 use codesage_protocol::{FeatureConfidence, Language};
 
 use crate::java_roles::{JavaRole, JavaTypeContext, read_source, roles_with_context};
-use crate::mappers::shared::walk_files;
+use crate::mappers::shared::walk_files_bounded;
 use crate::mappers::types::{FeatureMapper, FeatureSeed, MapperContext, SeedFile};
 
 pub struct JavaMapper;
@@ -17,102 +17,112 @@ impl FeatureMapper for JavaMapper {
 
     fn map(&self, ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
         const WALK_CAP: usize = 50_000;
-        let paths = walk_files(ctx.root, ctx.root, WALK_CAP, ctx.excludes);
-        ensure!(
-            paths.len() < WALK_CAP,
-            "Maven discovery reached its {WALK_CAP}-file limit"
-        );
-        let poms: BTreeSet<&str> = paths
-            .iter()
-            .filter(|path| {
-                ctx.allowed(path) && (path.as_str() == "pom.xml" || path.ends_with("/pom.xml"))
-            })
-            .map(String::as_str)
-            .collect();
-        if poms.is_empty() {
-            return Ok(Vec::new());
+        map_with_cap(ctx, WALK_CAP)
+    }
+}
+
+fn map_with_cap(ctx: &MapperContext, walk_cap: usize) -> Result<Vec<FeatureSeed>> {
+    let walk = walk_files_bounded(ctx.root, ctx.root, walk_cap, ctx.excludes);
+    ensure!(
+        !walk.truncated,
+        "Maven discovery reached its {walk_cap}-file limit"
+    );
+    ensure!(
+        walk.errors.is_empty(),
+        "Maven discovery failed to traverse repository: {}",
+        walk.errors.join("; ")
+    );
+    let paths = walk.files;
+    let poms: BTreeSet<&str> = paths
+        .iter()
+        .filter(|path| {
+            ctx.allowed(path) && (path.as_str() == "pom.xml" || path.ends_with("/pom.xml"))
+        })
+        .map(String::as_str)
+        .collect();
+    if poms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let java_paths: Vec<_> = paths
+        .iter()
+        .filter(|path| path.ends_with(".java") && ctx.allowed(path))
+        .cloned()
+        .collect();
+    let context = JavaTypeContext::from_files(ctx.root, &java_paths)?;
+    let mut groups: BTreeMap<(String, JavaRole), Vec<String>> = BTreeMap::new();
+    for path in &paths {
+        if !path.ends_with(".java") || !ctx.allowed(path) {
+            continue;
         }
-        let java_paths: Vec<_> = paths
-            .iter()
-            .filter(|path| path.ends_with(".java") && ctx.allowed(path))
-            .cloned()
+        let module = if path.starts_with("src/main/java/") {
+            ""
+        } else if let Some((module, _)) = path.rsplit_once("/src/main/java/") {
+            module
+        } else {
+            continue;
+        };
+        let pom = if module.is_empty() {
+            "pom.xml".to_string()
+        } else {
+            format!("{module}/pom.xml")
+        };
+        if !poms.contains(pom.as_str()) {
+            continue;
+        }
+        let source = read_source(ctx.root, path)?;
+        let tree = parse_file(&source, Language::Java)?;
+        for role in roles_with_context(&tree, &source, path, &context) {
+            groups
+                .entry((module.to_string(), role))
+                .or_default()
+                .push(path.clone());
+        }
+    }
+    let mut seeds = Vec::new();
+    for ((module, role), files) in groups {
+        let Some(entry) = files.first() else { continue };
+        let label = if module.is_empty() {
+            "Maven"
+        } else {
+            module.as_str()
+        };
+        let mut seed = FeatureSeed::new(
+            role.kind(),
+            Language::Java,
+            format!("{label} {}", role.as_str()),
+            entry,
+        );
+        seed.source = "java-maven-role";
+        seed.confidence = FeatureConfidence::High;
+        seed.target_name = Some(role.as_str().to_string());
+        seed.summary = format!(
+            "Source-evidenced {} Java declarations in {label}",
+            role.as_str()
+        );
+        seed.tags = vec![
+            "java".to_string(),
+            "maven".to_string(),
+            role.as_str().to_string(),
+        ];
+        seed.owned_files = files
+            .into_iter()
+            .skip(1)
+            .map(|path| SeedFile {
+                path,
+                reason: role.as_str().to_string(),
+            })
             .collect();
-        let context = JavaTypeContext::from_files(ctx.root, &java_paths)?;
-        let mut groups: BTreeMap<(String, JavaRole), Vec<String>> = BTreeMap::new();
-        for path in &paths {
-            if !path.ends_with(".java") || !ctx.allowed(path) {
-                continue;
-            }
-            let module = if path.starts_with("src/main/java/") {
-                ""
-            } else if let Some((module, _)) = path.rsplit_once("/src/main/java/") {
-                module
-            } else {
-                continue;
-            };
-            let pom = if module.is_empty() {
+        seed.context_files.push(SeedFile {
+            path: if module.is_empty() {
                 "pom.xml".to_string()
             } else {
                 format!("{module}/pom.xml")
-            };
-            if !poms.contains(pom.as_str()) {
-                continue;
-            }
-            let source = read_source(ctx.root, path)?;
-            let tree = parse_file(&source, Language::Java)?;
-            for role in roles_with_context(&tree, &source, path, &context) {
-                groups
-                    .entry((module.to_string(), role))
-                    .or_default()
-                    .push(path.clone());
-            }
-        }
-        let mut seeds = Vec::new();
-        for ((module, role), files) in groups {
-            let Some(entry) = files.first() else { continue };
-            let label = if module.is_empty() {
-                "Maven"
-            } else {
-                module.as_str()
-            };
-            let mut seed = FeatureSeed::new(
-                role.kind(),
-                Language::Java,
-                format!("{label} {}", role.as_str()),
-                entry,
-            );
-            seed.source = "java-maven-role";
-            seed.confidence = FeatureConfidence::High;
-            seed.target_name = Some(role.as_str().to_string());
-            seed.summary = format!(
-                "Source-evidenced {} Java declarations in {label}",
-                role.as_str()
-            );
-            seed.tags = vec![
-                "java".to_string(),
-                "maven".to_string(),
-                role.as_str().to_string(),
-            ];
-            seed.owned_files = files
-                .into_iter()
-                .skip(1)
-                .map(|path| SeedFile {
-                    path,
-                    reason: role.as_str().to_string(),
-                })
-                .collect();
-            seed.context_files.push(SeedFile {
-                path: if module.is_empty() {
-                    "pom.xml".to_string()
-                } else {
-                    format!("{module}/pom.xml")
-                },
-                reason: "Maven module descriptor".to_string(),
-            });
-            seeds.push(seed);
-        }
-        Ok(seeds)
+            },
+            reason: "Maven module descriptor".to_string(),
+        });
+        seeds.push(seed);
     }
+    Ok(seeds)
 }
 
 #[cfg(test)]
@@ -198,10 +208,7 @@ mod tests {
         ])
         .unwrap();
         let seeds = JavaMapper
-            .map(&MapperContext {
-                root,
-                excludes: Some(&excludes),
-            })
+            .map(&MapperContext::with_excludes(root, Some(&excludes)))
             .unwrap();
         assert_eq!(seeds.len(), 6);
         assert!(
@@ -214,5 +221,32 @@ mod tests {
                 .iter()
                 .all(|file| !file.path.ends_with("Users.java"))
         }));
+    }
+
+    #[test]
+    fn maven_exact_fit_walk_cap_succeeds_and_overflow_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "pom.xml", "<project/>");
+        write(
+            root,
+            "src/main/java/example/Orders.java",
+            "import org.springframework.web.bind.annotation.RestController; @RestController class Orders {}",
+        );
+        write(
+            root,
+            "src/main/java/example/Store.java",
+            "import org.springframework.stereotype.Repository; @Repository class Store {}",
+        );
+
+        let ctx = MapperContext::for_root(root);
+        let exact = map_with_cap(&ctx, 3).expect("exact-fit walk must succeed");
+        assert_eq!(exact.len(), 2, "expected both Java role seeds: {exact:?}");
+
+        let overflow = map_with_cap(&ctx, 2).expect_err("walk exceeding cap must fail");
+        assert!(
+            overflow.to_string().contains("2-file limit"),
+            "unexpected error: {overflow:#}"
+        );
     }
 }

@@ -390,6 +390,33 @@ mod tests {
     }
 
     #[test]
+    fn cpp_bracketed_asio_and_pqxx_subheaders_yield_boundaries() {
+        assert_eq!(
+            derive_from_refs(&[inc("<boost/asio/ip/tcp.hpp>")], Language::Cpp),
+            vec![TrustBoundary::Network]
+        );
+        assert_eq!(
+            derive_from_refs(&[inc("<asio/io_context.hpp>")], Language::Cpp),
+            vec![TrustBoundary::Network]
+        );
+        assert_eq!(
+            derive_from_refs(&[inc("<pqxx/connection>")], Language::Cpp),
+            vec![TrustBoundary::Database]
+        );
+        assert!(
+            derive_from_refs(
+                &[
+                    inc("<boost/asioutils.hpp>"),
+                    inc("<asiobar/x.hpp>"),
+                    inc("<pqxx2/x.hpp>"),
+                ],
+                Language::Cpp,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn cuda_include_yields_concurrency() {
         // `.cu`/`.cuh` files are parsed as C++; the CUDA headers live in the
         // C rule table (inherited by C++) and map to a concurrency boundary.

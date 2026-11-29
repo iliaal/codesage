@@ -106,10 +106,15 @@ pub fn discover_files_report_with_context(
                 return WalkState::Continue;
             };
             let Some(rel_path) = project_relative_path(&root, path) else {
-                tracing::warn!(
-                    root = %root.display(),
-                    path = %path.display(),
+                let reason = if path.strip_prefix(&root).is_ok() {
+                    "skipping discovered path unsupported by handles"
+                } else {
                     "skipping discovered path outside project root"
+                };
+                tracing::warn!(
+                    root = %format_path_for_log(&root),
+                    path = %format_path_for_log(path),
+                    "{reason}"
                 );
                 return WalkState::Continue;
             };
@@ -216,8 +221,7 @@ fn discover_walker(root: &Path, excludes: Option<GlobSet>) -> ignore::WalkBuilde
                 return true;
             };
             let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-            rel.as_os_str().is_empty()
-                || !exclude_matches_path(&excludes, &rel.to_string_lossy(), is_dir)
+            rel.as_os_str().is_empty() || !exclude_matches_raw_path(&excludes, rel, is_dir)
         });
     }
     builder
@@ -327,9 +331,11 @@ pub fn hash_indexable_file(
 }
 
 fn project_relative_path(root: &Path, path: &Path) -> Option<String> {
-    path.strip_prefix(root)
-        .ok()
-        .map(|rel| rel.to_string_lossy().into_owned())
+    codesage_protocol::Handle::relative_path(root, path)
+}
+
+fn format_path_for_log(path: &Path) -> String {
+    path.to_string_lossy().escape_debug().collect()
 }
 
 pub(crate) fn exclude_matches_path(excludes: &GlobSet, rel_path: &str, is_dir: bool) -> bool {
@@ -432,7 +438,7 @@ impl WatchFilter {
             let directory = components.peek().is_some() || is_dir;
             let relative = path.strip_prefix(&self.root).unwrap_or(&path);
             if let Some(exc) = &self.excludes
-                && exclude_matches_path(exc, &relative.to_string_lossy(), directory)
+                && exclude_matches_raw_path(exc, relative, directory)
             {
                 return true;
             }
@@ -703,6 +709,52 @@ mod watch_filter_tests {
             Some("src/lib.rs")
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_rejects_posix_filenames_that_cannot_form_valid_handles() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        touch(&root.join("src/ok.rs"));
+        touch(&root.join("src/a\\b.rs"));
+        touch(&root.join("src/bad\nname.rs"));
+
+        assert!(project_relative_path(root, &root.join("src/a\\b.rs")).is_none());
+        assert!(project_relative_path(root, &root.join("src/bad\nname.rs")).is_none());
+
+        let report = discover_files_report_with_excludes(root, &[]).unwrap();
+        let paths: Vec<&str> = report.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["src/ok.rs"]);
+        assert!(
+            report.failed_paths.is_empty(),
+            "intentionally skipped unsupported filenames must stay out of failed_paths: {:?}",
+            report.failed_paths
+        );
+        assert!(
+            report
+                .files
+                .iter()
+                .all(|f| codesage_protocol::Handle::is_valid_path(&f.path))
+        );
+
+        let survey = survey_coverage(root, &[]).unwrap();
+        assert_eq!(survey.covered_total, 1);
+        assert_eq!(
+            survey.unsupported_paths, 2,
+            "coverage survey must disclose skipped unsupported filenames"
+        );
+    }
+
+    #[test]
+    fn format_path_for_log_escapes_newlines_and_control_chars() {
+        let formatted = format_path_for_log(Path::new("src/bad\nname\r\x1b[31m.rs"));
+        assert!(
+            !formatted.chars().any(char::is_control),
+            "log representation must not contain raw control chars: {formatted:?}"
+        );
+        assert!(formatted.contains("\\n"), "{formatted}");
+        assert!(formatted.contains("\\r"), "{formatted}");
+    }
 }
 
 /// True when a path, or any directory above it, matches an exclude glob.
@@ -733,6 +785,40 @@ fn path_or_ancestor_excluded(excludes: &GlobSet, rel_path: &str) -> bool {
     false
 }
 
+/// Native-path counterpart to [`path_or_ancestor_excluded`] for paths rejected
+/// by [`project_relative_path`]: walks native `Path::components()` so Windows
+/// separators match directory globs without splitting Unix filenames on `\`.
+fn raw_path_or_ancestor_excluded(excludes: &GlobSet, raw_rel: &Path) -> bool {
+    let mut prefix = PathBuf::new();
+    let mut components = raw_rel.components().peekable();
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(seg) = component else {
+            continue;
+        };
+        prefix.push(seg);
+        let is_dir = components.peek().is_some();
+        if exclude_matches_raw_path(excludes, &prefix, is_dir) {
+            return true;
+        }
+    }
+    false
+}
+
+fn exclude_matches_raw_path(excludes: &GlobSet, rel: &Path, is_dir: bool) -> bool {
+    if excludes.is_match(rel) {
+        return true;
+    }
+    if !is_dir {
+        return false;
+    }
+    if excludes.is_match(rel.join("_")) {
+        return true;
+    }
+    let mut slash = rel.as_os_str().to_os_string();
+    slash.push("/");
+    excludes.is_match(Path::new(&slash))
+}
+
 /// Walk `root` and report coverage without hashing file contents.
 /// C++ include evidence is read when ambiguous headers are present.
 ///
@@ -757,7 +843,7 @@ pub fn survey_coverage(root: &Path, exclude_patterns: &[String]) -> Result<Cover
     let mut survey = CoverageSurvey::default();
     // Every path the indexing-equivalent pass accounted for, in any bucket.
     // The gitignore pass reports only what is missing from this set.
-    let mut accounted: HashSet<String> = HashSet::new();
+    let mut accounted: HashSet<PathBuf> = HashSet::new();
     let mut covered_files = Vec::new();
 
     for entry in make_walker(true) {
@@ -773,10 +859,19 @@ pub fn survey_coverage(root: &Path, exclude_patterns: &[String]) -> Result<Cover
             continue;
         }
         let path = entry.path();
+        accounted.insert(path.to_path_buf());
         let Some(rel_path) = project_relative_path(root, path) else {
+            if let Ok(raw_rel) = path.strip_prefix(root) {
+                if let Some(ref exc) = excludes
+                    && raw_path_or_ancestor_excluded(exc, raw_rel)
+                {
+                    survey.excluded += 1;
+                } else {
+                    survey.unsupported_paths += 1;
+                }
+            }
             continue;
         };
-        accounted.insert(rel_path.clone());
 
         if let Some(ref exc) = excludes
             && path_or_ancestor_excluded(exc, &rel_path)
@@ -826,12 +921,12 @@ pub fn survey_coverage(root: &Path, exclude_patterns: &[String]) -> Result<Cover
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
+        if accounted.contains(entry.path()) {
+            continue;
+        }
         let Some(rel_path) = project_relative_path(root, entry.path()) else {
             continue;
         };
-        if accounted.contains(&rel_path) {
-            continue;
-        }
         // Exclude build output from the unexpectedly gitignored source count.
         if let Some(ref exc) = excludes
             && path_or_ancestor_excluded(exc, &rel_path)
@@ -1020,5 +1115,59 @@ mod coverage_survey_tests {
             1.0,
             "empty repo must not divide by zero"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_filenames_are_counted_and_excluded_ones_stay_in_excluded() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        write(r, "src/ok.rs", "fn ok() {}");
+        write(r, "src/a\\b.rs", "fn backslash() {}");
+        write(r, "src/bad\nname.rs", "fn newline() {}");
+        write(r, "vendor/a\\b.rs", "fn excluded_bad() {}");
+
+        let s = survey_coverage(r, &["vendor".to_string()]).unwrap();
+        assert_eq!(s.covered_total, 1);
+        assert_eq!(s.unsupported_paths, 2);
+        assert_eq!(s.excluded, 1);
+        assert!(
+            (s.covered_fraction() - (1.0 / 3.0)).abs() < 1e-9,
+            "unsupported paths must reduce covered_fraction (expected 1/3, got {})",
+            s.covered_fraction()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn literal_replacement_char_exclude_stays_distinct_from_raw_non_utf8_filename() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        write(r, "ok.rs", "fn ok() {}");
+        // Real UTF-8 U+FFFD filename vs raw 0xFF byte filename.
+        write(r, "\u{FFFD}.rs", "fn replacement_char() {}");
+        let raw_bad = r.join(OsStr::from_bytes(b"\xff.rs"));
+        fs::write(&raw_bad, "fn raw_ff() {}").unwrap();
+
+        let excludes = vec!["\u{FFFD}.rs".to_string()];
+        let report = super::discover_files_report_with_excludes(r, &excludes).unwrap();
+        let paths: Vec<&str> = report.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["ok.rs"]);
+        assert!(report.failed_paths.is_empty());
+
+        let survey = survey_coverage(r, &excludes).unwrap();
+        assert_eq!(survey.covered_total, 1, "only ok.rs is covered");
+        assert_eq!(
+            survey.excluded, 1,
+            "only real UTF-8 U+FFFD.rs should match exclude pattern"
+        );
+        assert_eq!(
+            survey.unsupported_paths, 1,
+            "raw 0xFF.rs must remain distinct from U+FFFD.rs and count as unsupported"
+        );
+        assert!((survey.covered_fraction() - 0.5).abs() < 1e-9);
     }
 }

@@ -523,12 +523,12 @@ const CPP_EXTRA_RULES: &[TrustBoundaryRule] = &[
     rule("std::cin", MatchMode::PrefixDoubleColon, USER_INPUT),
     // Boost / asio
     rule("boost/asio.hpp", MatchMode::Exact, NETWORK),
-    rule("boost/asio/", MatchMode::PrefixSlash, NETWORK),
+    rule("boost/asio", MatchMode::PrefixSlash, NETWORK),
     rule("asio.hpp", MatchMode::Exact, NETWORK),
-    rule("asio/", MatchMode::PrefixSlash, NETWORK),
+    rule("asio", MatchMode::PrefixSlash, NETWORK),
     // pqxx
     rule("pqxx/pqxx", MatchMode::Exact, DB),
-    rule("pqxx/", MatchMode::PrefixSlash, DB),
+    rule("pqxx", MatchMode::PrefixSlash, DB),
     // std namespaced call-sites (when ::-form recorded)
     rule("std::system", MatchMode::PrefixDoubleColon, EXEC),
     rule("std::getenv", MatchMode::PrefixDoubleColon, SECRETS),
@@ -1125,5 +1125,56 @@ mod tests {
         assert_eq!(mbedtls[0].pattern, "mbedtls/ssl.h");
         assert!(c_fires("mbedtls/ssl.h", TrustBoundary::Secrets));
         assert!(c_fires("mbedtls/ssl.h", TrustBoundary::Network));
+    }
+
+    #[test]
+    fn cpp_subheaders_match_asio_and_pqxx_prefix_slash_rules() {
+        assert!(cpp_fires("boost/asio/ip/tcp.hpp", TrustBoundary::Network));
+        assert!(cpp_fires("asio/io_context.hpp", TrustBoundary::Network));
+        assert!(cpp_fires("pqxx/connection", TrustBoundary::Database));
+
+        assert!(!cpp_fires("boost/asioutils.hpp", TrustBoundary::Network));
+        assert!(!cpp_fires("asiobar/x.hpp", TrustBoundary::Network));
+        assert!(!cpp_fires("pqxx2/x.hpp", TrustBoundary::Database));
+    }
+
+    #[test]
+    fn prefix_rules_never_end_with_their_own_delimiter() {
+        let languages = [
+            Language::Rust,
+            Language::Php,
+            Language::C,
+            Language::Cpp,
+            Language::Java,
+            Language::Python,
+            Language::Go,
+            Language::JavaScript,
+            Language::TypeScript,
+        ];
+        for lang in languages {
+            for table in rules_for(lang) {
+                for rule in *table {
+                    assert!(
+                        !rule.pattern.is_empty(),
+                        "{lang:?} has empty trust-boundary rule pattern"
+                    );
+                    let trailing = match rule.mode {
+                        MatchMode::PrefixDoubleColon => Some("::"),
+                        MatchMode::PrefixBackslash => Some("\\"),
+                        MatchMode::PrefixSlash => Some("/"),
+                        MatchMode::PrefixDot => Some("."),
+                        MatchMode::Exact | MatchMode::Contains => None,
+                    };
+                    if let Some(sep) = trailing {
+                        assert!(
+                            !rule.pattern.ends_with(sep),
+                            "{lang:?} {:?} rule {:?} has redundant trailing delimiter {sep:?}",
+                            rule.mode,
+                            rule.pattern
+                        );
+                    }
+                }
+            }
+        }
     }
 }
