@@ -421,8 +421,8 @@ fn verify_selected_git_dir(
                 code: Some(0),
                 stdout,
             },
-            stderr,
-        ) if stderr.is_empty() => match git_path_from_stdout(cwd, stdout) {
+            _,
+        ) => match git_path_from_stdout(cwd, stdout) {
             Some(path) => path,
             None => return Err(false),
         },
@@ -435,8 +435,8 @@ fn verify_selected_git_dir(
                 code: Some(0),
                 stdout,
             },
-            stderr,
-        ) if stderr.is_empty() => match git_path_from_stdout(cwd, stdout) {
+            _,
+        ) => match git_path_from_stdout(cwd, stdout) {
             Some(actual) if actual == expected => Ok(()),
             _ => Err(false),
         },
@@ -518,7 +518,7 @@ fn check_head_commit_with(
                 HeadCommitStatus::Failed { timed_out: false }
             }
         }
-        (GitRun::Exited { code: Some(1), .. }, stderr) if stderr.is_empty() => {
+        (GitRun::Exited { code: Some(1), .. }, _) => {
             match find_nearest_git_marker(cwd) {
                 GitMarkerCheck::NoneFound => {}
                 GitMarkerCheck::AccessError => {
@@ -544,8 +544,8 @@ fn check_head_commit_with(
                         code: Some(0),
                         stdout,
                     },
-                    sym_stderr,
-                ) if sym_stderr.is_empty() => {
+                    _,
+                ) => {
                     let refname = String::from_utf8_lossy(&stdout);
                     let refname = refname.trim();
                     if !refname.starts_with("refs/") {
@@ -557,11 +557,7 @@ fn check_head_commit_with(
                         deadline,
                         &mut build_command,
                     ) {
-                        (GitRun::Exited { code: Some(1), .. }, show_stderr)
-                            if show_stderr.is_empty() =>
-                        {
-                            HeadCommitStatus::Absent
-                        }
+                        (GitRun::Exited { code: Some(1), .. }, _) => HeadCommitStatus::Absent,
                         (GitRun::TimedOut, _) => HeadCommitStatus::Failed { timed_out: true },
                         _ => HeadCommitStatus::Failed { timed_out: false },
                     }
@@ -2808,6 +2804,31 @@ mod tests {
             "GIT_TRACE* must not turn a genuine unborn HEAD into Failed"
         );
 
+        // Outside any repository Git exits 128 and its diagnostic is matched
+        // line by line, so trace output must be scrubbed there too.
+        let outside = tempfile::tempdir().unwrap();
+        if matches!(
+            find_nearest_git_marker(outside.path()),
+            GitMarkerCheck::NoneFound
+        ) {
+            let status = check_head_commit_with(
+                outside.path(),
+                Instant::now() + Duration::from_secs(5),
+                |cwd, args| {
+                    let mut cmd = git_command(cwd, args);
+                    cmd.env("GIT_TRACE", "1")
+                        .env("GIT_TRACE2", "1")
+                        .env("GIT_TRACE_SETUP", "1");
+                    cmd
+                },
+            );
+            assert_eq!(
+                status,
+                HeadCommitStatus::Absent,
+                "GIT_TRACE* must not turn a non-repository directory into Failed"
+            );
+        }
+
         // Global config `trace2.normalTarget=1` also emits stderr unless all
         // three `GIT_TRACE2*` env vars are explicitly set to "0".
         let cfg_dir = tempfile::tempdir().unwrap();
@@ -2848,6 +2869,57 @@ mod tests {
             status,
             HeadCommitStatus::Absent,
             "config-enabled trace2 targets must not turn a genuine unborn HEAD into Failed"
+        );
+    }
+
+    #[test]
+    fn check_head_commit_tolerates_git_warnings_on_stderr() {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let global_cfg = cfg_dir.path().join("gitconfig");
+        std::fs::write(&global_cfg, "[core]\n\tfsyncObjectFiles = true\n").unwrap();
+        let with_warning_config = |cwd: &Path, args: &[&str]| {
+            let mut cmd = git_command(cwd, args);
+            cmd.env("GIT_CONFIG_GLOBAL", &global_cfg)
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            cmd
+        };
+
+        let unborn = tempfile::tempdir().unwrap();
+        git_init(unborn.path());
+        let raw = Command::new("git")
+            .args(["rev-parse", "--git-dir"])
+            .current_dir(unborn.path())
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        assert_eq!(raw.status.code(), Some(0));
+        assert!(
+            !raw.stderr.is_empty(),
+            "the deprecated key must make git warn on stderr, or this test proves nothing"
+        );
+        assert_eq!(
+            check_head_commit_with(
+                unborn.path(),
+                Instant::now() + Duration::from_secs(5),
+                with_warning_config
+            ),
+            HeadCommitStatus::Absent,
+            "a config deprecation warning must not turn an unborn HEAD into Failed"
+        );
+
+        let repo = tempfile::tempdir().unwrap();
+        git_init(repo.path());
+        write_and_commit(repo.path(), &[("a.rs", "fn a() {}\n")], "init");
+        assert_eq!(
+            check_head_commit_with(
+                repo.path(),
+                Instant::now() + Duration::from_secs(5),
+                with_warning_config
+            ),
+            HeadCommitStatus::Present,
+            "a config deprecation warning must not turn a present HEAD into Failed"
         );
     }
 }
