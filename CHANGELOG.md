@@ -1,34 +1,34 @@
 ## [Unreleased]
 
+## [0.57.0] - 2026-11-29
+
+### Changed
+
+- CLI `search` and `export` open the index read-only: they no longer take write locks, apply migrations, repair full-text tables, or change `.codesage` permissions. `codesage doctor` checks the index the same way.
+- Model downloads run under hard deadlines. An HTTP proxy from `HTTPS_PROXY` receives `CONNECT` for the resolved IP address, SOCKS and `https://` proxies are refused, and `HF_TOKEN` is read before the cached token file.
+- Files whose paths a handle cannot represent (control characters, `\` in names, non-UTF-8 names) are no longer indexed and are counted in `coverage` `unsupported_paths`. Definitions that share a name and start on the same line carry no handle.
+- The daemon verifies the loaded ONNX Runtime library and needs `codesage daemon stop` after a verification failure; dynamic-loading builds outside Linux and macOS refuse to load models.
+- Feature-mapping walk errors, unreadable files, and mapper file-cap overflows now fail `codesage index` and keep existing features.
+
 ### Fixed
 
-- CLI semantic `search` and `export` skip eager private `Reranker` loading when backed by the daemon, open indexes read-only by exact `(model, dim)` without SQLite write locks or permission hardening, handle pre-0016 `semantic_models` schemas cleanly, and return actionable stale-index guidance before fingerprint/reranker setup.
-- MCP `IndexFactsCache` populates on read-only enveloped tools using a single symlink-guarded config snapshot and exact open-handle `(st_dev, st_ino)` database attestation across `envelope`, `overview_cache`, and `dispatch`.
-- `shared_model::FairMutex` preserves FIFO waiter turns across 25 ms cancellation checkpoints; `DaemonEmbedder` forcibly tears down stalled Unix sockets on timeout and forwards explicit `--batch-size` / `CODESAGE_BATCH_SIZE` overrides (including on initial probes) without overriding daemon defaults on unflagged CLI runs.
-- Foreground `watch run` memoizes its embedder session keyed on authorization and artifact identity with load-time digest verification (matching pooled MCP/daemon watchers).
-- `codesage doctor` opens all index checks read-only without `chmod` mutations and reports database count, disk metadata, semantic freshness, and MCP exit errors cleanly instead of swallowing them.
-- Feature mapping honors directory-shaped `[index].exclude_patterns` and `.gitignore`/`.ignore` rules in every mapper; walk, I/O read, and cap-truncation failures keep existing features instead of deleting them, while oversized and non-UTF-8 sources are skipped without failing `codesage index`.
-- C++ trust-boundary detection matches `boost/asio/`, `asio/`, and `pqxx/` subheader prefixes (bumping structural `trust-boundaries` version to 10).
-- `Handle` validates relative paths losslessly across discovery, watcher, `index_files`, and `resolver`, omits unparseable and colliding same-line overload handles (keeping fallback metadata in `describe`/`overview`) across wire rows, schemas, `candidates`, and remedies, and discloses `unsupported_paths` in `coverage`.
-- Unpinned Hugging Face resolution validates raw cached 40- or 64-character hex commit refs before path lookup, publishes refs atomically via sibling temp-file rename, and pins one snapshot across tokenizer, graph, sidecar, and absence checks using the fetcher's cache root.
-- Session loading binds tokenizer, graph, and main-graph external weights from uncached memory, reloads the portable tokenizer on CUDA fallback, rejects unlocated bare-soname `ORT_DYLIB_PATH` and mid-hash metadata changes, tracks resident VMA pathnames, and requires restart after retained-runtime verification fails.
-- Hugging Face downloads enforce hard transport deadlines and `WorkControl` cancellation (including cancellable non-blocking TCP connects via `mio`, validated HTTP CONNECT proxy tunneling with IPv6 TLS support, strict RFC 3986 redirect/origin/IP policies, strong-ETag provenance Range resume, and shared `hf-hub` lock inodes) without leaking `WorkClass::Native` leases.
-- `Reranker` and `Embedder` validate ONNX output tensor dtype, rank, dimensions, and checked byte lengths before extraction and reject zero-output sessions without panicking.
-- `l2_normalized` and `pool_hidden` reject non-finite (`NaN`/`Inf`) embeddings and norm overflow while preserving finite zero-norm vectors.
-- Offline fingerprint and model-allowlist tests in `codesage-embed` run cleanly under isolated environments without process-wide env mutation or silent skips.
-- Hybrid bare-identifier search surfaces FTS5 sidecar and vocabulary corruption via `lexical_fallback_reason` (retaining dense results) while validating all five FTS5 shadow tables (`_data`, `_idx`, `_content`, `_docsize`, `_config`).
-- `search` applies empty `paths`/`languages` allowlists and compiled `globset` path patterns identically across dense KNN, BM25 (using an O(k) snapshot-consistent streaming top-k scan without SQLite `GLOB` mismatch or temp sorting), and stem fallback.
-- `session_end` / `risk_candidates` backfills up to 400 deterministic structural candidates ordered by trust-boundary count when Git history returns fewer than 400 files on repositories with more than 400 files.
-- `overview` `module_map` deducts only actual bytes read from its 10 MiB line-counting budget instead of penalizing unreadable or missing files by the full 10 MiB cap.
-- `removed_definitions::check` distinguishes non-git directories and unborn HEADs from Git errors, timeouts, corrupt/nested `.git` repositories, and permission failures, disclosing skipped checks and setting `gaps.git_deadline` on timeout.
-- `scripts/release.sh` verifies compiled CUDA support on Linux across the full `--version` output before and after install, stages rollback backups atomically via `link(2)`, rejects invalid pre-existing backups, and retains the original rollback binary across retries until daemon verification succeeds.
-- `codesage-review-state` skips symlinks, directories, and submodules during rename detection, verifies path components against symlinks, withholds rename transfers when regular files or `git ls-files` scans are incomplete, and requires a proven remap before importing foreign acknowledgements.
-- `codesage-eval` passes `--auto-reranker-artifacts`, and both `codesage-eval` and `codesage-bench` require a single standalone `METRICS` line with strictly validated numeric fields and no duplicate keys.
-- `codesage-onboard` accepts `--device coreml`, cleans up all temporary files in one consolidated trap, and propagates failures from `claude mcp add`, `codesage git-index`, and full-mode `codesage doctor`; `scripts/refresh-onboarded-repos.sh` adds `--no-hints` and fails closed when `codesage-onboard` is missing or not an executable regular file.
-- `bench/compare-runs.py` accepts optional positive 32-bit `cudagemm` fields in CUDA v4 semantic fingerprints while rejecting non-CUDA or malformed values; `bench/_retrieval_controls.py` records `ORT_CUDA_GEMM_OPTIONS`.
-- `bench/semble-ndcg-runner` enforces semantic freshness and unbounded zero checkout drift via `codesage status --json`, excludes unscoreable queries from means, flags `lexical_fallback_reason` as degraded, and exits 3 on warnings or skips unless `--allow-degraded` is passed.
-- `bench/analyze-codesage-usage.py` and `bench/analyze-codesage-quality.py` include subagent transcripts, exclude failed or mid-read-errored transcripts from scanned totals and compression stats with stderr warnings, and count `is_error: true` tool results as errors.
-- CI, `scripts/sanity-check.sh`, and `scripts/regression-tests.sh` now run CUDA `codesage-embed` lib tests, the ignored ONNX runtime test, plugin version checks, plugin/bench `shellcheck`/`shfmt`, and all 8 stdlib Python `bench/` test suites.
+- CLI `search` and `export` reuse the daemon's reranker instead of loading a second model.
+- `codesage index --batch-size` and `CODESAGE_BATCH_SIZE` apply when indexing runs through the daemon.
+- Foreground `codesage watch` keeps its embedding model loaded between saves.
+- `codesage doctor` reports database, disk, semantic-freshness, and MCP check errors instead of passing.
+- Feature mapping honors directory-shaped `[index].exclude_patterns` and `.gitignore`/`.ignore` rules in every mapper, and no longer deletes valid features after a truncated walk. Oversized and non-UTF-8 sources are skipped.
+- C++ includes under `boost/asio/`, `asio/`, and `pqxx/` produce trust boundaries; the next `codesage index` reparses every file once.
+- A stalled Hugging Face download times out and frees the daemon's model-loading slot instead of blocking it.
+- Unpinned models (`CODESAGE_ALLOW_ANY_MODEL=1`) load every artifact from one cached commit and reject malformed cached refs.
+- Malformed or non-finite model outputs return an error instead of padding reranker scores, panicking, or storing `NaN` embeddings.
+- Bare-identifier `search` reports a corrupt or missing full-text index in `lexical_fallback_reason` (MCP `partial`) instead of dropping lexical results silently.
+- `search` with empty `paths` or `languages` returns nothing on every retrieval path, and path patterns filter BM25 and stem results like dense results.
+- `session` risk candidates fall back to trust-boundary ranking on repositories over 400 files without Git history instead of coming back empty.
+- `project_overview` keeps counting lines after unreadable files instead of exhausting its read budget.
+- `rehearse` and MCP `review_rehearsal` say when the removed-definition check could not read Git `HEAD` instead of passing.
+- Plugin review commands keep rename matching when a repository contains submodules or symlinks out of the project.
+- `/codesage-eval` reports `recall@10` correctly and verifies reranker artifacts; `/codesage-eval` and `/codesage-bench` fail when the runner prints no valid `METRICS` line.
+- `/codesage-onboard` accepts `--device coreml` and fails when `claude mcp add`, `codesage git-index`, or full-mode `codesage doctor` fails.
 
 ## [0.56.0] - 2026-11-28
 
@@ -1595,5 +1595,7 @@ Initial public release.
 
 [0.55.0]: https://github.com/iliaal/codesage/releases/tag/v0.55.0
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.56.0...HEAD
 [0.56.0]: https://github.com/iliaal/codesage/releases/tag/v0.56.0
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.57.0...HEAD
+[0.57.0]: https://github.com/iliaal/codesage/releases/tag/v0.57.0
