@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.57.1] - 2026-11-30
+
 ### Fixed
 
 - `codesage index` no longer fails on Laravel apps with more than 500 files in `database/migrations`, `database/seeders`, or a `tests/` suite.
@@ -1602,5 +1604,7 @@ Initial public release.
 
 [0.56.0]: https://github.com/iliaal/codesage/releases/tag/v0.56.0
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.57.0...HEAD
 [0.57.0]: https://github.com/iliaal/codesage/releases/tag/v0.57.0
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.57.1...HEAD
+[0.57.1]: https://github.com/iliaal/codesage/releases/tag/v0.57.1
