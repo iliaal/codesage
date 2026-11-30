@@ -2911,6 +2911,14 @@ mod tests {
 
         let repo = tempfile::tempdir().unwrap();
         git_init(repo.path());
+        for args in [
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "user.name", "Test"],
+            &["config", "commit.gpgsign", "false"],
+            &["config", "core.hooksPath", "/dev/null"],
+        ] {
+            git(repo.path(), args);
+        }
         write_and_commit(repo.path(), &[("a.rs", "fn a() {}\n")], "init");
         assert_eq!(
             check_head_commit_with(
