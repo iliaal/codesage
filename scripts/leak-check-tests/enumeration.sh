@@ -207,12 +207,10 @@ done
 mkdir "$tmp/sed-bin" "$tmp/show-bin"
 cat >"$tmp/sed-bin/sed" <<'WRAPPER'
 #!/usr/bin/env bash
-case "${!#}" in
-*/leak-patterns.txt)
+if [[ "${!#}" == "$FAIL_PATTERN_FILE" ]]; then
 	printf 'sed: fixture read failure\n' >&2
 	exit 4
-	;;
-esac
+fi
 exec "$REAL_SED" "$@"
 WRAPPER
 cat >"$tmp/show-bin/git" <<'WRAPPER'
@@ -224,14 +222,25 @@ fi
 exec "$REAL_GIT" "$@"
 WRAPPER
 chmod +x "$tmp/sed-bin/sed" "$tmp/show-bin/git"
-(
-	new_repo unreadable-pattern
-	printf 'FORBIDDEN_TOKEN\n' >leaking.txt
-	git add leaking.txt
-	git commit -qm leak
-	REAL_SED="$real_sed" PATH="$tmp/sed-bin:$base_path" \
-		expect_scan 2 'cannot read pattern file' --all
-)
+# Each pattern file fails closed on its own: the shared one alone, and the
+# local one while the shared one still reads and matches.
+for source in shared local; do
+	(
+		new_repo "unreadable-pattern-$source"
+		printf 'FORBIDDEN_TOKEN\n' >leaking.txt
+		git add leaking.txt
+		git commit -qm leak
+		top="$(git rev-parse --show-toplevel)"
+		if [[ "$source" == shared ]]; then
+			file="$top/scripts/leak-patterns.txt"
+		else
+			file="$top/.git/info/leak-patterns.txt"
+			printf 'LOCAL_ONLY_TOKEN\n' >"$file"
+		fi
+		REAL_SED="$real_sed" FAIL_PATTERN_FILE="$file" PATH="$tmp/sed-bin:$base_path" \
+			expect_scan 2 "cannot read pattern file $file" --all
+	)
+done
 for mode in staged all; do
 	(
 		new_repo "read-error-$mode"
