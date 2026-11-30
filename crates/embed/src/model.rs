@@ -16,7 +16,6 @@ use hf_hub::{Repo, RepoType};
 use ort::environment::Environment;
 use ort::session::{Session, builder::GraphOptimizationLevel};
 pub use tokenizers::{Encoding, Tokenizer};
-use wait_timeout::ChildExt;
 
 use crate::config::{EmbeddingConfig, MAX_SEQ_LENGTH, PoolingStrategy, wants_coreml, wants_cuda};
 
@@ -490,7 +489,7 @@ fn probe_one(py: &str) -> Option<Vec<PathBuf>> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let status = match child.wait_timeout(PROBE_PYTHON_TIMEOUT) {
+    let status = match wait_with_deadline(&mut child, PROBE_PYTHON_TIMEOUT) {
         Ok(Some(s)) => s,
         Ok(None) => {
             tracing::warn!(
@@ -524,6 +523,26 @@ fn probe_one(py: &str) -> Option<Vec<PathBuf>> {
             .filter_map(validate_site_packages_dir)
             .collect(),
     )
+}
+
+/// Polls with `try_wait` instead of installing a SIGCHLD handler: sandboxes
+/// such as Codex's deny the handler's self-pipe write, and the handler then
+/// panics where it cannot unwind, aborting the process.
+fn wait_with_deadline(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+    }
 }
 
 fn validate_site_packages_dir(line: &str) -> Option<PathBuf> {

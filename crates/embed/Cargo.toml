@@ -24,7 +24,6 @@ webpki-roots = "1"
 tracing.workspace = true
 sha2.workspace = true
 hex.workspace = true
-wait-timeout = "0.2"
 
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
 # ort's default API level moved 24 -> 27 in rc.13 and to 31 in rc.14. The

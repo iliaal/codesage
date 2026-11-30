@@ -3,6 +3,7 @@
 ### Fixed
 
 - `codesage index` no longer fails on Laravel apps with more than 500 files in `database/migrations`, `database/seeders`, or a `tests/` suite.
+- `codesage status` and model loading no longer abort inside sandboxes that block signal-handler writes, such as Codex's `workspace-write` sandbox.
 
 ## [0.57.0] - 2026-11-29
 
