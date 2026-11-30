@@ -800,6 +800,18 @@ mod tests {
         std::fs::write(p, content).unwrap();
     }
 
+    /// Push `app/Http/Controllers` past its 500-file cap, which makes the php
+    /// mapper pass partial: controllers emit one feature per file.
+    fn write_controller_overflow(root: &Path) {
+        for i in 0..=500 {
+            write(
+                root,
+                &format!("app/Http/Controllers/C{i:04}Controller.php"),
+                "<?php\n",
+            );
+        }
+    }
+
     #[test]
     fn failing_mapper_surfaces_in_collect_errors() {
         use codesage_protocol::Language;
@@ -1647,7 +1659,7 @@ mod tests {
     }
 
     #[test]
-    fn truncated_laravel_migrations_preserve_existing_ownership_and_boundaries() {
+    fn partial_php_pass_preserves_displaced_migration_ownership_and_boundaries() {
         use codesage_protocol::FileInfo;
 
         let dir = tempdir().unwrap();
@@ -1693,29 +1705,30 @@ mod tests {
             .expect("laravel-migration feature");
         assert!(
             mig_before.files.iter().any(|f| f.path == target_path),
-            "precondition: m_0050.php must belong to laravel-migration before truncation"
+            "precondition: m_0050.php must belong to laravel-migration before the partial pass"
         );
         assert!(
             mig_before
                 .trust_boundaries
                 .contains(&TrustBoundary::ProcessExec),
-            "precondition: ProcessExec trust boundary must attach before truncation"
+            "precondition: ProcessExec trust boundary must attach before the partial pass"
         );
 
-        // Adding an earlier-sorting file pushes total migrations past walk_php_files' 500-file
-        // cap and displaces m_0050.php out of the fresh 50-file seed slice.
+        // Adding an earlier-sorting file displaces m_0050.php out of the fresh 50-file seed
+        // slice, while the controller overflow makes the php pass partial.
         write(
             root,
             "database/migrations/0000_early.php",
             "<?php return new class {};\n",
         );
+        write_controller_overflow(root);
         let after = map_features_detailed(root, &db, &[]).unwrap();
         assert!(
             after
                 .mapper_errors
                 .iter()
                 .any(|e| e.starts_with("php:") && e.contains("500-file limit")),
-            "expected php 500-file truncation warning, got {:?}",
+            "expected php controller 500-file limit error, got {:?}",
             after.mapper_errors
         );
         assert_eq!(after.stats.removed, 0);
@@ -1725,7 +1738,7 @@ mod tests {
             .expect("laravel-migration feature must survive");
         assert!(
             mig_after.files.iter().any(|f| f.path == target_path),
-            "still-present m_0050.php ownership must survive truncated pass"
+            "still-present m_0050.php ownership must survive the partial pass"
         );
         assert!(
             mig_after
@@ -1740,7 +1753,7 @@ mod tests {
             mig_after
                 .trust_boundaries
                 .contains(&TrustBoundary::ProcessExec),
-            "existing ProcessExec trust boundary must survive truncated pass"
+            "existing ProcessExec trust boundary must survive the partial pass"
         );
 
         // Newly excluded files must still be dropped even when the pass remains truncated.
@@ -1764,7 +1777,7 @@ mod tests {
             .expect("laravel-migration feature must survive");
         assert!(
             !mig_excluded.files.iter().any(|f| f.path == target_path),
-            "newly excluded m_0050.php must be removed even on a truncated pass"
+            "newly excluded m_0050.php must be removed even on a partial pass"
         );
         assert!(
             !mig_excluded
@@ -2115,7 +2128,7 @@ mod tests {
                 &format!("PHP_FUNCTION(fn_{i:02}) {{}}\n"),
             );
         }
-        // Also make the repo a Laravel app with 500 migrations so we can trigger
+        // Also make the repo a Laravel app so a controller overflow can trigger
         // an incomplete php pass on remap.
         write(root, "artisan", "#!/usr/bin/env php\n");
         write(
@@ -2123,13 +2136,6 @@ mod tests {
             "composer.json",
             r#"{"name":"acme/app","require":{"laravel/framework":"^11.0"}}"#,
         );
-        for i in 1..=500 {
-            write(
-                root,
-                &format!("database/migrations/m_{i:04}.php"),
-                "<?php return new class {};\n",
-            );
-        }
 
         let db = Database::open_in_memory().unwrap();
         let initial = map_features_detailed(root, &db, &[]).unwrap();
@@ -2153,13 +2159,9 @@ mod tests {
             40
         );
 
-        // Add a 41st file in ext/demo AND push migrations past 500 to make php incomplete.
+        // Add a 41st file in ext/demo AND overflow the controllers to make php incomplete.
         write(root, "ext/demo/s_00.c", "PHP_FUNCTION(fn_00) {}\n");
-        write(
-            root,
-            "database/migrations/0000_early.php",
-            "<?php return new class {};\n",
-        );
+        write_controller_overflow(root);
 
         let after = map_features_detailed(root, &db, &[]).unwrap();
         assert!(
@@ -2215,7 +2217,7 @@ mod tests {
         // Also verify the complementary case: when `php` itself succeeds cleanly while
         // an unrelated mapper errors, the fresh 2-group partition set replaces the old
         // 1-group partition cleanly with all 41 files uniquely owned and <= 40 per group.
-        std::fs::remove_file(root.join("database/migrations/0000_early.php")).unwrap();
+        std::fs::remove_dir_all(root.join("app/Http/Controllers")).unwrap();
         // A truncated Express route walk makes the unrelated js mapper partial.
         write(
             root,
@@ -2291,13 +2293,6 @@ mod tests {
             "composer.json",
             r#"{"name":"acme/app","require":{"laravel/framework":"^11.0"}}"#,
         );
-        for i in 1..=500 {
-            write(
-                root,
-                &format!("database/migrations/m_{i:04}.php"),
-                "<?php return new class {};\n",
-            );
-        }
 
         let db = Database::open_in_memory().unwrap();
         let initial = map_features_detailed(root, &db, &[]).unwrap();
@@ -2305,11 +2300,7 @@ mod tests {
 
         // Exclude every old member while adding an allowed replacement during an incomplete php pass.
         write(root, "ext/demo/new.c", "PHP_FUNCTION(new_fn) {}\n");
-        write(
-            root,
-            "database/migrations/0000_early.php",
-            "<?php return new class {};\n",
-        );
+        write_controller_overflow(root);
         let after = map_features_detailed(root, &db, &["ext/demo/old.c".to_string()]).unwrap();
         assert!(after.mapper_errors.iter().any(|e| e.starts_with("php:")));
 
@@ -2602,13 +2593,7 @@ mod tests {
             "composer.json",
             r#"{"name":"acme/app","require":{"laravel/framework":"^11.0"}}"#,
         );
-        for i in 1..=501 {
-            write(
-                root,
-                &format!("database/migrations/m_{i:04}.php"),
-                "<?php return new class {};\n",
-            );
-        }
+        write_controller_overflow(root);
 
         let db = Database::open_in_memory().unwrap();
         // Seed an already-empty stored php-ext-source-group matching the same feature_id
@@ -2662,6 +2647,65 @@ mod tests {
             .map(|e| e.symbol.as_str())
             .collect();
         assert_eq!(syms, vec!["new_fn"]);
+    }
+
+    #[test]
+    fn large_laravel_migration_and_test_dirs_keep_the_php_pass_complete() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(root, "artisan", "#!/usr/bin/env php\n");
+        write(
+            root,
+            "composer.json",
+            r#"{"name":"acme/app","require":{"laravel/framework":"^11.0"}}"#,
+        );
+        for i in 0..=600 {
+            write(
+                root,
+                &format!("database/migrations/m_{i:04}.php"),
+                "<?php return new class {};\n",
+            );
+            write(root, &format!("tests/Feature/F{i:04}Test.php"), "<?php\n");
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        for pass in 0..2 {
+            let outcome = map_features_detailed(root, &db, &[]).unwrap();
+            assert!(
+                outcome.mapper_errors.is_empty(),
+                "pass {pass}: grouped Laravel directories past their membership cap must not make the pass partial: {:?}",
+                outcome.mapper_errors
+            );
+        }
+        let php = db
+            .list_features(None, Some(Language::Php), None, 100)
+            .unwrap();
+        for (label, group) in [
+            (
+                "migrations",
+                php.iter().find(|f| f.source == "laravel-migration"),
+            ),
+            (
+                "tests/Feature",
+                php.iter().find(|f| f.entry_path == "tests/Feature"),
+            ),
+        ] {
+            let group = group.unwrap_or_else(|| panic!("{label} group missing: {php:?}"));
+            assert!(
+                group.summary.contains("(500 files)"),
+                "{label} file count must stop at the 500 cap: {}",
+                group.summary
+            );
+            assert_eq!(
+                group
+                    .files
+                    .iter()
+                    .filter(|f| f.role == FeatureFileRole::Owned)
+                    .count(),
+                50,
+                "{label} must own the first 50 files"
+            );
+        }
     }
 
     #[test]

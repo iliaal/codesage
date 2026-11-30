@@ -1767,7 +1767,7 @@ fn laravel_grouped_dir_seed(
     if !is_safe_dir(root, &base) {
         return Ok(Vec::new());
     }
-    let files = walk_php_files(ctx, &base, 500);
+    let files = walk_php_group_files(ctx, &base, 500);
     if files.is_empty() {
         return Ok(Vec::new());
     }
@@ -1803,7 +1803,7 @@ fn laravel_test_suites(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
         if !is_safe_dir(root, &base) {
             continue;
         }
-        let files = walk_php_files(ctx, &base, 500);
+        let files = walk_php_group_files(ctx, &base, 500);
         if files.is_empty() {
             continue;
         }
@@ -1848,20 +1848,29 @@ fn php_declared_class_fqcn(source: &str) -> Option<String> {
     Some(format!("{ns}\\{class}"))
 }
 
+/// PHP files under `dir` for mappers that emit one feature per file: past
+/// `max` files the pass is partial, so features beyond the cap are preserved
+/// rather than collected as stale.
 fn walk_php_files(ctx: &MapperContext, dir: &Path, max: usize) -> Vec<String> {
-    // Raw-walk cap: `max` counts .php files, but walk_files caps total
-    // entries walked. 20x headroom covers directories where .php files are
-    // a minority without unbounding the walk.
-    let mut out: Vec<String> = ctx
-        .walk_files(dir, max.saturating_mul(20))
-        .into_iter()
-        .filter(|rel| rel.ends_with(".php"))
-        .collect();
-    if out.len() > max {
-        ctx.record_truncation(dir, max);
-        out.truncate(max);
+    ctx.walk_files_matching(dir, max, |rel| rel.ends_with(".php"))
+}
+
+/// PHP files under `dir` for one grouped feature, which owns a prefix of them
+/// and reports their count. The cap keeps the first `max` files of a sorted
+/// walk, so the result is the same on every pass and the feature itself always
+/// survives; a large migration or test directory must not make every pass
+/// partial.
+fn walk_php_group_files(ctx: &MapperContext, dir: &Path, max: usize) -> Vec<String> {
+    let found = ctx.walk_files_matching(dir, max.saturating_mul(20), |rel| rel.ends_with(".php"));
+    if found.len() > max {
+        tracing::debug!(
+            dir = %dir.display(),
+            found = found.len(),
+            cap = max,
+            "PHP group membership capped"
+        );
     }
-    out
+    found.into_iter().take(max).collect()
 }
 
 fn dedup_seed_files(mut v: Vec<SeedFile>) -> Vec<SeedFile> {
