@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Model downloads through an HTTP proxy percent-decode the user name and password from `HTTPS_PROXY`/`HTTP_PROXY`; write a literal `%` in proxy credentials as `%25`.
+
 ## [0.57.1] - 2026-11-30
 
 ### Fixed

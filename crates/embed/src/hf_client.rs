@@ -1310,7 +1310,7 @@ impl<In: Transport> Connector<In> for Ipv6AwareRustlsConnector {
             .map_err(|e| ureq::Error::Other(Box::new(e)))?;
         let stream = StreamOwned {
             conn,
-            sock: TransportAdapter::new(transport.boxed()),
+            sock: TransportAdapter::new(transport.boxed(), details.current_time.clone()),
         };
         let buffers = LazyBuffers::new(
             details.config.input_buffer_size(),
@@ -5025,10 +5025,7 @@ mod tests {
             }
         }
 
-        let no_timeout = NextTimeout {
-            after: ureq::unversioned::transport::time::Duration::NotHappening,
-            reason: ureq::Timeout::Global,
-        };
+        let no_timeout = NextTimeout::default();
 
         // 1. Single-chunk complete CONNECT header exceeding 64 KiB must fail deterministically
         //    on the terminator-offset check (`header_end > MAX_PROXY_HEADER_BYTES`).
