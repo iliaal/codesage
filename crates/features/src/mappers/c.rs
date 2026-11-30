@@ -26,11 +26,9 @@ impl FeatureMapper for CCppMapper {
     }
     fn map(&self, ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
         let root = ctx.root;
-        let files: Vec<String> = ctx
-            .walk_files(root, 50_000)
-            .into_iter()
-            .filter(|p| is_c_or_cpp_source(p) || is_makefile(p) || is_cmake(p))
-            .collect();
+        let files: Vec<String> = ctx.walk_files_matching(root, 50_000, |p| {
+            is_c_or_cpp_source(p) || is_makefile(p) || is_cmake(p)
+        });
         if files.is_empty() {
             return Ok(Vec::new());
         }
@@ -564,10 +562,8 @@ fn main_function_targets(
         match fs::metadata(&abs) {
             Ok(meta) if meta.len() <= 2_000_000 => {}
             Ok(meta) => {
-                ctx.record_read_error(format!(
-                    "`{rel}` exceeds 2000000-byte C/C++ scan limit ({} bytes)",
-                    meta.len()
-                ));
+                // Deterministic skip, like `MapperContext::read_source_file`.
+                tracing::debug!(path = %rel, bytes = meta.len(), "C/C++ main scan skipped file over 2000000-byte limit");
                 continue;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,

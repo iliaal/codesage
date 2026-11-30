@@ -27,11 +27,8 @@ pub(super) fn seed_mcp_servers(
             .as_ref()
             .is_none_or(|roots| roots.iter().any(|path| root_namespace_uncertain(ctx, path))),
     };
-    for entry in ctx.walk_files(&pkg_dir.join("src"), 10_000) {
-        if !entry.ends_with(".rs")
-            || !ctx.allowed(&entry)
-            || codesage_parser::discover::is_test_like_path(&entry)
-        {
+    for entry in ctx.walk_files_matching(&pkg_dir.join("src"), 10_000, |rel| rel.ends_with(".rs")) {
+        if !ctx.allowed(&entry) || codesage_parser::discover::is_test_like_path(&entry) {
             continue;
         }
         let Some(source) = ctx.read_source_file(&ctx.root.join(&entry)) else {
@@ -221,7 +218,7 @@ fn cargo_roots(
         }
         let bin_dir = pkg_dir.join("src/bin");
         let mut names = BTreeSet::new();
-        for entry in ctx.walk_files(&bin_dir, 10_000) {
+        for entry in ctx.walk_files_matching(&bin_dir, 10_000, |rel| rel.ends_with(".rs")) {
             let path = ctx.root.join(&entry);
             let relative = path.strip_prefix(&bin_dir).ok()?;
             let parts: Vec<_> = relative.components().collect();

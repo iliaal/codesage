@@ -195,6 +195,7 @@ pub(crate) enum BoundedRead {
     Content(String),
     Missing,
     TooLarge { bytes: u64, cap: u64 },
+    NotUtf8,
     Error(String),
 }
 
@@ -215,6 +216,7 @@ pub(crate) fn read_file_bounded_checked(path: &Path) -> BoundedRead {
     match fs::read_to_string(path) {
         Ok(raw) => BoundedRead::Content(raw),
         Err(err) if is_missing_path_error(&err) => BoundedRead::Missing,
+        Err(err) if err.kind() == ErrorKind::InvalidData => BoundedRead::NotUtf8,
         Err(err) => BoundedRead::Error(err.to_string()),
     }
 }

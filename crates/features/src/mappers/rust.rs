@@ -182,9 +182,9 @@ fn library_owned_files(ctx: &MapperContext, pkg_dir: &Path, entry_path: &str) ->
     }
     // walk_files yields root-relative paths; include the workspace member prefix.
     let bin_prefix = format!("{}/", rel_path(ctx.root, &src_dir.join("bin")));
-    ctx.walk_files(&src_dir, 10_000)
+    ctx.walk_files_matching(&src_dir, 10_000, |rel| rel.ends_with(".rs"))
         .into_iter()
-        .filter(|rel| rel.ends_with(".rs") && rel != entry_path && !rel.starts_with(&bin_prefix))
+        .filter(|rel| rel != entry_path && !rel.starts_with(&bin_prefix))
         .filter(|rel| ctx.allowed(rel))
         .map(|rel| SeedFile {
             path: rel,

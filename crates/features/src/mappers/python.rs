@@ -1171,25 +1171,31 @@ fn ensure_leading_slash(p: &str) -> String {
     }
 }
 
-/// Scan tests/, test/, and src/ for up to 200 runnable pytest files total.
-/// Group by top-level root so nested suites remain one feature.
+/// Scan tests/, test/, and src/ for runnable pytest files, listing at most 200
+/// per suite. Group by top-level root so nested suites remain one feature.
 fn pytest_test_suites(ctx: &MapperContext, test_cmd: Option<&str>) -> Result<Vec<FeatureSeed>> {
     let root = ctx.root;
     let scan_dirs = ["tests", "test", "src"];
     const PYTEST_FILE_CAP: usize = 200;
     let mut test_files: Vec<String> = Vec::new();
-    'outer: for dir in scan_dirs {
+    for dir in scan_dirs {
         let abs = root.join(dir);
         if !is_safe_dir(root, &abs) {
             continue;
         }
-        for rel in ctx.walk_files_matching(&abs, 5_000, is_pytest_file) {
-            if test_files.len() == PYTEST_FILE_CAP {
-                ctx.record_truncation(&abs, PYTEST_FILE_CAP);
-                break 'outer;
-            }
-            test_files.push(rel);
+        let found = ctx.walk_files_matching(&abs, 5_000, is_pytest_file);
+        // The cap bounds one suite's membership list over a sorted walk, so the
+        // listed files are the same on every pass and the suite itself always
+        // survives; a large suite must not make every pass partial.
+        if found.len() > PYTEST_FILE_CAP {
+            tracing::debug!(
+                suite = dir,
+                found = found.len(),
+                cap = PYTEST_FILE_CAP,
+                "pytest suite membership capped"
+            );
         }
+        test_files.extend(found.into_iter().take(PYTEST_FILE_CAP));
     }
     if test_files.is_empty() {
         return Ok(Vec::new());
@@ -2397,6 +2403,45 @@ console_scripts =
             .find(|s| s.source == "setup-cfg-script" && s.entry_command.as_deref() == Some("acme"))
             .unwrap();
         assert_eq!(acme.entry_path, "acme/cli.py", "module resolution failed");
+    }
+
+    #[test]
+    fn large_pytest_suites_cap_membership_without_marking_the_pass_partial() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(root, "pyproject.toml", "[project]\nname = \"acme\"\n");
+        for i in 0..205 {
+            write(
+                root,
+                &format!("tests/test_{i:03}.py"),
+                "def test_x(): pass\n",
+            );
+        }
+        write(root, "src/acme/test_core.py", "def test_y(): pass\n");
+
+        let ctx = MapperContext::for_root(root);
+        let seeds = PythonMapper.map(&ctx).unwrap();
+        assert!(
+            ctx.take_walk_issues().is_empty(),
+            "a suite over the membership cap must not make the pass partial"
+        );
+        let suite = |label: &str| {
+            seeds
+                .iter()
+                .find(|s| {
+                    s.source == "python-test-suite" && s.entry_symbol.as_deref() == Some(label)
+                })
+                .unwrap_or_else(|| panic!("missing {label} suite"))
+        };
+        let tests = suite("tests");
+        assert_eq!(tests.tests.len(), 200);
+        assert_eq!(tests.tests[0].path, "tests/test_000.py");
+        assert_eq!(tests.tests[199].path, "tests/test_199.py");
+        assert_eq!(
+            suite("src").tests.len(),
+            1,
+            "a later suite must not be cut off by an earlier one"
+        );
     }
 
     #[test]

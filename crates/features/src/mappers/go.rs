@@ -89,10 +89,7 @@ fn read_module_path(ctx: &MapperContext, go_mod: &Path) -> Option<String> {
 fn discover_packages(ctx: &MapperContext, module_path: Option<&str>) -> Result<Vec<GoPackage>> {
     let root = ctx.root;
     let mut by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for rel in ctx.walk_files(root, 20_000) {
-        if !rel.ends_with(".go") {
-            continue;
-        }
+    for rel in ctx.walk_files_matching(root, 20_000, |rel| rel.ends_with(".go")) {
         let (dir, _) = rel.rsplit_once('/').unwrap_or(("", rel.as_str()));
         if is_skipped_go_dir(root, dir) {
             continue;

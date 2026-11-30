@@ -1175,15 +1175,13 @@ fn react_router_routes(ctx: &MapperContext, packages: &[PackageInfo]) -> Result<
             if !is_safe_dir(root, &sub_root) {
                 continue;
             }
-            let files = ctx.walk_files(&sub_root, 10_000);
-            for rel in files {
-                if !(rel.ends_with(".tsx")
+            let files = ctx.walk_files_matching(&sub_root, 10_000, |rel| {
+                rel.ends_with(".tsx")
                     || rel.ends_with(".ts")
                     || rel.ends_with(".jsx")
-                    || rel.ends_with(".js"))
-                {
-                    continue;
-                }
+                    || rel.ends_with(".js")
+            });
+            for rel in files {
                 if is_node_test_or_decl(&rel) {
                     continue;
                 }
@@ -1401,13 +1399,10 @@ fn react_components(
             if !is_safe_dir(root, &sub_root) {
                 continue;
             }
-            let files = ctx.walk_files(&sub_root, 10_000);
+            let files = ctx.walk_files_matching(&sub_root, 10_000, is_react_component_file);
             for rel in files {
                 if per_pkg_count >= COMPONENTS_CAP_PER_PACKAGE {
                     break;
-                }
-                if !is_react_component_file(&rel) {
-                    continue;
                 }
                 if route_owned.contains(&rel) {
                     continue;
@@ -1498,9 +1493,10 @@ fn node_server_routes(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
     )?;
 
     {
-        let files = ctx.walk_files(root, 10_000);
-        for rel in files {
-            if !(rel.ends_with(".ts")
+        // The cap counts only candidate sources, so unrelated files in a large
+        // tree cannot truncate the walk and mark every pass partial.
+        let files = ctx.walk_files_matching(root, 10_000, |rel| {
+            (rel.ends_with(".ts")
                 || rel.ends_with(".tsx")
                 || rel.ends_with(".mts")
                 || rel.ends_with(".cts")
@@ -1508,12 +1504,9 @@ fn node_server_routes(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
                 || rel.ends_with(".mjs")
                 || rel.ends_with(".cjs")
                 || rel.ends_with(".jsx"))
-            {
-                continue;
-            }
-            if is_node_test_or_decl(&rel) {
-                continue;
-            }
+                && !is_node_test_or_decl(rel)
+        });
+        for rel in files {
             let abs = root.join(&rel);
             let Some(raw) = ctx.read_source_file(&abs) else {
                 continue;

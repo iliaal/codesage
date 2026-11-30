@@ -79,12 +79,15 @@ pub fn map_features_detailed(
     let all_files = walk.files;
     let walk_truncated = walk.truncated;
     let walk_had_errors = !walk.errors.is_empty();
+    // Seeds never come from this walk, so a truncated walk does not block
+    // stale-feature GC or fail the index: it only limits nearby-test discovery,
+    // and `finalize_record_for_persistence` merges each feature's prior tests
+    // and trust boundaries.
+    // Large trees stay over the cap on every pass, so failing would be permanent.
     if walk_truncated {
-        let note = format!(
-            "walk: repository file walk exceeded {MAPPER_WALK_CAP}-file limit; nearby-test discovery and stale-feature GC skipped"
+        tracing::warn!(
+            "repository file walk exceeded {MAPPER_WALK_CAP}-file limit; nearby-test discovery and Java boundary updates skipped"
         );
-        tracing::warn!("{note}");
-        mapper_errors.push(note);
     }
     for err in walk.errors {
         let note = format!("walk: directory traversal error: {err}");
@@ -1530,6 +1533,66 @@ mod tests {
     }
 
     #[test]
+    fn content_limits_and_non_candidate_files_keep_the_pass_complete() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "package.json",
+            r#"{"name":"svc","dependencies":{"express":"^4.19.0"}}"#,
+        );
+        write(
+            root,
+            "src/server.js",
+            "const express = require('express');\nconst app = express();\napp.get('/health', (req, res) => res.send('ok'));\n",
+        );
+        write(root, "tool/main.c", "int main(void) { return 0; }\n");
+        let db = Database::open_in_memory().unwrap();
+        let initial = map_features_detailed(root, &db, &[]).unwrap();
+        assert!(
+            initial.mapper_errors.is_empty(),
+            "{:?}",
+            initial.mapper_errors
+        );
+
+        // Unrelated files past the Express walk cap and a C source over the 2 MB
+        // main scan limit (php-src ships one).
+        let noise_dir = root.join("a_noise");
+        std::fs::create_dir_all(&noise_dir).unwrap();
+        for i in 0..10_005 {
+            std::fs::write(noise_dir.join(format!("f_{i:05}.txt")), "").unwrap();
+        }
+        write(
+            root,
+            "gen/table.c",
+            &format!(
+                "int main(void) {{ return 0; }}\n// {}\n",
+                "x".repeat(2_000_050)
+            ),
+        );
+
+        let after = map_features_detailed(root, &db, &[]).unwrap();
+        assert!(
+            after.mapper_errors.is_empty(),
+            "content limits and non-candidate files must not make the pass partial: {:?}",
+            after.mapper_errors
+        );
+        assert!(
+            db.list_features(Some(FeatureKind::Route), None, None, 100)
+                .unwrap()
+                .iter()
+                .any(|f| f.entry_route.as_deref() == Some("GET /health"))
+        );
+        assert!(
+            !db.list_features(None, None, None, 500)
+                .unwrap()
+                .iter()
+                .any(|f| f.entry_path == "gen/table.c"),
+            "C source over the scan limit must be skipped"
+        );
+    }
+
+    #[test]
     fn truncated_non_excluded_walk_skips_stale_feature_gc() {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -1556,7 +1619,7 @@ mod tests {
         let noise_dir = root.join("a_noise");
         std::fs::create_dir_all(&noise_dir).unwrap();
         for i in 0..10_005 {
-            std::fs::write(noise_dir.join(format!("f_{i:05}.txt")), "").unwrap();
+            std::fs::write(noise_dir.join(format!("f_{i:05}.js")), "").unwrap();
         }
 
         let truncated = map_features_detailed(root, &db, &[]).unwrap();
@@ -1876,7 +1939,7 @@ mod tests {
         let noise_dir = root.join("a_noise");
         std::fs::create_dir_all(&noise_dir).unwrap();
         for i in 0..10_005 {
-            std::fs::write(noise_dir.join(format!("f_{i:05}.txt")), "").unwrap();
+            std::fs::write(noise_dir.join(format!("f_{i:05}.js")), "").unwrap();
         }
         let partial = map_features_detailed(root, &db, &["src/drop_me.js".to_string()]).unwrap();
         assert!(
@@ -1906,7 +1969,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_and_invalid_utf8_laravel_routes_preserve_route_handler_edges() {
+    fn oversized_and_invalid_utf8_laravel_routes_are_skipped_deterministically() {
         use codesage_protocol::FileInfo;
 
         let dir = tempdir().unwrap();
@@ -1935,35 +1998,49 @@ mod tests {
             1
         );
 
-        // 1. Oversized (> 1 MB) routes/web.php must NOT wipe RouteHandler edges.
+        // Size and encoding are content properties: the file is skipped the same
+        // way on every pass, so the pass is complete and its edges are dropped.
         let huge = format!("<?php\n// {}\n", "x".repeat(1_000_050));
         write(root, "routes/web.php", &huge);
         let after_huge = map_features_detailed(root, &db, &[]).unwrap();
         assert!(
-            !after_huge.mapper_errors.is_empty(),
-            "oversized routes/web.php must record a read error"
+            after_huge.mapper_errors.is_empty(),
+            "oversized routes/web.php must not mark the pass partial: {:?}",
+            after_huge.mapper_errors
         );
+        assert!(
+            db.find_references("App\\Http\\Controllers\\UserController\\index", None)
+                .unwrap()
+                .is_empty(),
+            "oversized routes/web.php is skipped, so its RouteHandler edges go"
+        );
+
+        // Restoring the file restores the edge, then invalid UTF-8 drops it again.
+        write(
+            root,
+            "routes/web.php",
+            "<?php\nuse App\\Http\\Controllers\\UserController;\n\
+             Route::get('/users', [UserController::class, 'index']);\n",
+        );
+        map_features_detailed(root, &db, &[]).unwrap();
         assert_eq!(
             db.find_references("App\\Http\\Controllers\\UserController\\index", None)
                 .unwrap()
                 .len(),
-            1,
-            "oversized routes/web.php must preserve existing RouteHandler references"
+            1
         );
-
-        // 2. Invalid UTF-8 routes/web.php must NOT wipe RouteHandler edges.
         std::fs::write(root.join("routes/web.php"), b"<?php \xff\xfe").unwrap();
         let after_bad_utf8 = map_features_detailed(root, &db, &[]).unwrap();
         assert!(
-            !after_bad_utf8.mapper_errors.is_empty(),
-            "invalid UTF-8 routes/web.php must record a read error"
+            after_bad_utf8.mapper_errors.is_empty(),
+            "invalid UTF-8 routes/web.php must not mark the pass partial: {:?}",
+            after_bad_utf8.mapper_errors
         );
-        assert_eq!(
+        assert!(
             db.find_references("App\\Http\\Controllers\\UserController\\index", None)
                 .unwrap()
-                .len(),
-            1,
-            "invalid UTF-8 routes/web.php must preserve existing RouteHandler references"
+                .is_empty(),
+            "invalid UTF-8 routes/web.php is skipped, so its RouteHandler edges go"
         );
     }
 
@@ -2139,11 +2216,17 @@ mod tests {
         // an unrelated mapper errors, the fresh 2-group partition set replaces the old
         // 1-group partition cleanly with all 41 files uniquely owned and <= 40 per group.
         std::fs::remove_file(root.join("database/migrations/0000_early.php")).unwrap();
+        // A truncated Express route walk makes the unrelated js mapper partial.
         write(
             root,
-            "pyproject.toml",
-            &format!("[project]\n# {}\n", "x".repeat(1_000_050)),
+            "package.json",
+            r#"{"name":"svc","dependencies":{"express":"^4.19.0"}}"#,
         );
+        let noise_dir = root.join("a_noise");
+        std::fs::create_dir_all(&noise_dir).unwrap();
+        for i in 0..10_005 {
+            std::fs::write(noise_dir.join(format!("f_{i:05}.js")), "").unwrap();
+        }
         let after_other_err = map_features_detailed(root, &db, &[]).unwrap();
         assert!(
             !after_other_err
@@ -2157,8 +2240,8 @@ mod tests {
             after_other_err
                 .mapper_errors
                 .iter()
-                .any(|e| e.starts_with("python:")),
-            "python error should trigger incomplete GC path: {:?}",
+                .any(|e| e.starts_with("js:")),
+            "js error should trigger incomplete GC path: {:?}",
             after_other_err.mapper_errors
         );
         let repartitioned = db
@@ -2276,7 +2359,7 @@ mod tests {
         let noise_dir = root.join("a_noise");
         std::fs::create_dir_all(&noise_dir).unwrap();
         for i in 0..10_005 {
-            std::fs::write(noise_dir.join(format!("f_{i:05}.txt")), "").unwrap();
+            std::fs::write(noise_dir.join(format!("f_{i:05}.js")), "").unwrap();
         }
 
         let db = Database::open_in_memory().unwrap();
@@ -2382,7 +2465,7 @@ mod tests {
     }
 
     #[test]
-    fn php_api_and_pyproject_read_failures_preserve_existing_features() {
+    fn oversized_and_invalid_utf8_php_api_and_pyproject_inputs_are_skipped() {
         let dir = tempdir().unwrap();
         let root = dir.path();
         write(root, "config.m4", "PHP_NEW_EXTENSION(demo, demo.c)\n");
@@ -2434,25 +2517,19 @@ mod tests {
 
         let after = map_features_detailed(root, &db, &[]).unwrap();
         assert!(
-            after.mapper_errors.iter().any(|e| e.starts_with("php:")),
-            "invalid UTF-8 PHP C source must mark php incomplete: {:?}",
+            after.mapper_errors.is_empty(),
+            "size and encoding limits must not mark a mapper partial: {:?}",
             after.mapper_errors
         );
         assert!(
-            after.mapper_errors.iter().any(|e| e.starts_with("python:")),
-            "oversized pyproject.toml must mark python incomplete: {:?}",
-            after.mapper_errors
-        );
-        assert_eq!(after.stats.removed, 0);
-        assert!(
-            db.list_features(None, Some(Language::Php), None, 100)
+            !db.list_features(None, Some(Language::Php), None, 100)
                 .unwrap()
                 .iter()
                 .any(|f| f.entry_symbol.as_deref() == Some("demo_ping")),
-            "PHP API feature must survive failed C source read"
+            "skipped C source must not keep its PHP API feature"
         );
         assert!(
-            db.list_features(
+            !db.list_features(
                 Some(FeatureKind::CliCommand),
                 Some(Language::Python),
                 None,
@@ -2461,8 +2538,9 @@ mod tests {
             .unwrap()
             .iter()
             .any(|f| f.entry_command.as_deref() == Some("mycli")),
-            "Python CLI script feature must survive failed pyproject.toml read"
+            "skipped pyproject.toml must not keep its CLI script feature"
         );
+        assert!(after.stats.removed >= 2, "{:?}", after.stats);
     }
 
     #[test]

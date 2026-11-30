@@ -232,9 +232,13 @@ impl<'a> MapperContext<'a> {
     }
 
     /// Read a discovered source or manifest file within the 1 MB mapper cap.
-    /// Missing files return `None` silently; unreadable, oversized, or
-    /// non-UTF-8 files record a read error on `self` so the orchestrator
-    /// preserves existing features and route edges.
+    /// Missing, oversized, and non-UTF-8 files return `None`: size and
+    /// encoding are properties of the content, so skipping them yields the
+    /// same map on every pass. Recording them as read errors would mark the
+    /// pass partial on every run for trees that ship such files (php-src
+    /// vendors a 10 MB generated C table and a Latin-1 test source). Only
+    /// I/O failures record a read error, so the orchestrator preserves
+    /// existing features and route edges.
     pub(crate) fn read_source_file(&self, path: &Path) -> Option<String> {
         let rel = rel_path(self.root, path);
         if !self.allowed(&rel) {
@@ -244,9 +248,11 @@ impl<'a> MapperContext<'a> {
             BoundedRead::Content(raw) => Some(raw),
             BoundedRead::Missing => None,
             BoundedRead::TooLarge { bytes, cap } => {
-                self.record_read_error(format!(
-                    "`{rel}` exceeds {cap}-byte mapper read limit ({bytes} bytes)"
-                ));
+                tracing::debug!(path = %rel, bytes, cap, "mapper skipped file over read limit");
+                None
+            }
+            BoundedRead::NotUtf8 => {
+                tracing::debug!(path = %rel, "mapper skipped non-UTF-8 file");
                 None
             }
             BoundedRead::Error(err) => {
