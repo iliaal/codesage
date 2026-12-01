@@ -114,12 +114,9 @@ pub fn map_features_detailed(
             .filter(|path| path.ends_with(".java") && ctx.allowed(path))
             .cloned()
             .collect();
-        match crate::trust_boundary::boundary_updates_from_source_in_context(
-            root,
-            db,
-            &java_files,
-            &context_paths,
-        ) {
+        match ctx.java_type_context(&context_paths).and_then(|context| {
+            crate::trust_boundary::boundary_updates_with_context(root, db, &java_files, &context)
+        }) {
             Ok(updates) => updates,
             Err(error) => {
                 mapper_errors.push(format!("java: {error:#}"));
@@ -1429,6 +1426,109 @@ mod tests {
                 .iter()
                 .any(|f| f.entry_route.as_deref() == Some("GET /health")),
             "GET /health lost despite a_excluded exclude pattern: {routes:?}"
+        );
+    }
+
+    fn java_context_builds() -> usize {
+        crate::java_roles::FROM_FILES_CALLS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn java_type_context_is_reused_only_for_the_same_path_list() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(root, "src/A.java", "package p; public class A {}\n");
+        write(root, "src/B.java", "package p; public class B {}\n");
+        let ctx = MapperContext::for_root(root);
+        let one = vec!["src/A.java".to_string()];
+        let two = vec!["src/A.java".to_string(), "src/B.java".to_string()];
+        let start = java_context_builds();
+
+        let first = ctx.java_type_context(&one).unwrap();
+        let again = ctx.java_type_context(&one).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+        assert_eq!(java_context_builds() - start, 1);
+
+        let wider = ctx.java_type_context(&two).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &wider));
+        assert_eq!(java_context_builds() - start, 2);
+
+        assert!(
+            ctx.java_type_context(&["src/Missing.java".to_string()])
+                .is_err()
+        );
+        let after_error = ctx.java_type_context(&two).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&wider, &after_error));
+        assert_eq!(java_context_builds() - start, 3);
+    }
+
+    #[test]
+    fn maven_mapping_builds_the_java_context_once_for_roles_and_boundaries() {
+        use codesage_protocol::{FileInfo, TrustBoundary};
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(root, "pom.xml", "<project/>");
+        let path = "src/main/java/example/Orders.java";
+        write(
+            root,
+            path,
+            "import org.springframework.web.bind.annotation.RestController;\n\
+             import java.net.http.HttpClient;\n@RestController class Orders {}\n",
+        );
+        // Client's RestController is the same-package class, which only the
+        // declaration context reveals; read alone it is Spring's.
+        let client = "src/main/java/example/Client.java";
+        write(
+            root,
+            client,
+            "package example;\nimport org.springframework.web.bind.annotation.*;\n@RestController class Client {}\n",
+        );
+        write(
+            root,
+            "src/main/java/example/RestController.java",
+            "package example;\npublic @interface RestController {}\n",
+        );
+        let db = Database::open_in_memory().unwrap();
+        for file in [path, client, "src/main/java/example/RestController.java"] {
+            db.upsert_file(&FileInfo {
+                path: file.to_string(),
+                language: Language::Java,
+                content_hash: "h".to_string(),
+                is_test: false,
+            })
+            .unwrap();
+        }
+        let start = java_context_builds();
+
+        let outcome = map_features_detailed(root, &db, &[]).unwrap();
+
+        assert!(
+            outcome.mapper_errors.is_empty(),
+            "{:?}",
+            outcome.mapper_errors
+        );
+        assert_eq!(java_context_builds() - start, 1);
+        let features = db
+            .list_features(None, Some(Language::Java), None, 100)
+            .unwrap();
+        assert_eq!(features.len(), 1, "{features:?}");
+        assert!(features[0].tags.iter().any(|tag| tag == "web-entrypoint"));
+        assert!(
+            features[0].files.iter().all(|file| file.path != client),
+            "{features:?}"
+        );
+        assert_eq!(
+            db.trust_boundaries_for_file_path(path).unwrap(),
+            vec![
+                TrustBoundary::Network,
+                TrustBoundary::UserInput,
+                TrustBoundary::ExternalApi,
+                TrustBoundary::Serialization,
+            ]
+        );
+        assert_eq!(
+            db.trust_boundaries_for_file_path(client).unwrap(),
+            Vec::<TrustBoundary>::new()
         );
     }
 

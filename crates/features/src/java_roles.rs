@@ -17,6 +17,12 @@ pub(crate) fn read_source(root: &Path, path: &str) -> Result<Vec<u8>> {
     Ok(source)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `JavaTypeContext::from_files` calls made on this test thread.
+    pub(crate) static FROM_FILES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Default)]
 pub struct JavaTypeContext {
     packages: BTreeMap<(String, String), BTreeSet<String>>,
@@ -49,6 +55,8 @@ impl JavaTypeContext {
     }
 
     pub fn from_files(root: &Path, paths: &[String]) -> Result<Self> {
+        #[cfg(test)]
+        FROM_FILES_CALLS.with(|calls| calls.set(calls.get() + 1));
         ensure!(
             paths.len() <= 50_000,
             "Java declaration discovery reached its 50000-file limit"

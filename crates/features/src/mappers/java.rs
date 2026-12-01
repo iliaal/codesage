@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use codesage_parser::parse::parse_file;
 use codesage_protocol::{FeatureConfidence, Language};
 
-use crate::java_roles::{JavaRole, JavaTypeContext, read_source, roles_with_context};
+use crate::java_roles::{JavaRole, read_source, roles_with_context};
 use crate::mappers::shared::walk_files_bounded;
 use crate::mappers::types::{FeatureMapper, FeatureSeed, MapperContext, SeedFile};
 
@@ -48,7 +48,7 @@ fn map_with_cap(ctx: &MapperContext, walk_cap: usize) -> Result<Vec<FeatureSeed>
         .filter(|path| path.ends_with(".java") && ctx.allowed(path))
         .cloned()
         .collect();
-    let context = JavaTypeContext::from_files(ctx.root, &java_paths)?;
+    let context = ctx.java_type_context(&java_paths)?;
     let mut groups: BTreeMap<(String, JavaRole), Vec<String>> = BTreeMap::new();
     for path in &paths {
         if !path.ends_with(".java") || !ctx.allowed(path) {
