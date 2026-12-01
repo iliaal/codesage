@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -1898,6 +1898,15 @@ fn run_bulk_incremental_authorized(
 struct EventAdmission {
     tx: mpsc::SyncSender<Event>,
     lost: Arc<AtomicBool>,
+    unwatchable: Arc<Mutex<UnwatchablePaths>>,
+}
+
+/// Directories below a watch root that a registration already retried after failing to watch them.
+#[derive(Default)]
+struct UnwatchablePaths {
+    paths: HashSet<PathBuf>,
+    bytes: usize,
+    overflowed: bool,
 }
 
 impl EventAdmission {
@@ -1907,9 +1916,54 @@ impl EventAdmission {
             Self {
                 tx,
                 lost: Arc::new(AtomicBool::new(false)),
+                unwatchable: Arc::default(),
             },
             rx,
         )
+    }
+
+    /// notify reports a directory its recursive walk could not watch through the event callback,
+    /// and every re-registration walks into the same failure. Retry each such directory once,
+    /// then wait for an event naming it before treating it as lost coverage again.
+    fn is_repeated_descendant_failure(&self, root: &Path, error: &notify::Error) -> bool {
+        if matches!(error.kind, notify::ErrorKind::MaxFilesWatch)
+            || error.paths.is_empty()
+            || !error.paths.iter().all(|path| {
+                path.strip_prefix(root)
+                    .is_ok_and(|relative| relative.components().count() > 1)
+            })
+        {
+            return false;
+        }
+        let mut known = self
+            .unwatchable
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if error.paths.iter().all(|path| known.paths.contains(path)) {
+            tracing::debug!(paths = ?error.paths, error = %error, "directory below a watch root remains unwatchable");
+            return true;
+        }
+        let added: Vec<&PathBuf> = error
+            .paths
+            .iter()
+            .filter(|path| !known.paths.contains(*path))
+            .collect();
+        let bytes = added
+            .iter()
+            .map(|path| path.as_os_str().len())
+            .fold(known.bytes, usize::saturating_add);
+        if known.paths.len() + added.len() > PENDING_PATH_LIMIT || bytes > PENDING_PATH_BYTES {
+            if known.overflowed {
+                tracing::warn!(paths = ?error.paths, error = %error, "cannot watch directory below a watch root; too many to track for retry");
+                return true;
+            }
+            known.overflowed = true;
+        } else {
+            known.paths.extend(added.into_iter().cloned());
+            known.bytes = bytes;
+        }
+        tracing::warn!(paths = ?error.paths, error = %error, "cannot watch directory below a watch root; reconciling once");
+        false
     }
 
     fn admit(&self, result: Result<Event, notify::Error>) {
@@ -1926,6 +1980,18 @@ impl EventAdmission {
             EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
         ) {
             return;
+        }
+        {
+            let mut known = self
+                .unwatchable
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for path in &event.paths {
+                if known.paths.remove(path) {
+                    known.bytes = known.bytes.saturating_sub(path.as_os_str().len());
+                    self.lost.store(true, Ordering::Release);
+                }
+            }
         }
         if event.paths.len() > EVENT_PATH_LIMIT
             || event
@@ -1967,13 +2033,15 @@ fn pending_work_exceeds_budget(lengths: impl Iterator<Item = usize>) -> bool {
 fn event_watcher(admission: EventAdmission, project_root: &Path) -> Result<RecommendedWatcher> {
     let root = project_root.to_path_buf();
     notify::recommended_watcher(move |mut res: Result<Event, notify::Error>| {
-        if let Ok(event) = &mut res
-            && !event.need_rescan()
-        {
-            event.paths.retain(|path| relevant_watch_path(&root, path));
-            if event.paths.is_empty() {
-                return;
+        match &mut res {
+            Ok(event) if !event.need_rescan() => {
+                event.paths.retain(|path| relevant_watch_path(&root, path));
+                if event.paths.is_empty() {
+                    return;
+                }
             }
+            Err(error) if admission.is_repeated_descendant_failure(&root, error) => return,
+            _ => {}
         }
         admission.admit(res);
     })
@@ -3426,6 +3494,224 @@ mod tests {
             .unwrap();
             await_watcher_condition(|| db.symbol_exists("new_watch_now_live").unwrap());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct RestoreMode(Vec<PathBuf>);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for path in &self.0 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn counted_watch_tree(
+        config: StateWatcherConfig,
+    ) -> (RunningWatcher, Arc<std::sync::atomic::AtomicUsize>) {
+        let registrations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = registrations.clone();
+        let watcher =
+            RunningWatcher::start_with_registration(config, move |watcher, root, filter| {
+                let registered = watch_tree(watcher, root, filter);
+                counted.fetch_add(1, Ordering::AcqRel);
+                registered
+            });
+        (watcher, registrations)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[track_caller]
+    fn await_watch_settled(root: &Path, registrations: &std::sync::atomic::AtomicUsize) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while read_status(root).is_none_or(|status| status.reconciliation_pending) {
+            assert!(
+                Instant::now() < deadline,
+                "reconciliation still pending after {} watch registrations",
+                registrations.load(Ordering::Acquire)
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let settled = registrations.load(Ordering::Acquire);
+        std::thread::sleep(BULK_COOLDOWN + Duration::from_secs(1));
+        assert_eq!(
+            registrations.load(Ordering::Acquire),
+            settled,
+            "watch registration repeated after reconciliation settled"
+        );
+        assert!(read_status(root).is_some_and(|status| !status.reconciliation_pending));
+        settled
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_ignored_descendant_does_not_cycle_watch_registration() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: root bypasses directory permissions");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join(".codesage")).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src/data/locked")).unwrap();
+        std::fs::write(root.join(".gitignore"), "src/data/\n").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn initial() {}\n").unwrap();
+        std::fs::set_permissions(
+            root.join("src/data/locked"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let _restore = RestoreMode(vec![root.join("src/data/locked")]);
+        let config = test_config(root);
+        let db = Database::open(&config.db_path).unwrap();
+        let (watcher, registrations) = counted_watch_tree(config);
+        await_watcher_condition(|| db.symbol_exists("initial").unwrap());
+        assert_eq!(await_watch_settled(root, &registrations), 2);
+        std::fs::write(root.join("src/main.rs"), "fn still_watched() {}\n").unwrap();
+        await_watcher_condition(|| db.symbol_exists("still_watched").unwrap());
+        assert!(!watcher.thread.as_ref().unwrap().is_finished());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runtime_created_unreadable_ignored_descendant_settles() {
+        use std::os::unix::fs::DirBuilderExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: root bypasses directory permissions");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join(".codesage")).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src/data")).unwrap();
+        std::fs::write(root.join(".gitignore"), "src/data/\n").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn initial() {}\n").unwrap();
+        let _restore = RestoreMode(vec![root.join("src/data/late")]);
+        let config = test_config(root);
+        let db = Database::open(&config.db_path).unwrap();
+        let (_watcher, registrations) = counted_watch_tree(config);
+        await_watcher_condition(|| db.symbol_exists("initial").unwrap());
+        let before = await_watch_settled(root, &registrations);
+        std::fs::DirBuilder::new()
+            .mode(0o000)
+            .create(root.join("src/data/late"))
+            .unwrap();
+        await_watcher_condition(|| registrations.load(Ordering::Acquire) > before);
+        assert_eq!(await_watch_settled(root, &registrations), before + 1);
+        std::fs::write(root.join("src/main.rs"), "fn still_watched() {}\n").unwrap();
+        await_watcher_condition(|| db.symbol_exists("still_watched").unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_descendant_is_watched_again_after_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: root bypasses directory permissions");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join(".codesage")).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src/late")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn initial() {}\n").unwrap();
+        std::fs::set_permissions(
+            root.join("src/late"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let _restore = RestoreMode(vec![root.join("src/late")]);
+        let config = test_config(root);
+        let db = Database::open(&config.db_path).unwrap();
+        let (_watcher, registrations) = counted_watch_tree(config);
+        await_watcher_condition(|| registrations.load(Ordering::Acquire) == 2);
+        assert!(read_status(root).is_some_and(|status| status.reconciliation_pending));
+        std::fs::set_permissions(
+            root.join("src/late"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/late/added.rs"),
+            "fn added_after_chmod() {}\n",
+        )
+        .unwrap();
+        await_watcher_condition(|| db.symbol_exists("added_after_chmod").unwrap());
+        assert_eq!(await_watch_settled(root, &registrations), 3);
+        std::fs::write(
+            root.join("src/late/added.rs"),
+            "fn edited_after_chmod() {}\n",
+        )
+        .unwrap();
+        await_watcher_condition(|| db.symbol_exists("edited_after_chmod").unwrap());
+    }
+
+    #[test]
+    fn repeated_descendant_watch_failure_is_retried_once_until_an_event_names_it() {
+        let root = Path::new("/project");
+        let (admission, _rx) = EventAdmission::channel(4);
+        let denied = |path: &str| {
+            notify::Error::io(std::io::ErrorKind::PermissionDenied.into())
+                .add_path(PathBuf::from(path))
+        };
+        let descendant = denied("/project/src/data/locked");
+        assert!(!admission.is_repeated_descendant_failure(root, &descendant));
+        assert!(admission.is_repeated_descendant_failure(root, &descendant));
+
+        let watch_root = denied("/project/src");
+        let pathless = notify::Error::io(std::io::ErrorKind::PermissionDenied.into());
+        let limit = notify::Error::new(notify::ErrorKind::MaxFilesWatch)
+            .add_path(PathBuf::from("/project/src/data/locked"));
+        for error in [&watch_root, &pathless, &limit] {
+            assert!(!admission.is_repeated_descendant_failure(root, error));
+            assert!(!admission.is_repeated_descendant_failure(root, error));
+        }
+
+        assert!(!admission.lost.load(Ordering::Acquire));
+        admission.admit(Ok(Event::new(EventKind::Modify(ModifyKind::Metadata(
+            notify::event::MetadataKind::Any,
+        )))
+        .add_path(PathBuf::from("/project/src/data/locked"))));
+        assert!(admission.lost.load(Ordering::Acquire));
+        assert!(!admission.is_repeated_descendant_failure(root, &descendant));
+        assert!(admission.is_repeated_descendant_failure(root, &descendant));
+
+        let (admission, _rx) = EventAdmission::channel(4);
+        for index in 0..PENDING_PATH_LIMIT {
+            let error = denied(&format!("/project/src/full/{index}"));
+            assert!(!admission.is_repeated_descendant_failure(root, &error));
+        }
+        let untracked = denied("/project/src/full/untracked");
+        assert!(!admission.is_repeated_descendant_failure(root, &untracked));
+        assert!(admission.is_repeated_descendant_failure(root, &untracked));
+        assert!(admission.is_repeated_descendant_failure(root, &denied("/project/src/other")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_loop_descendant_does_not_cycle_watch_registration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join(".codesage")).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn initial() {}\n").unwrap();
+        std::os::unix::fs::symlink(".", root.join("src/self")).unwrap();
+        let config = test_config(root);
+        let db = Database::open(&config.db_path).unwrap();
+        let (_watcher, registrations) = counted_watch_tree(config);
+        await_watcher_condition(|| db.symbol_exists("initial").unwrap());
+        assert_eq!(await_watch_settled(root, &registrations), 2);
+        std::fs::write(root.join("src/main.rs"), "fn still_watched() {}\n").unwrap();
+        await_watcher_condition(|| db.symbol_exists("still_watched").unwrap());
     }
 
     #[test]
