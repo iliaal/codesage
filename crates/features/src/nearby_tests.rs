@@ -48,35 +48,7 @@ pub fn nearby_tests_indexed(seed: &FeatureSeed, index: &TestFileIndex) -> Vec<St
     let mut out: Vec<String> = Vec::new();
 
     // Declared prefixes precede heuristics so loose matches cannot exhaust the cap.
-    // Accept cross-language tests (e.g. .phpt for a C extension), but reserve
-    // slots for the seed's own language first.
-    let mut lang_hits: Vec<&str> = Vec::new();
-    let mut other_hits: Vec<&str> = Vec::new();
-    for prefix in &seed.test_prefixes {
-        if lang_hits.len() >= MAX_TESTS_PER_SEED {
-            break;
-        }
-        let pfx = prefix.trim_end_matches('/');
-        if pfx.is_empty() {
-            continue;
-        }
-        let pfx_slash = format!("{pfx}/");
-        let exact = if index.contains_exact(pfx) {
-            Some(pfx)
-        } else {
-            None
-        };
-        for &f in exact.iter().chain(index.with_dir_prefix(&pfx_slash)) {
-            if lang_hits.contains(&f) || other_hits.contains(&f) {
-                continue;
-            }
-            if matches_language(f, seed.language) && is_test_file(f, seed.language) {
-                lang_hits.push(f);
-            } else {
-                other_hits.push(f);
-            }
-        }
-    }
+    let (lang_hits, other_hits) = declared_prefix_hits(seed, index);
     for f in lang_hits.into_iter().chain(other_hits) {
         if out.len() >= MAX_TESTS_PER_SEED {
             break;
@@ -110,6 +82,48 @@ pub fn nearby_tests_indexed(seed: &FeatureSeed, index: &TestFileIndex) -> Vec<St
     out.dedup();
     out.truncate(MAX_TESTS_PER_SEED);
     out
+}
+
+/// Test-shaped files under `seed.test_prefixes`, split into seed-language
+/// tests and other tests (e.g. .phpt for a C extension) so the seed's own
+/// language gets the first slots. Only the first `MAX_TESTS_PER_SEED` of each
+/// list can reach the output, so the scan stops at that many seed-language
+/// hits and keeps at most that many other hits. Both lists stay that short,
+/// so the duplicate check (overlapping prefixes such as `tests/Feature` and
+/// `tests`) compares each file against at most `2 * MAX_TESTS_PER_SEED`
+/// entries instead of every earlier hit under the prefix.
+fn declared_prefix_hits<'a>(
+    seed: &'a FeatureSeed,
+    index: &'a TestFileIndex<'a>,
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    let mut lang_hits: Vec<&str> = Vec::new();
+    let mut other_hits: Vec<&str> = Vec::new();
+    for prefix in &seed.test_prefixes {
+        let pfx = prefix.trim_end_matches('/');
+        if pfx.is_empty() {
+            continue;
+        }
+        let pfx_slash = format!("{pfx}/");
+        let exact = if index.contains_exact(pfx) {
+            Some(pfx)
+        } else {
+            None
+        };
+        for &f in exact.iter().chain(index.with_dir_prefix(&pfx_slash)) {
+            if lang_hits.contains(&f) || other_hits.contains(&f) {
+                continue;
+            }
+            if matches_language(f, seed.language) && is_test_file(f, seed.language) {
+                lang_hits.push(f);
+                if lang_hits.len() >= MAX_TESTS_PER_SEED {
+                    return (lang_hits, other_hits);
+                }
+            } else if other_hits.len() < MAX_TESTS_PER_SEED {
+                other_hits.push(f);
+            }
+        }
+    }
+    (lang_hits, other_hits)
 }
 
 fn file_relates_to(seed: &FeatureSeed, stem: &str, dir: &str, candidate: &str) -> bool {
@@ -398,6 +412,174 @@ mod tests {
         ] {
             assert!(!is_c_or_cpp_test_path(path), "should NOT match: {path}");
         }
+    }
+
+    /// The declared-prefix scan before it was bounded, kept as the reference:
+    /// every hit is classified and kept, and the output takes seed-language
+    /// hits first.
+    fn declared_prefix_reference<'a>(
+        seed: &'a FeatureSeed,
+        index: &'a TestFileIndex<'a>,
+    ) -> Vec<&'a str> {
+        let mut lang_hits: Vec<&str> = Vec::new();
+        let mut other_hits: Vec<&str> = Vec::new();
+        for prefix in &seed.test_prefixes {
+            if lang_hits.len() >= MAX_TESTS_PER_SEED {
+                break;
+            }
+            let pfx = prefix.trim_end_matches('/');
+            if pfx.is_empty() {
+                continue;
+            }
+            let pfx_slash = format!("{pfx}/");
+            let exact = index.contains_exact(pfx).then_some(pfx);
+            for &f in exact.iter().chain(index.with_dir_prefix(&pfx_slash)) {
+                if lang_hits.contains(&f) || other_hits.contains(&f) {
+                    continue;
+                }
+                if matches_language(f, seed.language) && is_test_file(f, seed.language) {
+                    lang_hits.push(f);
+                } else {
+                    other_hits.push(f);
+                }
+            }
+        }
+        lang_hits
+            .into_iter()
+            .chain(other_hits)
+            .take(MAX_TESTS_PER_SEED)
+            .collect()
+    }
+
+    #[test]
+    fn declared_prefix_hits_match_the_unbounded_scan() {
+        const LANGS: [Language; 9] = [
+            Language::Rust,
+            Language::Php,
+            Language::Python,
+            Language::Go,
+            Language::Java,
+            Language::JavaScript,
+            Language::TypeScript,
+            Language::C,
+            Language::Cpp,
+        ];
+        const DIRS: [&str; 6] = [
+            "tests",
+            "tests/Feature",
+            "tests/Unit",
+            "test",
+            "ext/a/tests",
+            "src",
+        ];
+        const NAMES: [&str; 9] = [
+            "test_{}.py",
+            "{}_test.go",
+            "{}Test.php",
+            "{}.phpt",
+            "{}.test.ts",
+            "{}_test.rs",
+            "test_{}.c",
+            "{}Test.java",
+            "{}.md",
+        ];
+        const PREFIXES: [&str; 8] = [
+            "tests",
+            "tests/Feature",
+            "tests/",
+            "test",
+            "ext/a/tests",
+            "tests/Feature/1Test.php",
+            "",
+            "/",
+        ];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut nonempty = 0;
+        for _ in 0..4000 {
+            let mut all: Vec<String> = Vec::new();
+            for _ in 0..next(40) {
+                let name = NAMES[next(NAMES.len())].replace("{}", &next(8).to_string());
+                let path = format!("{}/{name}", DIRS[next(DIRS.len())]);
+                if next(6) == 0 {
+                    all.push(path.clone());
+                }
+                all.push(path);
+            }
+            let mut s = seed("src/app.c", LANGS[next(LANGS.len())]);
+            s.test_prefixes = (0..1 + next(4))
+                .map(|_| PREFIXES[next(PREFIXES.len())].to_string())
+                .collect();
+            let index = TestFileIndex::build(&all);
+            let (lang, other) = declared_prefix_hits(&s, &index);
+            let head: Vec<&str> = lang
+                .into_iter()
+                .chain(other)
+                .take(MAX_TESTS_PER_SEED)
+                .collect();
+            let reference = declared_prefix_reference(&s, &index);
+            nonempty += usize::from(!reference.is_empty());
+            assert_eq!(
+                head, reference,
+                "prefixes {:?}, files {all:?}",
+                s.test_prefixes
+            );
+        }
+        assert!(
+            nonempty > 1000,
+            "generator must exercise real hits: {nonempty}"
+        );
+    }
+
+    #[test]
+    fn declared_prefix_hits_stop_at_the_cap() {
+        // Sorted, `tests/00.phpt` .. precede `tests/test_00.py` ..: thirty
+        // other-language hits come before thirty seed-language hits.
+        let mut s = seed("src/app.py", Language::Python);
+        s.test_prefixes = vec!["tests".to_string()];
+        let mut all: Vec<String> = (0..30).map(|i| format!("tests/{i:02}.phpt")).collect();
+        all.extend((0..30).map(|i| format!("tests/test_{i:02}.py")));
+        let index = TestFileIndex::build(&all);
+        let (lang, other) = declared_prefix_hits(&s, &index);
+        assert_eq!(
+            lang,
+            [
+                "tests/test_00.py",
+                "tests/test_01.py",
+                "tests/test_02.py",
+                "tests/test_03.py",
+                "tests/test_04.py"
+            ]
+        );
+        assert_eq!(
+            other,
+            [
+                "tests/00.phpt",
+                "tests/01.phpt",
+                "tests/02.phpt",
+                "tests/03.phpt",
+                "tests/04.phpt"
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_declared_prefix_matches_nothing() {
+        // Without the empty-prefix guard, "" and "/" would scan for `/`-rooted paths.
+        let mut s = seed("src/app.py", Language::Python);
+        s.test_prefixes = vec![String::new(), "/".to_string(), "//".to_string()];
+        let all = vec![
+            "/tests/test_a.py".to_string(),
+            "tests/test_b.py".to_string(),
+        ];
+        let index = TestFileIndex::build(&all);
+        let (lang, other) = declared_prefix_hits(&s, &index);
+        assert!(lang.is_empty() && other.is_empty(), "{lang:?} {other:?}");
     }
 
     #[test]
