@@ -13,6 +13,7 @@ use anyhow::Result;
 use codesage_protocol::{FeatureConfidence, FeatureEntrypoint, FeatureKind, Language};
 use globset::GlobSet;
 
+use crate::java_roles::JavaTypeContext;
 use crate::mappers::shared::{
     BoundedRead, DirSelfCheck, ParentDirSnapshot, SubtreeStart, list_dir_children_outcome,
     list_dir_subdirs_snapshot, path_excluded, read_file_bounded_checked, rel_path,
@@ -28,6 +29,7 @@ pub struct MapperContext<'a> {
     walk_issues: Mutex<Vec<String>>,
     dir_snapshots: Mutex<HashMap<String, Arc<ParentDirSnapshot>>>,
     dir_self_checks: Mutex<HashMap<String, Arc<DirSelfCheck>>>,
+    java_context: Mutex<Option<(Vec<String>, Arc<JavaTypeContext>)>>,
     #[cfg(test)]
     dir_snapshot_loads: AtomicUsize,
 }
@@ -46,6 +48,7 @@ impl<'a> MapperContext<'a> {
             walk_issues: Mutex::new(Vec::new()),
             dir_snapshots: Mutex::new(HashMap::new()),
             dir_self_checks: Mutex::new(HashMap::new()),
+            java_context: Mutex::new(None),
             #[cfg(test)]
             dir_snapshot_loads: AtomicUsize::new(0),
         }
@@ -54,6 +57,27 @@ impl<'a> MapperContext<'a> {
     #[cfg(test)]
     pub(crate) fn dir_snapshot_loads(&self) -> usize {
         self.dir_snapshot_loads.load(Ordering::Relaxed)
+    }
+
+    /// Java declaration context for `paths`, reused while callers pass the
+    /// same list. The Maven mapper (when a `pom.xml` exists) and the boundary
+    /// update in `map_features_detailed` both pass the allowed `.java` paths
+    /// of the same bounded walk, so one mapping pass parses them once. A
+    /// different list rebuilds and replaces the entry; a failed build returns
+    /// the error and leaves the entry as it was.
+    pub(crate) fn java_type_context(&self, paths: &[String]) -> Result<Arc<JavaTypeContext>> {
+        let mut guard = self
+            .java_context
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_paths, context)) = guard.as_ref()
+            && cached_paths.as_slice() == paths
+        {
+            return Ok(Arc::clone(context));
+        }
+        let context = Arc::new(JavaTypeContext::from_files(self.root, paths)?);
+        *guard = Some((paths.to_vec(), Arc::clone(&context)));
+        Ok(context)
     }
 
     fn parent_snapshot(&self, parent_rel: &str) -> Arc<ParentDirSnapshot> {

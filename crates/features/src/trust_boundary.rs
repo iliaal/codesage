@@ -90,23 +90,23 @@ pub(crate) fn boundary_updates_from_source(
         .filter(|(_, _, language)| *language == Language::Java)
         .map(|(_, path, _)| path)
         .collect::<Vec<_>>();
-    boundary_updates_from_source_in_context(root, db, files, &paths)
+    let context = JavaTypeContext::from_files(root, &paths)?;
+    boundary_updates_with_context(root, db, files, &context)
 }
 
-pub(crate) fn boundary_updates_from_source_in_context(
+pub(crate) fn boundary_updates_with_context(
     root: &Path,
     db: &Database,
     files: &[(i64, String, Language)],
-    paths: &[String],
+    context: &JavaTypeContext,
 ) -> Result<Vec<(i64, Vec<TrustBoundary>)>> {
-    let context = JavaTypeContext::from_files(root, paths)?;
     let mut updates = Vec::with_capacity(files.len());
     for (id, path, language) in files {
         let boundaries = if *language == Language::Java {
             let source = java_roles::read_source(root, path)?;
             let tree = parse_file(&source, *language)?;
             let refs = extract_references(&tree, &source, *language, path)?;
-            derive_from_tree_with_context(&refs, *language, &tree, &source, path, &context)
+            derive_from_tree_with_context(&refs, *language, &tree, &source, path, context)
         } else {
             derive_from_refs(&indexed_references(db, *id)?, *language)
         };
