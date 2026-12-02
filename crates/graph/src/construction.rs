@@ -184,8 +184,87 @@ pub(crate) fn references_for_symbol(
     symbol: &Symbol,
     modules: &mut dyn FnMut() -> Result<Arc<crate::rust_modules::RustModules>>,
 ) -> Result<Vec<Reference>> {
+    references_for_symbol_named(db, symbol, modules, &mut NamedReferences::default())
+}
+
+/// Rows of [`Database::find_references`] by spelling, kept for one walk so
+/// that same-named definitions (every Python `__init__`, every `get`) read
+/// their candidate rows once. Retained rows are charged to a byte budget
+/// equal to [`crate::impact::WalkCache::MAX_REFERENCE_BYTES`] and at most
+/// [`crate::impact::WalkCache::MAX_SYMBOLS`] spellings are kept; a list that
+/// does not fit is read again on each lookup.
+pub(crate) struct NamedReferences {
+    rows: HashMap<String, Arc<Vec<Reference>>>,
+    bytes: usize,
+    budget: usize,
+    max_entries: usize,
+    #[cfg(test)]
+    loads: usize,
+}
+
+impl Default for NamedReferences {
+    fn default() -> Self {
+        Self::with_budget(
+            crate::impact::WalkCache::MAX_REFERENCE_BYTES,
+            crate::impact::WalkCache::MAX_SYMBOLS,
+        )
+    }
+}
+
+impl NamedReferences {
+    fn with_budget(budget: usize, max_entries: usize) -> Self {
+        Self {
+            rows: HashMap::new(),
+            bytes: 0,
+            budget,
+            max_entries,
+            #[cfg(test)]
+            loads: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loads(&self) -> usize {
+        self.loads
+    }
+
+    fn get(&mut self, db: &Database, name: &str) -> Result<Arc<Vec<Reference>>> {
+        if let Some(rows) = self.rows.get(name) {
+            return Ok(Arc::clone(rows));
+        }
+        #[cfg(test)]
+        {
+            self.loads += 1;
+        }
+        let rows = Arc::new(db.find_references(name, None)?);
+        let bytes = rows.iter().fold(
+            rows.capacity()
+                .saturating_mul(std::mem::size_of::<Reference>())
+                .saturating_add(name.len()),
+            |bytes, row| {
+                bytes
+                    .saturating_add(row.from_file.capacity())
+                    .saturating_add(row.to_name.capacity())
+                    .saturating_add(row.from_symbol.as_ref().map_or(0, String::capacity))
+            },
+        );
+        if self.rows.len() < self.max_entries && bytes <= self.budget.saturating_sub(self.bytes) {
+            self.bytes += bytes;
+            self.rows.insert(name.to_owned(), Arc::clone(&rows));
+        }
+        Ok(rows)
+    }
+}
+
+/// [`references_for_symbol`] reading candidate rows through `named`.
+pub(crate) fn references_for_symbol_named(
+    db: &Database,
+    symbol: &Symbol,
+    modules: &mut dyn FnMut() -> Result<Arc<crate::rust_modules::RustModules>>,
+    named: &mut NamedReferences,
+) -> Result<Vec<Reference>> {
     let name = crate::bundle::c_abi_function_name(db, symbol)?.unwrap_or(&symbol.name);
-    let mut rows = db.find_references(name, None)?;
+    let mut rows = named.get(db, name)?.as_ref().clone();
     if symbol.file_path.ends_with(".rs") && rust_imports_name(&rows, &symbol.name) {
         let aliased = modules()?.alias_references(db, &symbol.name, &rows)?;
         rows.extend(aliased);
@@ -193,11 +272,13 @@ pub(crate) fn references_for_symbol(
     extend_php_qualified_references(db, symbol, &mut rows)?;
     if let Some(owner) = Constructors::default().owner(db, symbol)? {
         rows.extend(
-            db.find_references(&owner.name, None)?
-                .into_iter()
+            named
+                .get(db, &owner.name)?
+                .iter()
                 .filter(|row| {
                     matches!(row.kind, ReferenceKind::Call | ReferenceKind::Instantiation)
-                }),
+                })
+                .cloned(),
         );
     }
     Ok(rows)
@@ -269,5 +350,119 @@ fn constructor_name_matches(file: &str, actual: &str, expected: &str) -> bool {
         actual.eq_ignore_ascii_case(expected)
     } else {
         actual == expected
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Two Python classes whose `__init__` definitions share one spelling,
+    /// each instantiated once from `use.py`.
+    pub(crate) fn same_named_constructors() -> (tempfile::TempDir, Database, Vec<Symbol>) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".codesage")).unwrap();
+        for (file, class) in [("a.py", "A"), ("b.py", "B")] {
+            std::fs::write(
+                root.path().join(file),
+                format!("class {class}:\n    def __init__(self):\n        self.x = 1\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            root.path().join("use.py"),
+            "from a import A\nfrom b import B\n\n\ndef run():\n    A()\n    B()\n",
+        )
+        .unwrap();
+        let db = Database::open(&root.path().join(".codesage/index.db")).unwrap();
+        crate::full_index(root.path(), &db, &[], false).unwrap();
+        let mut inits = db.find_symbols("__init__", None).unwrap();
+        inits.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+        assert_eq!(inits.len(), 2);
+        (root, db, inits)
+    }
+
+    fn no_modules() -> Result<Arc<crate::rust_modules::RustModules>> {
+        unreachable!("no Rust symbols in this fixture")
+    }
+
+    #[test]
+    fn shared_named_references_read_each_spelling_once_and_match_a_cold_read() {
+        let (_root, db, inits) = same_named_constructors();
+        let mut named = NamedReferences::default();
+        for init in inits.iter().chain(inits.iter()) {
+            let cold = references_for_symbol(&db, init, &mut no_modules).unwrap();
+            let warm = references_for_symbol_named(&db, init, &mut no_modules, &mut named).unwrap();
+            assert_eq!(warm, cold, "{init:?}");
+            let class = if init.file_path == "a.py" { "A" } else { "B" };
+            assert!(
+                warm.iter().any(|row| row.to_name == class
+                    && row.from_file == "use.py"
+                    && row.kind == ReferenceKind::Call),
+                "{init:?}: {warm:?}"
+            );
+            // The owner's import rows name the class but do not construct it.
+            assert!(
+                !warm
+                    .iter()
+                    .any(|row| row.to_name.ends_with(class) && row.kind != ReferenceKind::Call),
+                "{init:?}: {warm:?}"
+            );
+        }
+        // `__init__` once for both definitions, plus each owner class once.
+        assert_eq!(named.loads, 3);
+        assert_eq!(named.rows.len(), 3);
+    }
+
+    #[test]
+    fn named_references_over_budget_are_read_again() {
+        let (_root, db, _inits) = same_named_constructors();
+        let mut probe = NamedReferences::default();
+        probe.get(&db, "A").unwrap();
+        let a = probe.bytes;
+        probe.get(&db, "B").unwrap();
+        let b = probe.bytes - a;
+        assert!(a > 0 && b > 0);
+        // The charge is the row slots, every owned string and the key.
+        let rows = db.find_references("A", None).unwrap();
+        let charge = rows.capacity() * std::mem::size_of::<Reference>()
+            + rows
+                .iter()
+                .map(|row| {
+                    row.from_file.capacity()
+                        + row.to_name.capacity()
+                        + row.from_symbol.as_ref().map_or(0, String::capacity)
+                })
+                .sum::<usize>()
+            + "A".len();
+        assert!(rows.iter().any(|row| row.from_symbol.is_some()), "{rows:?}");
+        assert_eq!(a, charge);
+        // A list that exactly fills the remaining budget is kept.
+        let mut exact = NamedReferences::with_budget(a, 1);
+        exact.get(&db, "A").unwrap();
+        exact.get(&db, "A").unwrap();
+        assert_eq!((exact.bytes, exact.loads, exact.rows.len()), (a, 1, 1));
+        // Either list fits the budget alone, but not both.
+        let mut named = NamedReferences::with_budget(a + b - 1, 2);
+        let first = named.get(&db, "A").unwrap();
+        assert_eq!(named.bytes, a);
+        let second = named.get(&db, "B").unwrap();
+        assert_eq!(named.bytes, a);
+        assert_eq!(named.get(&db, "A").unwrap(), first);
+        assert_eq!(named.loads, 2);
+        assert_eq!(named.get(&db, "B").unwrap(), second);
+        assert_eq!(named.loads, 3);
+        assert_eq!(named.rows.len(), 1);
+        // Both lists fit the bytes, but only one spelling fits the entry cap.
+        let mut capped = NamedReferences::with_budget(a + b, 1);
+        capped.get(&db, "A").unwrap();
+        capped.get(&db, "B").unwrap();
+        capped.get(&db, "B").unwrap();
+        assert_eq!((capped.bytes, capped.loads, capped.rows.len()), (a, 3, 1));
+        let mut roomy = NamedReferences::with_budget(a + b, 2);
+        roomy.get(&db, "A").unwrap();
+        roomy.get(&db, "B").unwrap();
+        roomy.get(&db, "B").unwrap();
+        assert_eq!((roomy.bytes, roomy.loads, roomy.rows.len()), (a + b, 2, 2));
     }
 }
