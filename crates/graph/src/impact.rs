@@ -110,6 +110,11 @@ type ResolvedDefinitions = Arc<Vec<DefinitionKey>>;
 #[derive(Default)]
 pub(crate) struct WalkCache {
     references: HashMap<DefinitionKey, Arc<Vec<Reference>>>,
+    /// Each distinct list retained in `references`, by
+    /// [`reference_list_fingerprint`]. Definitions whose callsites resolve to
+    /// an equal list share one allocation, charged to `MAX_REFERENCE_BYTES`
+    /// once; later keys are charged only their own key bytes.
+    reference_lists: HashMap<u64, Vec<Arc<Vec<Reference>>>>,
     resolutions: HashMap<(String, String), ResolvedDefinitions>,
     caller_imports: HashMap<String, Arc<Vec<String>>>,
     reference_bytes: usize,
@@ -189,26 +194,54 @@ impl WalkCache {
         }
         let raw =
             crate::construction::references_for_symbol(db, sym, &mut || self.rust_modules(db))?;
-        let rows = Arc::new(resolve_references_to_symbol(db, sym, raw, Some(self))?);
-        let bytes = rows.iter().fold(
-            rows.capacity()
-                .saturating_mul(std::mem::size_of::<Reference>())
-                .saturating_add(key.0.capacity())
-                .saturating_add(key.1.capacity()),
-            |bytes, row| {
-                bytes
-                    .saturating_add(row.from_file.capacity())
-                    .saturating_add(row.to_name.capacity())
-                    .saturating_add(row.from_symbol.as_ref().map_or(0, String::capacity))
-            },
-        );
+        let rows = resolve_references_to_symbol(db, sym, raw, Some(self))?;
+        Ok(self.retain_references(key, rows))
+    }
+
+    /// Retain `rows` under `key` when the entry and byte budgets allow, and
+    /// return them. A list equal to one already retained is stored as that
+    /// list, charged only the key's bytes.
+    fn retain_references(
+        &mut self,
+        key: DefinitionKey,
+        rows: Vec<Reference>,
+    ) -> Arc<Vec<Reference>> {
+        let fingerprint = reference_list_fingerprint(&rows);
+        let key_bytes = key.0.capacity().saturating_add(key.1.capacity());
+        let retained = self
+            .reference_lists
+            .get(&fingerprint)
+            .and_then(|lists| lists.iter().find(|list| list.as_slice() == rows.as_slice()));
+        let (rows, bytes, new_list) = match retained {
+            Some(list) => (Arc::clone(list), key_bytes, false),
+            None => {
+                let bytes = rows.iter().fold(
+                    rows.capacity()
+                        .saturating_mul(std::mem::size_of::<Reference>())
+                        .saturating_add(key_bytes),
+                    |bytes, row| {
+                        bytes
+                            .saturating_add(row.from_file.capacity())
+                            .saturating_add(row.to_name.capacity())
+                            .saturating_add(row.from_symbol.as_ref().map_or(0, String::capacity))
+                    },
+                );
+                (Arc::new(rows), bytes, true)
+            }
+        };
         if self.entry_count() < Self::MAX_SYMBOLS
             && bytes <= Self::MAX_REFERENCE_BYTES.saturating_sub(self.reference_bytes)
         {
             self.reference_bytes += bytes;
+            if new_list {
+                self.reference_lists
+                    .entry(fingerprint)
+                    .or_default()
+                    .push(Arc::clone(&rows));
+            }
             self.references.insert(key, Arc::clone(&rows));
         }
-        Ok(rows)
+        rows
     }
 
     fn entry_count(&self) -> usize {
@@ -1743,6 +1776,20 @@ fn definition_keys(symbols: Vec<Symbol>) -> ResolvedDefinitions {
     )
 }
 
+/// Hash of each row's callsite position (file, line, column), used to find
+/// an equal list already retained by [`WalkCache::references`]; equality is
+/// still checked on the whole rows.
+fn reference_list_fingerprint(rows: &[Reference]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for row in rows {
+        row.from_file.hash(&mut hasher);
+        row.line.hash(&mut hasher);
+        row.col.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Source columns separate same-line methods; kind separates macro and value namespaces.
 pub(crate) fn symbol_identity_key(sym: &Symbol) -> DefinitionKey {
     (
@@ -2517,6 +2564,168 @@ mod tests {
         assert!(cache.references(&db, &different_name).unwrap().is_empty());
         assert_eq!(cache.resolution_loads, 2);
         assert_eq!(cache.resolution_hits, 6);
+    }
+
+    /// Three same-named definitions that every callsite resolves to, so each
+    /// one's reverse edges are the same list.
+    fn setup_shared_callsite_project() -> (Database, Vec<Symbol>) {
+        let db = Database::open_in_memory().unwrap();
+        db.execute_raw_for_tests(
+            "INSERT INTO files (id, path, language, content_hash) VALUES
+                (1, 'a.js', 'javascript', 'a'),
+                (2, 'b.js', 'javascript', 'b'),
+                (3, 'c.js', 'javascript', 'c');
+             INSERT INTO symbols
+                (file_id, name, qualified_name, kind, line_start, line_end, col_start, col_end)
+                VALUES (1, 'request', 'request', 'constant', 1, 1, 4, 34),
+                       (2, 'request', 'request', 'constant', 1, 1, 4, 34),
+                       (3, 'request', 'request', 'constant', 2, 2, 4, 34);
+             INSERT INTO refs (from_file_id, from_symbol, to_name, to_name_tail, kind, line, col) VALUES
+                (1, 'request', 'request', 'request', 'import_binding', 1, 4),
+                (1, 'request', 'supertest', 'supertest', 'import', 1, 22),
+                (1, NULL, 'request', 'request', 'call', 3, 2),
+                (2, 'request', 'request', 'request', 'import_binding', 1, 4),
+                (2, 'request', 'supertest', 'supertest', 'import', 1, 22),
+                (2, NULL, 'request', 'request', 'call', 5, 2),
+                (3, 'request', 'request', 'request', 'import_binding', 2, 4),
+                (3, 'request', 'supertest', 'supertest', 'import', 2, 22),
+                (3, NULL, 'request', 'request', 'call', 4, 2);",
+        )
+        .unwrap();
+        let mut symbols = db.find_symbols("request", None).unwrap();
+        symbols.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+        assert_eq!(symbols.len(), 3);
+        (db, symbols)
+    }
+
+    #[test]
+    fn definitions_with_equal_callsites_share_one_retained_list() {
+        let (db, symbols) = setup_shared_callsite_project();
+        let mut cache = WalkCache::default();
+        let lists: Vec<_> = symbols
+            .iter()
+            .map(|sym| {
+                let actual = cache.references(&db, sym).unwrap();
+                assert_same_references(&actual, &references_for_symbol(&db, sym).unwrap());
+                assert_eq!(actual.len(), 6);
+                actual
+            })
+            .collect();
+        assert!(lists.iter().all(|list| Arc::ptr_eq(list, &lists[0])));
+        assert_eq!(cache.references.len(), 3);
+        assert_eq!(
+            cache.reference_lists.values().map(Vec::len).sum::<usize>(),
+            1
+        );
+        for (sym, list) in symbols.iter().zip(&lists) {
+            assert!(Arc::ptr_eq(&cache.references(&db, sym).unwrap(), list));
+        }
+        assert_eq!(cache.hits, 3);
+    }
+
+    fn callsite_rows() -> Vec<Reference> {
+        ["a.js", "b.js"]
+            .into_iter()
+            .map(|file| Reference {
+                macro_mask: 0,
+                from_file: file.to_string(),
+                from_symbol: None,
+                to_name: "request".to_string(),
+                kind: ReferenceKind::Call,
+                line: 3,
+                col: 2,
+                lazy: false,
+                type_checking: false,
+                to: None,
+                from_line: None,
+                is_test: false,
+            })
+            .collect()
+    }
+
+    fn callsite_key(file: &str) -> DefinitionKey {
+        (
+            file.to_string(),
+            "request".to_string(),
+            1,
+            4,
+            SymbolKind::Constant,
+        )
+    }
+
+    #[test]
+    fn equal_reference_lists_after_the_first_are_charged_only_their_key() {
+        let mut cache = WalkCache::default();
+        let first = cache.retain_references(callsite_key("a.js"), callsite_rows());
+        let key = callsite_key("b.js");
+        let key_bytes = key.0.capacity() + key.1.capacity();
+        assert!(cache.reference_bytes > key_bytes);
+        cache.reference_bytes = WalkCache::MAX_REFERENCE_BYTES - key_bytes;
+        let second = cache.retain_references(key.clone(), callsite_rows());
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&cache.references[&key], &first));
+        assert_eq!(cache.reference_bytes, WalkCache::MAX_REFERENCE_BYTES);
+        assert_eq!(
+            cache.reference_lists.values().map(Vec::len).sum::<usize>(),
+            1
+        );
+    }
+
+    #[test]
+    fn reference_lists_sharing_callsite_positions_but_not_rows_stay_apart() {
+        let rows = callsite_rows();
+        let mut renamed = callsite_rows();
+        renamed[1].to_name = "request.agent".to_string();
+        assert_eq!(
+            reference_list_fingerprint(&rows),
+            reference_list_fingerprint(&renamed)
+        );
+        let mut cache = WalkCache::default();
+        let first = cache.retain_references(callsite_key("a.js"), rows.clone());
+        let second = cache.retain_references(callsite_key("b.js"), renamed.clone());
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(*first, rows);
+        assert_eq!(*second, renamed);
+        assert_eq!(
+            cache.reference_lists.values().map(Vec::len).sum::<usize>(),
+            2
+        );
+        assert_eq!(cache.reference_lists.len(), 1);
+    }
+
+    #[test]
+    fn reference_list_fingerprint_separates_callsite_positions() {
+        let rows = callsite_rows();
+        let fingerprint = reference_list_fingerprint(&rows);
+        let moved: [fn(&mut Reference); 3] = [
+            |row| row.from_file = "c.js".to_string(),
+            |row| row.line += 1,
+            |row| row.col += 1,
+        ];
+        for edit in moved {
+            let mut other = rows.clone();
+            edit(&mut other[0]);
+            assert_ne!(reference_list_fingerprint(&other), fingerprint);
+        }
+    }
+
+    #[test]
+    fn rejected_reference_lists_are_not_offered_for_sharing() {
+        let mut fresh = WalkCache::default();
+        fresh.retain_references(callsite_key("b.js"), callsite_rows());
+        let full_charge = fresh.reference_bytes;
+
+        let mut cache = WalkCache {
+            reference_bytes: WalkCache::MAX_REFERENCE_BYTES,
+            ..Default::default()
+        };
+        let rows = cache.retain_references(callsite_key("a.js"), callsite_rows());
+        assert_eq!(*rows, callsite_rows());
+        assert!(cache.references.is_empty());
+        assert!(cache.reference_lists.is_empty());
+        cache.reference_bytes = 0;
+        cache.retain_references(callsite_key("b.js"), callsite_rows());
+        assert_eq!(cache.reference_bytes, full_charge);
     }
 
     #[test]
