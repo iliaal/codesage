@@ -1360,8 +1360,11 @@ pub(crate) fn resolve_callee_definitions_with_lookup(
         return Ok(php_bound);
     }
     let import_refs = load_imports()?;
-    let prepared: Vec<ImportRef<'_>> = import_refs.iter().map(|imp| ImportRef::new(imp)).collect();
     let importer = Importer::new(caller_file);
+    let prepared: Vec<ImportRef<'_>> = import_refs
+        .iter()
+        .map(|imp| ImportRef::new(imp, importer))
+        .collect();
 
     // Local calls need no import edge.
     let is_local = |s: &Symbol| s.file_path == caller_file;
@@ -1514,7 +1517,13 @@ pub(crate) fn imports_name_symbol(
 ) -> bool {
     let importer = Importer::new(caller_file);
     import_refs.iter().any(|imp| {
-        prepared_import_targets_symbol(&ImportRef::new(imp), importer, to_name, symbol, modules)
+        prepared_import_targets_symbol(
+            &ImportRef::new(imp, importer),
+            importer,
+            to_name,
+            symbol,
+            modules,
+        )
     })
 }
 
@@ -1737,24 +1746,34 @@ pub(crate) fn import_refs_for_file(db: &Database, caller_file: &str) -> Result<V
 }
 
 /// An import ref with its shape read once, so matching it against every
-/// candidate of a name repeats no substring search.
+/// candidate of a name repeats no substring search. A path specifier is
+/// joined onto `importer`'s directory at most once, on first use.
 pub(crate) struct ImportRef<'a> {
     text: &'a str,
+    importer_file: &'a str,
     module_tail: Option<(&'a str, &'a str)>,
     rust_glob: bool,
     python_glob: bool,
     path_specifier: bool,
+    path_target: std::cell::OnceCell<PathTarget>,
 }
 
 impl<'a> ImportRef<'a> {
-    pub(crate) fn new(text: &'a str) -> Self {
+    pub(crate) fn new(text: &'a str, importer: Importer<'a>) -> Self {
         Self {
             text,
+            importer_file: importer.file,
             module_tail: text.rsplit_once("::"),
             rust_glob: text.ends_with("::*"),
             python_glob: text.ends_with(".*"),
             path_specifier: is_path_specifier(text),
+            path_target: std::cell::OnceCell::new(),
         }
+    }
+
+    fn path_target(&self) -> &PathTarget {
+        self.path_target
+            .get_or_init(|| PathTarget::new(self.text, self.importer_file))
     }
 }
 
@@ -1793,7 +1812,10 @@ fn import_ref_targets_symbol(
     }
     // JS/TS imports and C/C++ includes can name a file instead of a symbol.
     if import_ref.path_specifier {
-        return import_path_targets_file(import_ref.text, caller_file, &sym.file_path);
+        debug_assert_eq!(import_ref.importer_file, caller_file);
+        return import_ref
+            .path_target()
+            .matches(import_ref.text, &sym.file_path);
     }
     let Some((module, tail)) = import_ref.module_tail else {
         return import_ref.text == callee_name && import_ref.text == sym.name;
@@ -1813,9 +1835,10 @@ pub(crate) fn import_ref_targets_symbol_with_modules(
     sym: &Symbol,
     modules: &crate::rust_modules::RustModules,
 ) -> bool {
+    let importer = Importer::new(caller_file);
     prepared_import_targets_symbol(
-        &ImportRef::new(import_ref),
-        Importer::new(caller_file),
+        &ImportRef::new(import_ref, importer),
+        importer,
         callee_name,
         sym,
         modules,
@@ -2285,33 +2308,62 @@ fn is_complete_module_extension(ext: &str) -> bool {
 }
 
 fn import_path_targets_file(spec: &str, caller_file: &str, sym_file: &str) -> bool {
-    if caller_file.ends_with(".rs") && spec.starts_with("./") {
-        return rust_module_subtree(caller_file)
-            .and_then(|base| lexical_join(base.trim_end_matches('/'), spec))
-            .is_some_and(|path| {
-                sym_file == format!("{path}.rs") || sym_file == format!("{path}/mod.rs")
-            });
+    PathTarget::new(spec, caller_file).matches(spec, sym_file)
+}
+
+/// The part of [`import_path_targets_file`] that depends only on the
+/// specifier and its importer, so one import ref matched against many
+/// candidate files joins its path once.
+enum PathTarget {
+    /// Rust `./x` from a module file: the module path under its subtree.
+    RustModule(Option<String>),
+    /// `./x` or `../x`, joined onto the importer's directory.
+    Relative(Option<String>, ImporterDialect),
+    /// A bare JavaScript/TypeScript specifier names a package.
+    Package,
+    /// A C/C++ include or other bare path, matched as written.
+    Include,
+}
+
+impl PathTarget {
+    fn new(spec: &str, caller_file: &str) -> Self {
+        if caller_file.ends_with(".rs") && spec.starts_with("./") {
+            return Self::RustModule(
+                rust_module_subtree(caller_file)
+                    .and_then(|base| lexical_join(base.trim_end_matches('/'), spec)),
+            );
+        }
+        if spec.starts_with("./") || spec.starts_with("../") {
+            let base = caller_file.rsplit_once('/').map_or("", |(dir, _)| dir);
+            return Self::Relative(lexical_join(base, spec), importer_dialect(caller_file));
+        }
+        // A bare JavaScript/TypeScript specifier names a package, matching
+        // `import_ref_targets_file`; aliases arrive already rewritten.
+        if matches!(
+            importer_dialect(caller_file),
+            ImporterDialect::JavaScript | ImporterDialect::TypeScript
+        ) {
+            return Self::Package;
+        }
+        Self::Include
     }
-    if spec.starts_with("./") || spec.starts_with("../") {
-        let base = caller_file.rsplit_once('/').map_or("", |(dir, _)| dir);
-        return match lexical_join(base, spec) {
-            Some(resolved) => {
-                relative_file_matches(&resolved, sym_file, importer_dialect(caller_file))
-            }
-            None => false,
-        };
+
+    fn matches(&self, spec: &str, sym_file: &str) -> bool {
+        match self {
+            Self::RustModule(path) => path.as_deref().is_some_and(|path| {
+                sym_file.strip_suffix(".rs") == Some(path)
+                    || sym_file.strip_suffix("/mod.rs") == Some(path)
+            }),
+            Self::Relative(resolved, dialect) => resolved
+                .as_deref()
+                .is_some_and(|resolved| relative_file_matches(resolved, sym_file, *dialect)),
+            Self::Package => false,
+            // Do not infer extensions for package paths. Include suffixes
+            // require a separator boundary so `net/utils.h` cannot claim
+            // `net_utils.h`.
+            Self::Include => spec == sym_file || sym_file.ends_with(&format!("/{spec}")),
+        }
     }
-    // A bare JavaScript/TypeScript specifier names a package, matching
-    // `import_ref_targets_file`; aliases arrive already rewritten.
-    if matches!(
-        importer_dialect(caller_file),
-        ImporterDialect::JavaScript | ImporterDialect::TypeScript
-    ) {
-        return false;
-    }
-    // Do not infer extensions for package paths. Include suffixes require a
-    // separator boundary so `net/utils.h` cannot claim `net_utils.h`.
-    spec == sym_file || sym_file.ends_with(&format!("/{spec}"))
 }
 
 /// The importer-relative form (`./x`, `../lib/y`) of a bare JavaScript or
@@ -3302,6 +3354,68 @@ pub(crate) mod import_path_tests {
             "src/main.c",
             "include/net_utils.h"
         ));
+        assert!(import_path_targets_file("utils.h", "src/main.c", "utils.h"));
+        assert!(!import_path_targets_file(
+            "utils.h",
+            "src/main.c",
+            "src/net_utils.h"
+        ));
+    }
+
+    #[test]
+    fn rust_mod_specifiers_name_the_module_file_under_the_declaring_module() {
+        for (spec, caller, target, expected) in [
+            ("./client", "src/api.rs", "src/api/client.rs", true),
+            ("./client", "src/api.rs", "src/api/client/mod.rs", true),
+            ("./client", "src/api.rs", "src/client.rs", false),
+            ("./client", "src/api.rs", "src/api/client.rsx", false),
+            ("./util", "src/lib.rs", "src/util.rs", true),
+            ("./util", "src/lib.rs", "src/util/mod.rs", true),
+            ("./util", "src/lib.rs", "src/lib/util.rs", false),
+            ("./../../util", "src/lib.rs", "util.rs", false),
+            ("util/x.rs", "src/lib.rs", "src/util/x.rs", true),
+        ] {
+            assert_eq!(
+                import_path_targets_file(spec, caller, target),
+                expected,
+                "{spec} from {caller} -> {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_prepared_path_specifier_matches_each_candidate_file_on_its_own() {
+        let importer = Importer::new("src/client.ts");
+        let import_ref = ImportRef::new("../lib/util", importer);
+        let sym = |file: &str| Symbol {
+            name: "helper".to_string(),
+            qualified_name: "helper".to_string(),
+            kind: SymbolKind::Function,
+            file_path: file.to_string(),
+            line_start: 1,
+            line_end: 1,
+            col_start: 0,
+            col_end: 0,
+            rationale: vec![],
+            visibility: None,
+            is_test: false,
+            signature: None,
+            overloaded: false,
+            same_line_overload: false,
+        };
+        for (file, expected) in [
+            ("src/lib/util.ts", false),
+            ("lib/util.ts", true),
+            ("lib/other.ts", false),
+            ("lib/util/index.tsx", true),
+            ("src/lib/util.ts", false),
+        ] {
+            assert_eq!(
+                import_ref_targets_symbol(&import_ref, importer, "helper", &sym(file)),
+                expected,
+                "../lib/util from src/client.ts -> {file}"
+            );
+        }
     }
 }
 
