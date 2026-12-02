@@ -264,3 +264,34 @@ fn session_start_rejects_invalid_session_id() {
     assert!(session_start(dir.path(), &db, "a/b").is_err());
     assert!(session_start(dir.path(), &db, "").is_err());
 }
+
+#[test]
+fn session_end_fails_closed_when_baseline_risk_cannot_be_rescored() {
+    let (dir, db) = setup_project_with_codesage_dir();
+    write_acyclic_php(dir.path());
+    full_index(dir.path(), &db, &[], false).unwrap();
+    let snap = session_start(dir.path(), &db, "default").unwrap();
+    assert!(
+        !snap.top_risk_files.is_empty(),
+        "baseline needs top-risk files"
+    );
+
+    // An unparseable trust-boundary row makes every rescore fail while
+    // cycles and file lists still load.
+    db.execute_raw_for_tests(
+        "INSERT INTO file_trust_boundaries(file_id, boundary) SELECT id, 'bogus' FROM files;",
+    )
+    .unwrap();
+
+    let diff = session_end(dir.path(), &db, "default").unwrap();
+    assert!(diff.new_cycles.is_empty());
+    assert!(diff.risk_regressions.is_empty());
+    assert!(!diff.pass, "an unscored baseline must fail the gate closed");
+    assert!(
+        diff.summary_notes
+            .iter()
+            .any(|n| n.contains("session gate failed closed")),
+        "expected fail-closed note, got {:?}",
+        diff.summary_notes
+    );
+}
