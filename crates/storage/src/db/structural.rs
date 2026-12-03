@@ -1372,7 +1372,29 @@ impl Database {
         Ok(Some(false))
     }
 
+    /// Which load-time import statement of `initializer`, if any, first loads
+    /// module `child`. Inside a [`super::PythonMemoScope`] each
+    /// `(initializer, child)` pair is walked once.
     pub fn python_first_module_load(
+        &self,
+        initializer: &str,
+        child: &str,
+    ) -> Result<codesage_protocol::python::PythonModuleLoad> {
+        if let Some(load) = self
+            .python_memo()
+            .and_then(|memo| memo.first_load(initializer, child))
+        {
+            codesage_protocol::work::checkpoint()?;
+            return Ok(load);
+        }
+        let load = self.python_first_module_load_uncached(initializer, child)?;
+        if let Some(mut memo) = self.python_memo() {
+            memo.set_first_load(initializer, child, load);
+        }
+        Ok(load)
+    }
+
+    fn python_first_module_load_uncached(
         &self,
         initializer: &str,
         child: &str,

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use codesage_protocol::Symbol;
 use codesage_protocol::python::{
-    PythonBindingCapture, PythonBindingTarget, PythonImportSite, PythonModule,
+    PythonBindingCapture, PythonBindingTarget, PythonImportSite, PythonModule, PythonModuleLoad,
 };
 
 use super::Database;
@@ -35,8 +35,12 @@ pub(crate) struct PythonMemo {
     bindings: HashMap<BindingKey, Option<PythonBindingTarget>>,
     imports: HashMap<BindingKey, Option<PythonModule>>,
     symbols: HashMap<String, Arc<Vec<Symbol>>>,
+    /// `(initializer, child module)` to the first statement that loads it.
+    first_loads: HashMap<(String, String), PythonModuleLoad>,
     /// Estimated bytes of `bindings`, whose decoded targets dominate.
     binding_bytes: usize,
+    /// Estimated bytes of `first_loads`.
+    first_load_bytes: usize,
     /// Estimated bytes of every other answer.
     bytes: usize,
 }
@@ -48,6 +52,11 @@ impl PythonMemo {
     /// on each lookup.
     const MAX_BINDING_BYTES: usize = 32 * 1024 * 1024;
     const MAX_BYTES: usize = 16 * 1024 * 1024;
+    /// First-load answers are few (one per package initializer and child
+    /// module) and each replaces a walk of up to 32 files, so they get their
+    /// own budget and are not crowded out once the other answers fill
+    /// `MAX_BYTES`.
+    const MAX_FIRST_LOAD_BYTES: usize = 1024 * 1024;
 
     fn clear(&mut self) {
         let depth = self.depth;
@@ -136,6 +145,31 @@ impl PythonMemo {
         });
         if self.admit(key_bytes(&key).saturating_add(bytes)) {
             self.imports.insert(key, loaded.clone());
+        }
+    }
+
+    pub(super) fn first_load(&self, initializer: &str, child: &str) -> Option<PythonModuleLoad> {
+        self.first_loads
+            .get(&(initializer.to_string(), child.to_string()))
+            .copied()
+    }
+
+    pub(super) fn set_first_load(
+        &mut self,
+        initializer: &str,
+        child: &str,
+        load: PythonModuleLoad,
+    ) {
+        let bytes = std::mem::size_of::<((String, String), PythonModuleLoad)>()
+            .saturating_add(initializer.len())
+            .saturating_add(child.len());
+        if admit(
+            &mut self.first_load_bytes,
+            Self::MAX_FIRST_LOAD_BYTES,
+            bytes,
+        ) {
+            self.first_loads
+                .insert((initializer.to_string(), child.to_string()), load);
         }
     }
 }
@@ -335,6 +369,38 @@ mod tests {
         assert_eq!(module(&reader).as_deref(), Some("third"));
         drop(outer);
         assert_eq!(module(&reader).as_deref(), Some("fourth"));
+    }
+
+    #[test]
+    fn first_loads_have_their_own_budget_counting_both_names() {
+        use codesage_protocol::python::PythonModuleLoad::{Loaded, Unknown};
+
+        use super::PythonMemo;
+
+        // Other answers filling `MAX_BYTES` do not keep first loads out.
+        let mut memo = PythonMemo::default();
+        assert!(memo.admit(PythonMemo::MAX_BYTES));
+        memo.set_first_load("pkg/__init__.py", "pkg.sub", Loaded(1));
+        assert_eq!(
+            memo.first_load("pkg/__init__.py", "pkg.sub"),
+            Some(Loaded(1))
+        );
+        assert_eq!(memo.first_load("pkg/__init__.py", "pkg.other"), None);
+
+        // An answer that fills the budget exactly is kept; one byte more is
+        // not, whichever name carries the byte.
+        let fixed = std::mem::size_of::<((String, String), super::PythonModuleLoad)>();
+        let fill = PythonMemo::MAX_FIRST_LOAD_BYTES - fixed - "pkg.sub".len();
+        let exact = "x".repeat(fill);
+        let mut memo = PythonMemo::default();
+        memo.set_first_load(&exact, "pkg.sub", Unknown);
+        assert_eq!(memo.first_load(&exact, "pkg.sub"), Some(Unknown));
+        let over = "x".repeat(fill + 1);
+        for (initializer, child) in [(over.as_str(), "pkg.sub"), (exact.as_str(), "pkg.sub2")] {
+            let mut memo = PythonMemo::default();
+            memo.set_first_load(initializer, child, Unknown);
+            assert_eq!(memo.first_load(initializer, child), None, "{}", child);
+        }
     }
 
     #[test]

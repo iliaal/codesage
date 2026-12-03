@@ -3036,6 +3036,125 @@ fn package_directory_probes_are_memoized_across_one_resolution_pass() {
 }
 
 #[test]
+fn scoped_first_module_loads_answer_once_per_initializer_and_child() {
+    use codesage_protocol::python::PythonModuleLoad;
+
+    let root = tempfile::tempdir().unwrap();
+    let write = |path: &str, source: &str| {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    };
+    write("pkg/__init__.py", "from . import sub\n");
+    write("pkg/sub.py", "VALUE = 1\n");
+    write("pkg/other.py", "VALUE = 2\n");
+    write("alt/__init__.py", "import os\n");
+    let path = root.path().join(".codesage/index.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let reader = Database::open(&path).unwrap();
+    full_index(root.path(), &reader, &[], false).unwrap();
+    let writer = Database::open(&path).unwrap();
+    let first = |initializer: &str, child: &str| {
+        reader.python_first_module_load(initializer, child).unwrap()
+    };
+
+    let scope = reader.python_memo_scope();
+    let loaded = first("pkg/__init__.py", "pkg.sub");
+    assert!(matches!(loaded, PythonModuleLoad::Loaded(_)), "{loaded:?}");
+    // Each answer is keyed by both the initializer and the child module.
+    assert_eq!(
+        first("pkg/__init__.py", "pkg.other"),
+        PythonModuleLoad::Unloaded
+    );
+    assert_eq!(
+        first("alt/__init__.py", "pkg.sub"),
+        PythonModuleLoad::Unloaded
+    );
+    // A remembered answer still stops on cancellation, like the walk it skips.
+    {
+        use codesage_protocol::work::{StopReason, WorkControl, WorkStopped};
+        let control = WorkControl::new(None);
+        let _work = control.enter();
+        control.cancel(StopReason::ClientCancelled);
+        let error = reader
+            .python_first_module_load("pkg/__init__.py", "pkg.sub")
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<WorkStopped>().unwrap().reason,
+            StopReason::ClientCancelled
+        );
+    }
+    // Another connection drops the import; the scope keeps its first answer.
+    write("pkg/__init__.py", "import os\n");
+    full_index(root.path(), &writer, &[], false).unwrap();
+    assert_eq!(first("pkg/__init__.py", "pkg.sub"), loaded);
+    drop(scope);
+    assert_eq!(
+        first("pkg/__init__.py", "pkg.sub"),
+        PythonModuleLoad::Unloaded
+    );
+}
+
+#[test]
+fn scoped_first_module_loads_match_unscoped_walks() {
+    use codesage_protocol::python::PythonModuleLoad;
+
+    let (_root, db) = project(&[
+        (
+            "pkg/__init__.py",
+            "import os\nfrom . import a\nfrom .inner import c\nimport alt.x\n",
+        ),
+        ("pkg/a.py", "from . import b\n"),
+        ("pkg/b.py", "VALUE = 1\n"),
+        (
+            "pkg/inner/__init__.py",
+            "def later():\n    from . import d\n",
+        ),
+        ("pkg/inner/c.py", "from pkg import a\n"),
+        ("pkg/inner/d.py", "VALUE = 2\n"),
+        ("alt/__init__.py", "from .x import *\n"),
+        ("alt/x.py", "import pkg.inner.d\n"),
+    ]);
+    let initializers = [
+        "pkg/__init__.py",
+        "pkg/inner/__init__.py",
+        "alt/__init__.py",
+        "missing/__init__.py",
+    ];
+    let children = [
+        "pkg.a",
+        "pkg.b",
+        "pkg.inner",
+        "pkg.inner.c",
+        "pkg.inner.d",
+        "alt.x",
+        "os",
+    ];
+    let pairs: Vec<_> = initializers
+        .iter()
+        .flat_map(|initializer| children.iter().map(move |child| (*initializer, *child)))
+        .collect();
+    let walk = |(initializer, child): (&str, &str)| {
+        db.python_first_module_load(initializer, child).unwrap()
+    };
+    let expected: Vec<_> = pairs.iter().map(|pair| walk(*pair)).collect();
+    assert!(
+        expected
+            .iter()
+            .any(|load| matches!(load, PythonModuleLoad::Loaded(_)))
+    );
+    assert!(expected.contains(&PythonModuleLoad::Unloaded));
+
+    // Forward, then reverse: every scoped answer, first or repeated, is the
+    // unscoped one.
+    let _scope = db.python_memo_scope();
+    for pair in pairs.iter().chain(pairs.iter().rev()) {
+        let at = pairs.iter().position(|other| other == pair).unwrap();
+        assert_eq!(walk(*pair), expected[at], "{pair:?}");
+    }
+}
+
+#[test]
 fn scoped_import_loads_answer_only_for_the_scope_file_set() {
     let (_root, db) = project(&[
         (
