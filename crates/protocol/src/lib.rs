@@ -2321,8 +2321,9 @@ pub struct SessionDiff {
     /// Wall-clock seconds between snapshot creation and diff computation.
     pub duration_seconds: i64,
     /// Pass when no new cycles were introduced AND no top-risk file
-    /// regressed by ≥ 0.10. Conservative; tune after running on real
-    /// session traces.
+    /// regressed by ≥ 0.10 AND every top-risk baseline file still indexed
+    /// was rescored; a rescoring failure fails closed. Conservative; tune
+    /// after running on real session traces.
     pub pass: bool,
     pub file_count_before: u32,
     pub file_count_after: u32,

@@ -552,8 +552,9 @@ enum Commands {
     },
     /// Diff the current structural state against a `session-start` snapshot.
     /// Reports new cycles, removed/added files, and per-file risk regressions.
-    /// Exits non-zero when the session fails the gate (new cycles or
-    /// max risk regression >= 0.10).
+    /// Exits non-zero when the session fails the gate (new cycles, max
+    /// risk regression >= 0.10, or a baseline file that could not be
+    /// rescored).
     SessionEnd {
         /// Session id matching the prior `session-start`.
         #[arg(long, default_value = "default")]
