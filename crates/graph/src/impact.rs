@@ -137,6 +137,10 @@ pub(crate) struct WalkCache {
     rust_modules: Option<Arc<crate::rust_modules::RustModules>>,
     go_calls: crate::go_modules::GoCalls,
     constructors: crate::construction::Constructors,
+    /// Raw candidate rows per spelling, read once for all definitions that
+    /// share it; charged to its own budget of `MAX_REFERENCE_BYTES` and
+    /// `MAX_SYMBOLS` spellings.
+    named_references: crate::construction::NamedReferences,
     /// Candidates per (caller file, spelling, kind), charged to
     /// `MAX_REFERENCE_BYTES` like `resolutions`.
     reference_candidates: HashMap<(String, String, ReferenceKind), Vec<Symbol>>,
@@ -169,8 +173,8 @@ impl WalkCache {
         Ok(modules)
     }
 
-    const MAX_SYMBOLS: usize = 8192;
-    const MAX_REFERENCE_BYTES: usize = 16 * 1024 * 1024;
+    pub(crate) const MAX_SYMBOLS: usize = 8192;
+    pub(crate) const MAX_REFERENCE_BYTES: usize = 16 * 1024 * 1024;
     const MAX_IMPORT_TARGET_BYTES: usize = 16 * 1024 * 1024;
 
     #[cfg(test)]
@@ -192,8 +196,15 @@ impl WalkCache {
             }
             return Ok(Arc::clone(rows));
         }
-        let raw =
-            crate::construction::references_for_symbol(db, sym, &mut || self.rust_modules(db))?;
+        let mut named = std::mem::take(&mut self.named_references);
+        let raw = crate::construction::references_for_symbol_named(
+            db,
+            sym,
+            &mut || self.rust_modules(db),
+            &mut named,
+        );
+        self.named_references = named;
+        let raw = raw?;
         let rows = resolve_references_to_symbol(db, sym, raw, Some(self))?;
         Ok(self.retain_references(key, rows))
     }
@@ -3290,5 +3301,19 @@ mod tests {
             "wire projection stays capped"
         );
         assert_eq!(out.edge_counts["Caller.php"], 15, "15 distinct, 5 repeats");
+    }
+
+    #[test]
+    fn walk_cache_reads_a_shared_spelling_once_across_definitions() {
+        let (_root, db, inits) = crate::construction::tests::same_named_constructors();
+        let mut cache = WalkCache::default();
+        for init in &inits {
+            let warm = cache.references(&db, init).unwrap();
+            let cold = references_for_symbol(&db, init).unwrap();
+            assert_eq!(*warm, cold, "{init:?}");
+            assert_eq!(warm.len(), 1, "{init:?}: {warm:?}");
+        }
+        // `__init__` once for both definitions, plus each owner class once.
+        assert_eq!(cache.named_references.loads(), 3);
     }
 }
