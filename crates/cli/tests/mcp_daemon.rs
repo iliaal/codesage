@@ -544,6 +544,13 @@ fn accept_reconnect_peer(
 }
 
 fn stop_daemon_and_wait(runtime: &std::path::Path) {
+    let pids: Vec<i32> = std::fs::read_dir(runtime)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "pid"))
+        .filter_map(|path| read_daemon_pid_file(&path))
+        .collect();
     kill_daemon(runtime);
     let deadline = Instant::now() + Duration::from_secs(10);
     while std::fs::read_dir(runtime)
@@ -554,6 +561,23 @@ fn stop_daemon_and_wait(runtime: &std::path::Path) {
         assert!(Instant::now() < deadline, "daemon did not finish shutdown");
         thread::sleep(Duration::from_millis(10));
     }
+    // The daemon unlinks its socket before its aborted client connections close, so a
+    // request sent in that window is written to the old daemon and reported lost.
+    while pids.iter().any(|pid| process_running(*pid)) {
+        assert!(Instant::now() < deadline, "daemon did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The shim spawned the daemon and never reaps it, so an exited daemon stays a zombie.
+fn process_running(pid: i32) -> bool {
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&output.stdout);
+    let stat = stat.trim();
+    !stat.is_empty() && !stat.starts_with('Z')
 }
 
 #[test]
