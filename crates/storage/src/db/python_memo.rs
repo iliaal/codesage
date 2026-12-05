@@ -41,6 +41,8 @@ pub(crate) struct PythonMemo {
     binding_bytes: usize,
     /// Estimated bytes of `first_loads`.
     first_load_bytes: usize,
+    /// Estimated bytes of `symbols`.
+    symbol_bytes: usize,
     /// Estimated bytes of every other answer.
     bytes: usize,
 }
@@ -57,6 +59,10 @@ impl PythonMemo {
     /// own budget and are not crowded out once the other answers fill
     /// `MAX_BYTES`.
     const MAX_FIRST_LOAD_BYTES: usize = 1024 * 1024;
+    /// A file's symbols are re-read from many references, and import answers
+    /// alone can fill `MAX_BYTES` (on Django they do), so symbols get their
+    /// own budget, the size of the binding budget.
+    const MAX_SYMBOL_BYTES: usize = 32 * 1024 * 1024;
 
     fn clear(&mut self) {
         let depth = self.depth;
@@ -182,7 +188,7 @@ impl PythonMemo {
     fn set_symbols(&mut self, path: &str, symbols: &Arc<Vec<Symbol>>) {
         let bytes = codesage_protocol::symbols_heap_bytes(symbols)
             .saturating_add(path.len() + std::mem::size_of::<String>());
-        if self.admit(bytes) {
+        if admit(&mut self.symbol_bytes, Self::MAX_SYMBOL_BYTES, bytes) {
             self.symbols.insert(path.to_string(), Arc::clone(symbols));
         }
     }
@@ -400,6 +406,44 @@ mod tests {
             let mut memo = PythonMemo::default();
             memo.set_first_load(initializer, child, Unknown);
             assert_eq!(memo.first_load(initializer, child), None, "{}", child);
+        }
+    }
+
+    #[test]
+    fn symbols_have_their_own_budget() {
+        use std::sync::Arc;
+
+        use super::PythonMemo;
+
+        // Other answers filling their budgets do not keep symbols out.
+        let symbols = Arc::new(Vec::new());
+        let mut memo = PythonMemo {
+            binding_bytes: PythonMemo::MAX_BINDING_BYTES,
+            first_load_bytes: PythonMemo::MAX_FIRST_LOAD_BYTES,
+            bytes: PythonMemo::MAX_BYTES,
+            ..PythonMemo::default()
+        };
+        memo.set_symbols("pkg.py", &symbols);
+        assert!(memo.symbols("pkg.py").is_some());
+        assert!(memo.symbols("other.py").is_none());
+
+        // Symbols that fill the budget exactly are kept; anything more is not,
+        // whether the excess is in the path or in the symbols themselves.
+        let fill = PythonMemo::MAX_SYMBOL_BYTES - std::mem::size_of::<String>();
+        let one_slot = Arc::new(Vec::with_capacity(1));
+        for (path, symbols, kept) in [
+            ("x".repeat(fill), &symbols, true),
+            ("x".repeat(fill + 1), &symbols, false),
+            ("x".repeat(fill), &one_slot, false),
+        ] {
+            let mut memo = PythonMemo::default();
+            memo.set_symbols(&path, symbols);
+            assert_eq!(memo.symbols(&path).is_some(), kept, "{}", path.len());
+            // The charge lands on the symbol budget only.
+            assert_eq!(
+                (memo.bytes, memo.binding_bytes, memo.first_load_bytes),
+                (0, 0, 0)
+            );
         }
     }
 
