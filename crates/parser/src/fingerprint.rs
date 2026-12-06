@@ -88,11 +88,23 @@ fn minhash(
     control: Option<&codesage_protocol::work::WorkControl>,
 ) -> Option<Fingerprint> {
     let mut mins = [u64::MAX; MINHASH_K];
+    // A repeated trigram cannot change any minimum. Remember exact keys
+    // in a fixed-size cache so large functions cannot grow per-call memory.
+    const CACHE_SIZE: usize = 256;
+    let mut recent = [u64::MAX; CACHE_SIZE];
+    let use_cache = kinds.len() >= 64;
     for (n, w) in kinds.windows(3).enumerate() {
         if n.is_multiple_of(256) {
             control.map_or(Ok(()), |control| control.check()).ok()?;
         }
         let v = ((w[0] as u64) << 32) | ((w[1] as u64) << 16) | (w[2] as u64);
+        if use_cache {
+            let slot = &mut recent[splitmix64(v) as usize & (CACHE_SIZE - 1)];
+            if *slot == v {
+                continue;
+            }
+            *slot = v;
+        }
         for i in 0..MINHASH_K {
             let h = splitmix64(v ^ SEEDS[i]);
             if h < mins[i] {
@@ -289,6 +301,31 @@ mod tests {
     fn fps(src: &str, lang: Language) -> Vec<FunctionFingerprint> {
         let tree = parse_file(src.as_bytes(), lang).unwrap();
         file_fingerprints(&tree, src.as_bytes(), lang)
+    }
+
+    #[test]
+    fn bounded_trigram_cache_preserves_every_minimum() {
+        fn all_windows(kinds: &[u16]) -> Fingerprint {
+            let mut mins = [u64::MAX; MINHASH_K];
+            for w in kinds.windows(3) {
+                let key = ((w[0] as u64) << 32) | ((w[1] as u64) << 16) | w[2] as u64;
+                for (min, seed) in mins.iter_mut().zip(SEEDS) {
+                    *min = (*min).min(splitmix64(key ^ seed));
+                }
+            }
+            mins
+        }
+
+        let cycle = [1, 3, 1, 7, u16::MAX, 0, 7];
+        for len in [0, 2, 37, 63, 64, 65, 511, 1024, 2077] {
+            let repeated: Vec<_> = cycle.into_iter().cycle().take(len).collect();
+            // At longer lengths this produces more distinct trigrams
+            // than cache slots, so different keys necessarily collide.
+            let distinct: Vec<_> = (0..len).map(|i| (i as u16).wrapping_mul(7919)).collect();
+            for kinds in [&repeated, &distinct] {
+                assert_eq!(minhash(kinds, None).unwrap(), all_windows(kinds));
+            }
+        }
     }
 
     #[test]
