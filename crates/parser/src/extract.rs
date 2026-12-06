@@ -1,5 +1,6 @@
 use std::sync::LazyLock;
 
+use crate::macro_invocation::PhpMethodAliases;
 use anyhow::Result;
 use codesage_protocol::{Language, Symbol, SymbolKind, Visibility};
 use streaming_iterator::StreamingIterator;
@@ -284,6 +285,7 @@ pub fn extract_symbols(
     // e.g. parameter types in `typedef R (CALLCONV *fn)(T, T, T)`.
     let mut seen_rows = std::collections::HashSet::new();
     let mut definition_names = DefinitionNames::new(root, source, language);
+    let php_aliases = php_method_aliases(source, language);
 
     while let Some(m) = matches.next() {
         codesage_protocol::work::checkpoint()?;
@@ -299,9 +301,14 @@ pub fn extract_symbols(
         };
 
         let def_node = def_cap.node;
-        let Some((name_node, kind)) =
-            definition_capture(def_node, name_cap.node, kind, language, source)
-        else {
+        let Some((name_node, kind)) = definition_capture(
+            def_node,
+            name_cap.node,
+            kind,
+            language,
+            source,
+            &php_aliases,
+        ) else {
             continue;
         };
 
@@ -336,7 +343,9 @@ pub fn extract_symbols(
         } else {
             captured_name.clone()
         };
-        if name.is_empty() || is_recovered_statement(&def_node, &name, kind, language, source) {
+        if name.is_empty()
+            || is_recovered_statement(&def_node, &name, kind, language, source, &php_aliases)
+        {
             continue;
         }
 
@@ -344,9 +353,10 @@ pub fn extract_symbols(
             cpp_qualified_name(&name, &captured_name, kind, &def_node, source)
         } else if language == Language::C
             && kind == SymbolKind::Method
-            && let Some(class) = c_php_method_class(def_node, name_node, source)
+            && let Some((prefix, class)) =
+                c_php_method_class(def_node, name_node, source, &php_aliases)
         {
-            format!("{class}::{name}")
+            format!("{prefix}{class}::{name}")
         } else if language == Language::C
             && kind == SymbolKind::Function
             && let Some(arity) = c_php_frameless_arity(def_node, name_node, source)
@@ -447,6 +457,7 @@ pub(crate) fn is_recovered_statement(
     kind: SymbolKind,
     language: Language,
     source: &[u8],
+    php_aliases: &PhpMethodAliases<'_>,
 ) -> bool {
     if !matches!(language, Language::C | Language::Cpp)
         || !matches!(kind, SymbolKind::Function | SymbolKind::Method)
@@ -477,7 +488,7 @@ pub(crate) fn is_recovered_statement(
     }
     if language == Language::C
         && def_type.is_some_and(|ty| ty.utf8_text(source) == Ok("ZEND_HASH_FILL_PACKED"))
-        && c_zend_hash_fill_wrapper(*def, source)
+        && c_zend_hash_fill_wrapper(*def, source, php_aliases)
     {
         return true;
     }
@@ -611,11 +622,12 @@ pub(crate) fn definition_capture<'tree>(
     kind: SymbolKind,
     language: Language,
     source: &[u8],
+    php_aliases: &PhpMethodAliases<'_>,
 ) -> Option<(Node<'tree>, SymbolKind)> {
     if language == Language::C {
         let name = c_macro_head_name(definition, source).unwrap_or(name);
         let kind = if kind == SymbolKind::Function
-            && c_php_method_class(definition, name, source).is_some()
+            && c_php_method_class(definition, name, source, php_aliases).is_some()
         {
             SymbolKind::Method
         } else {
@@ -665,22 +677,30 @@ pub(crate) fn definition_capture<'tree>(
     }
 }
 
+pub(crate) fn php_method_aliases(source: &[u8], language: Language) -> PhpMethodAliases<'_> {
+    if language == Language::C {
+        PhpMethodAliases::scan(source)
+    } else {
+        PhpMethodAliases::default()
+    }
+}
+
 fn c_php_method_class<'s>(
     definition: Node<'_>,
     name: Node<'_>,
     source: &'s [u8],
-) -> Option<&'s str> {
+    php_aliases: &PhpMethodAliases<'s>,
+) -> Option<(&'s str, &'s str)> {
     use crate::{export_macro::Kind, macro_invocation::php_tokens};
 
     if name.parent()?.kind() != "parenthesized_declarator" {
         return None;
     }
     let ty = definition.child_by_field_name("type")?;
-    if definition.kind() != "function_definition"
-        || !matches!(ty.utf8_text(source), Ok("PHP_METHOD" | "ZEND_METHOD"))
-    {
+    if definition.kind() != "function_definition" {
         return None;
     }
+    let class_prefix = php_aliases.prefix(source.get(ty.byte_range())?, ty.start_byte())?;
     let prefix = source.get(ty.end_byte()..name.start_byte())?;
     let mut tokens = php_tokens(prefix);
     let (open, class, comma) = (tokens.next()?, tokens.next()?, tokens.next()?);
@@ -689,13 +709,20 @@ fn c_php_method_class<'s>(
         && comma.kind == Kind::Punct(b',')
         && tokens.next().is_none()
     {
-        std::str::from_utf8(&prefix[class.start..class.end]).ok()
+        Some((
+            class_prefix,
+            std::str::from_utf8(&prefix[class.start..class.end]).ok()?,
+        ))
     } else {
         None
     }
 }
 
-fn c_php_native_function(definition: Node<'_>, source: &[u8]) -> bool {
+fn c_php_native_function(
+    definition: Node<'_>,
+    source: &[u8],
+    php_aliases: &PhpMethodAliases<'_>,
+) -> bool {
     let Some(decl) = definition
         .child_by_field_name("declarator")
         .filter(|decl| decl.kind() == "parenthesized_declarator")
@@ -708,7 +735,7 @@ fn c_php_native_function(definition: Node<'_>, source: &[u8]) -> bool {
     else {
         return false;
     };
-    c_php_method_class(definition, name, source).is_some()
+    c_php_method_class(definition, name, source, php_aliases).is_some()
         || c_php_frameless_arity(definition, name, source).is_some()
 }
 
@@ -746,7 +773,11 @@ fn c_php_frameless_arity<'s>(
     std::str::from_utf8(arity).ok()
 }
 
-fn c_zend_hash_fill_wrapper(definition: Node<'_>, source: &[u8]) -> bool {
+fn c_zend_hash_fill_wrapper(
+    definition: Node<'_>,
+    source: &[u8],
+    php_aliases: &PhpMethodAliases<'_>,
+) -> bool {
     use crate::{
         export_macro::Kind,
         macro_invocation::{directive_parts, php_tokens},
@@ -795,7 +826,7 @@ fn c_zend_hash_fill_wrapper(definition: Node<'_>, source: &[u8]) -> bool {
     }
     std::iter::successors(definition.parent(), Node::parent)
         .filter(|node| node.kind() == "function_definition")
-        .any(|owner| c_php_native_function(owner, source))
+        .any(|owner| c_php_native_function(owner, source, php_aliases))
 }
 
 /// `ZEND_API ZEND_INI_MH(OnUpdate) {`: a C definition with no return type, or

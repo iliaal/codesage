@@ -27,6 +27,7 @@
 
 use crate::export_macro::{C_MACROS, Kind, Lexer, Token};
 use anyhow::Result;
+use std::collections::HashMap;
 use std::ops::Range;
 
 /// Tokens between cancellation checks.
@@ -88,6 +89,129 @@ fn blank(bytes: &mut [u8]) {
             *byte = b' ';
         }
     }
+}
+
+/// A single, unconditional local definition forwarding a PHP method head.
+#[derive(Default)]
+pub(crate) struct PhpMethodAliases<'a> {
+    aliases: HashMap<&'a [u8], Option<(usize, &'a str)>>,
+    includes: Vec<usize>,
+}
+
+impl<'a> PhpMethodAliases<'a> {
+    pub(crate) fn scan(source: &'a [u8]) -> Self {
+        let mut result = Self::default();
+        // Ordinary PHP_METHOD heads do not warrant another full C lex.
+        // This byte prefilter is allowed to overcount comments or strings;
+        // the directive lexer makes the actual decision below.
+        let mut directive = false;
+        if !source.split(|b| *b == b'\n').any(|line| {
+            let in_directive = directive || line.contains(&b'#');
+            directive = in_directive && (line.ends_with(b"\\") || line.ends_with(b"\\\r"));
+            in_directive
+                && line.iter().enumerate().any(|(i, b)| match b {
+                    b'P' => line[i..].starts_with(b"PHP_METHOD"),
+                    b'Z' => line[i..].starts_with(b"ZEND_METHOD"),
+                    _ => false,
+                })
+        }) {
+            return result;
+        }
+        let mut depth = 0usize;
+        for token in php_tokens(source).filter(|t| t.kind == Kind::Directive) {
+            let (keyword, tail) = directive_parts(&source[token.start..token.end]);
+            match keyword {
+                b"if" | b"ifdef" | b"ifndef" => depth += 1,
+                b"endif" => depth = depth.saturating_sub(1),
+                b"include" | b"include_next" | b"import" => result.includes.push(token.start),
+                b"define" | b"undef" => {
+                    let Some(name) = php_tokens(tail).next().filter(|t| t.kind == Kind::Ident)
+                    else {
+                        continue;
+                    };
+                    let name = &tail[name.start..name.end];
+                    if !macro_shaped(name) {
+                        continue;
+                    }
+                    let alias = if keyword == b"define" && depth == 0 {
+                        php_method_alias_prefix(tail).map(|prefix| (token.end, prefix))
+                    } else {
+                        None
+                    };
+                    // Multiple definitions or an undef make the spelling ambiguous.
+                    result
+                        .aliases
+                        .entry(name)
+                        .and_modify(|prior| *prior = None)
+                        .or_insert(alias);
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+
+    pub(crate) fn prefix(&self, name: &[u8], at: usize) -> Option<&'a str> {
+        if matches!(name, b"PHP_METHOD" | b"ZEND_METHOD") {
+            return Some("");
+        }
+        let (defined, prefix) = (*self.aliases.get(name)?)?;
+        let i = self.includes.partition_point(|&byte| byte < at);
+        (defined <= at && (i == 0 || self.includes[i - 1] < defined)).then_some(prefix)
+    }
+}
+
+/// Accept only direct forwarding or a literal identifier pasted before the
+/// class argument. The byte lexer keeps comments and continuations out.
+fn php_method_alias_prefix(tail: &[u8]) -> Option<&str> {
+    let tokens: Vec<_> = php_tokens(tail).take(16).collect();
+    let [
+        name,
+        open,
+        class,
+        comma,
+        method,
+        close,
+        native,
+        lparen,
+        rest @ ..,
+    ] = tokens.as_slice()
+    else {
+        return None;
+    };
+    let part = |t: &Token| &tail[t.start..t.end];
+    if name.end != open.start
+        || open.kind != Kind::Punct(b'(')
+        || class.kind != Kind::Ident
+        || comma.kind != Kind::Punct(b',')
+        || method.kind != Kind::Ident
+        || close.kind != Kind::Punct(b')')
+        || lparen.kind != Kind::Punct(b'(')
+        || !matches!(part(native), b"PHP_METHOD" | b"ZEND_METHOD")
+        || part(class) == part(method)
+    {
+        return None;
+    }
+    let (prefix, forwarded) = if let [prefix, h1, h2, rest @ ..] = rest
+        && prefix.kind == Kind::Ident
+        && h1.kind == Kind::Punct(b'#')
+        && h2.kind == Kind::Punct(b'#')
+        && h1.end == h2.start
+        && part(prefix) != part(class)
+        && part(prefix) != part(method)
+    {
+        (std::str::from_utf8(part(prefix)).ok()?, rest)
+    } else {
+        ("", rest)
+    };
+    let [a, sep, b, end] = forwarded else {
+        return None;
+    };
+    (part(a) == part(class)
+        && sep.kind == Kind::Punct(b',')
+        && part(b) == part(method)
+        && end.kind == Kind::Punct(b')'))
+    .then_some(prefix)
 }
 
 struct PhpFunctionHead {
@@ -324,6 +448,11 @@ fn scan(source: &[u8], original: &[u8], mut php: Option<&mut PhpPreparation>) ->
         } else {
             Vec::new()
         },
+        php_aliases: if php.is_some() {
+            PhpMethodAliases::scan(original)
+        } else {
+            PhpMethodAliases::default()
+        },
         frames: vec![Frame {
             scope: Scope::Declarations,
             start: 0,
@@ -364,6 +493,7 @@ struct Scan<'a> {
     source: &'a [u8],
     original: &'a [u8],
     defines: Vec<&'a [u8]>,
+    php_aliases: PhpMethodAliases<'a>,
     frames: Vec<Frame>,
     conditionals: Vec<Conditional>,
     /// Frame depth at and below which no repair is made: an `#if` group
@@ -511,11 +641,15 @@ impl<'a> Scan<'a> {
     }
 
     fn php_function_head(&self, i: usize, at_start: bool) -> Option<PhpFunctionHead> {
-        let method = match self.text(i) {
-            b"PHP_METHOD" | b"ZEND_METHOD" => true,
-            b"ZEND_FRAMELESS_FUNCTION" => false,
-            _ => return None,
-        };
+        let method = self.text(i) != b"ZEND_FRAMELESS_FUNCTION";
+        if method
+            && self
+                .php_aliases
+                .prefix(self.text(i), self.tokens[i].start)
+                .is_none()
+        {
+            return None;
+        }
         let [head, open, first, comma, second, close, ..] = self.tokens.get(i..)? else {
             return None;
         };
