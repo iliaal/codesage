@@ -160,3 +160,43 @@ fn status_prose_output_is_unchanged_by_default() {
 fn similar_json_uses_results_envelope() {
     assert_results_envelope(&["similar", "no_such_symbol"]);
 }
+
+#[test]
+fn features_list_searches_the_text_of_one_tag() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"tag-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    init_project(root);
+
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_codesage"))
+            .current_dir(root)
+            .env("CODESAGE_WATCH", "0")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    run(&["index", "--no-semantic"]);
+
+    for (tag, expected) in [("CLI", 1), ("\"cli\"", 0), ("cli\",\"rust", 0)] {
+        let out = run(&["features-list", "--tag", tag, "--json"]);
+        let parsed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let results = parsed["results"].as_array().unwrap();
+        assert_eq!(results.len(), expected, "tag {tag:?}: {results:?}");
+        if let Some(feature) = results.first() {
+            assert_eq!(feature["tags"], serde_json::json!(["cli", "rust"]));
+        }
+    }
+}

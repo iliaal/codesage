@@ -2605,54 +2605,74 @@ mod tests {
     }
 
     #[test]
-    fn list_features_tag_filter_escapes_like_metacharacters() {
+    fn list_features_matches_literal_substrings_of_decoded_tags() {
         let db = Database::open_in_memory().unwrap();
-        db.upsert_feature(&FeatureRecord {
-            feature_id: "feat_wildcard".to_string(),
-            title: "Wildcard tag".to_string(),
-            summary: String::new(),
-            kind: FeatureKind::Library,
-            source: "test".to_string(),
-            confidence: FeatureConfidence::High,
-            entry_path: "src/lib.rs".to_string(),
-            entry_symbol: None,
-            entrypoints: Vec::new(),
-            entry_route: None,
-            entry_command: None,
-            test_command: None,
-            language: Language::Rust,
-            tags: vec!["%".to_string()],
-            trust_boundaries: Vec::new(),
-            files: Vec::new(),
-        })
-        .unwrap();
-        db.upsert_feature(&FeatureRecord {
-            feature_id: "feat_plain".to_string(),
-            title: "Plain tag".to_string(),
-            summary: String::new(),
-            kind: FeatureKind::Library,
-            source: "test".to_string(),
-            confidence: FeatureConfidence::High,
-            entry_path: "src/other.rs".to_string(),
-            entry_symbol: None,
-            entrypoints: Vec::new(),
-            entry_route: None,
-            entry_command: None,
-            test_command: None,
-            language: Language::Rust,
-            tags: vec!["rust".to_string()],
-            trust_boundaries: Vec::new(),
-            files: Vec::new(),
-        })
-        .unwrap();
+        let seeds: [(&str, &[&str]); 4] = [
+            ("a_plain", &["rust", "cli"]),
+            ("b_literal", &["a%b_c", "a\"b", r"a\b", "a\nb", "a\0b"]),
+            ("c_substring", &["rUsTy"]),
+            ("d_untagged", &[]),
+        ];
+        for (id, tags) in seeds {
+            db.upsert_feature(&FeatureRecord {
+                feature_id: id.to_string(),
+                title: id.to_string(),
+                summary: String::new(),
+                kind: FeatureKind::Library,
+                source: "test".to_string(),
+                confidence: FeatureConfidence::High,
+                entry_path: "src/lib.rs".to_string(),
+                entry_symbol: None,
+                entrypoints: Vec::new(),
+                entry_route: None,
+                entry_command: None,
+                test_command: None,
+                language: Language::Rust,
+                tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
+                trust_boundaries: Vec::new(),
+                files: Vec::new(),
+            })
+            .unwrap();
+        }
+        let find = |tag, limit| {
+            db.list_features(None, None, tag, limit)
+                .unwrap()
+                .into_iter()
+                .map(|feature| feature.feature_id)
+                .collect::<Vec<_>>()
+        };
 
-        let wildcard = db.list_features(None, None, Some("%"), 0).unwrap();
-        assert_eq!(wildcard.len(), 1);
-        assert_eq!(wildcard[0].feature_id, "feat_wildcard");
+        for (tag, expected) in [
+            ("RUST", &["a_plain", "c_substring"][..]),
+            ("rust\",\"cli", &[]),
+            ("\"cli\"", &[]),
+            ("%", &["b_literal"]),
+            ("_", &["b_literal"]),
+            ("a\"b", &["b_literal"]),
+            (r"a\b", &["b_literal"]),
+            ("a\nb", &["b_literal"]),
+            ("a\0B", &["b_literal"]),
+        ] {
+            assert_eq!(find(Some(tag), 0), expected, "tag {tag:?}");
+        }
+        assert_eq!(find(Some("RUST"), 1), ["a_plain"]);
+        assert_eq!(find(Some(""), 0), find(None, 0));
 
-        let plain = db.list_features(None, None, Some("rust"), 0).unwrap();
-        assert_eq!(plain.len(), 1);
-        assert_eq!(plain[0].feature_id, "feat_plain");
+        // Stray non-array or non-string data is not a user-visible tag.
+        for invalid in [
+            "broken JSON",
+            r#"{"tag":"rust"}"#,
+            r#""rust""#,
+            r#"[["rust"],{"tag":"rust"},17,true,null]"#,
+        ] {
+            db.conn
+                .execute(
+                    "UPDATE features SET tags = ?1 WHERE feature_id='d_untagged'",
+                    [invalid],
+                )
+                .unwrap();
+            assert_eq!(find(Some("rust"), 0), ["a_plain", "c_substring"]);
+        }
     }
 
     #[test]
