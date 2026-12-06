@@ -86,23 +86,8 @@ pub fn open(path: &Path, append: bool) -> io::Result<File> {
 /// Hold a separate inode across rotation and append, so rename cannot split locks.
 pub fn lock(path: &Path) -> io::Result<File> {
     let file = open(path, false)?;
-    #[cfg(target_os = "android")]
-    flock_exclusive(&file)?;
-    #[cfg(not(target_os = "android"))]
     file.lock()?;
     Ok(file)
-}
-
-// Rust <=1.95 omits Android from File::lock's supported platforms.
-#[cfg(any(target_os = "android", all(test, unix)))]
-fn flock_exclusive(file: &File) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: the borrowed File keeps this descriptor valid for the flock call.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
 }
 
 /// Append one complete JSON line while the caller holds its log lock.
@@ -125,14 +110,13 @@ pub fn append_line(path: &Path, line: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    #[cfg(all(unix, not(target_os = "android")))]
+    #[cfg(unix)]
     #[test]
-    fn android_flock_fallback_excludes_another_writer_until_drop() {
+    fn lock_excludes_another_writer_until_drop() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lock");
-        let first = open(&path, false).unwrap();
+        let first = lock(&path).unwrap();
         let second = open(&path, false).unwrap();
-        flock_exclusive(&first).unwrap();
         assert!(matches!(
             second.try_lock(),
             Err(std::fs::TryLockError::WouldBlock)

@@ -175,9 +175,6 @@ pub(crate) fn evaluate(dir: &Path, session: &str, path: &str, payload: &str) -> 
     let Ok(lock) = crate::fsguard::open_lockfile(&file.with_extension("lock")) else {
         return Decision::Unavailable;
     };
-    #[cfg(target_os = "android")]
-    let locked = crate::flock_override::try_flock_exclusive(&lock).is_ok();
-    #[cfg(not(target_os = "android"))]
     let locked = lock.try_lock().is_ok();
     if !locked {
         return Decision::Unavailable;
@@ -424,9 +421,6 @@ mod tests {
             &state_path(dir.path(), "retained").with_extension("lock"),
         )
         .unwrap();
-        #[cfg(target_os = "android")]
-        crate::flock_override::lock_exclusive(&lock).unwrap();
-        #[cfg(not(target_os = "android"))]
         lock.lock().unwrap();
         let retained = lock.try_clone().unwrap();
         drop(lock);

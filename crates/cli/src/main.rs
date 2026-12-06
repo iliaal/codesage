@@ -5,8 +5,6 @@ mod daemon;
 #[cfg(unix)]
 mod daemon_embed;
 mod doctor;
-#[cfg(target_os = "android")]
-mod flock_override;
 mod fsguard;
 mod installer;
 mod lockfile;

@@ -39,23 +39,11 @@ pub fn try_acquire(project_root: &Path) -> Result<LockOutcome> {
     // Repository-controlled lock paths may be planted symlinks.
     let file = crate::fsguard::open_lockfile(&path)
         .with_context(|| format!("opening lockfile {}", path.display()))?;
-    // Android stdlib try_lock lacks the required cfg through Rust 1.95; use flock directly.
-    #[cfg(target_os = "android")]
-    {
-        match crate::flock_override::try_flock_exclusive(&file) {
-            Ok(()) => Ok(LockOutcome::Acquired(IndexLock { _file: file })),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(LockOutcome::AlreadyHeld),
-            Err(e) => Err(anyhow::Error::from(e).context(format!("flock on {}", path.display()))),
-        }
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        match file.try_lock() {
-            Ok(()) => Ok(LockOutcome::Acquired(IndexLock { _file: file })),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(LockOutcome::AlreadyHeld),
-            Err(std::fs::TryLockError::Error(e)) => {
-                Err(anyhow::Error::from(e).context(format!("try_lock on {}", path.display())))
-            }
+    match file.try_lock() {
+        Ok(()) => Ok(LockOutcome::Acquired(IndexLock { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(LockOutcome::AlreadyHeld),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(anyhow::Error::from(e).context(format!("try_lock on {}", path.display())))
         }
     }
 }
