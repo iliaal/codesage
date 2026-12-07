@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- `codesage features-list --tag` and the MCP `features` tag filter match literal substrings within individual tags instead of matching JSON escapes and separators.
+
 - `codesage watch` starts when a directory below a top-level project directory is unreadable instead of exiting with `Permission denied`, no longer re-registers watches in a loop when such a directory appears while it runs, and watches the directory after a permission change makes it readable.
 
 ## [0.57.1] - 2026-11-30

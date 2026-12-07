@@ -23,20 +23,6 @@ fn parse_feature_role(s: &str) -> rusqlite::Result<FeatureFileRole> {
     row_enum(s, FeatureFileRole::parse, "FeatureFileRole")
 }
 
-fn escape_like_pattern(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '%' | '_' | '\\' => {
-                out.push('\\');
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 fn parse_language_loose(s: &str) -> rusqlite::Result<Language> {
     row_enum(s, Language::parse, "Language")
 }
@@ -211,7 +197,8 @@ impl Database {
     }
 
     /// List features, optionally filtered by kind, language, or a tag
-    /// substring. Results sorted by (kind, entry_path, feature_id) for
+    /// substring within one decoded tag (ASCII case-insensitive). Results
+    /// sorted by (kind, entry_path, feature_id) for
     /// stable output. `limit` clamps the row count (0 means "all").
     pub fn list_features(
         &self,
@@ -236,10 +223,19 @@ impl Database {
             sql.push_str(" AND language = ?");
             binds.push(Box::new(l.as_str().to_string()));
         }
-        if let Some(t) = tag {
-            // Match tag substrings, not quote-delimited whole tags.
-            sql.push_str(" AND tags LIKE ? ESCAPE '\\'");
-            binds.push(Box::new(format!("%{}%", escape_like_pattern(t))));
+        if let Some(t) = tag.filter(|t| !t.is_empty()) {
+            // Match individual decoded strings, not the punctuation or escapes
+            // of the JSON array. Keep ASCII case folding from the old LIKE filter.
+            sql.push_str(
+                " AND EXISTS (
+                      SELECT 1 FROM json_each(
+                          CASE WHEN json_valid(features.tags) THEN features.tags ELSE '[]' END
+                      ) AS tag
+                      WHERE typeof(tag.key) = 'integer' AND tag.type = 'text'
+                        AND instr(lower(tag.value), lower(?)) > 0
+                  )",
+            );
+            binds.push(Box::new(t.to_string()));
         }
         sql.push_str(" ORDER BY kind, entry_path, feature_id");
         if limit > 0 {
