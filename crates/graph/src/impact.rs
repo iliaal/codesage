@@ -150,6 +150,9 @@ pub(crate) struct WalkCache {
     symbols_named: SymbolsNamed,
     #[cfg(test)]
     hits: usize,
+    /// Reference rows the walk's level loop examined.
+    #[cfg(test)]
+    walked_rows: usize,
     #[cfg(test)]
     resolution_hits: usize,
     #[cfg(test)]
@@ -1246,8 +1249,18 @@ pub(crate) fn impact_analysis_walk_shared(
                 level.push((sym, rows));
             }
         }
-        for (sym, refs) in level {
+        // Same-named seeds that share one reference list repeat every effect
+        // below: same reasons, same callers, same files.
+        let mut walked: HashSet<(&str, *const Vec<Reference>)> = HashSet::new();
+        for (sym, refs) in &level {
             codesage_protocol::work::checkpoint()?;
+            if !walked.insert((sym.name.as_str(), Arc::as_ptr(refs))) {
+                continue;
+            }
+            #[cfg(test)]
+            if let Some(cache) = cache.as_deref_mut() {
+                cache.walked_rows += refs.len();
+            }
             for r in refs.iter() {
                 codesage_protocol::work::checkpoint()?;
                 if origin_files.contains(&r.from_file) || (runtime_only && r.type_checking) {
@@ -3315,5 +3328,107 @@ mod tests {
         }
         // `__init__` once for both definitions, plus each owner class once.
         assert_eq!(cache.named_references.loads(), 3);
+    }
+
+    /// `lib.js` defines `request` twice and `agent` once. Each test seeds
+    /// their reference lists in the cache with `caller.js` rows.
+    fn setup_repeated_seed_project() -> (Database, Vec<Symbol>) {
+        let db = Database::open_in_memory().unwrap();
+        db.execute_raw_for_tests(
+            "INSERT INTO files (id, path, language, content_hash) VALUES
+                (1, 'lib.js', 'javascript', 'a'),
+                (2, 'caller.js', 'javascript', 'b');
+             INSERT INTO symbols
+                (file_id, name, qualified_name, kind, line_start, line_end, col_start, col_end)
+                VALUES (1, 'request', 'request', 'function', 1, 3, 0, 1),
+                       (1, 'request', 'request', 'function', 5, 7, 0, 1),
+                       (1, 'agent', 'agent', 'function', 9, 11, 0, 1);",
+        )
+        .unwrap();
+        let mut symbols = db.symbols_for_file("lib.js").unwrap();
+        symbols.sort_by_key(|sym| sym.line_start);
+        assert_eq!(symbols.len(), 3);
+        (db, symbols)
+    }
+
+    fn caller_rows(to_name: &str, lines: &[u32]) -> Arc<Vec<Reference>> {
+        Arc::new(
+            lines
+                .iter()
+                .map(|&line| Reference {
+                    macro_mask: 0,
+                    from_file: "caller.js".to_string(),
+                    from_symbol: None,
+                    to_name: to_name.to_string(),
+                    kind: ReferenceKind::Call,
+                    line,
+                    col: 2,
+                    lazy: false,
+                    type_checking: false,
+                    to: None,
+                    from_line: None,
+                    is_test: false,
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_reference_list_is_walked_once_per_level_and_spelling() {
+        let shared = caller_rows("request", &[3, 7]);
+        // Lists for request@1, request@5 and agent@9; rows walked; reasons.
+        type Case = (
+            [Arc<Vec<Reference>>; 3],
+            usize,
+            &'static [(&'static str, u32)],
+        );
+        let cases: [Case; 3] = [
+            (
+                [shared.clone(), shared.clone(), caller_rows("agent", &[])],
+                2,
+                &[("request", 3), ("request", 7)],
+            ),
+            (
+                [
+                    caller_rows("request", &[3]),
+                    caller_rows("request", &[7]),
+                    caller_rows("agent", &[]),
+                ],
+                2,
+                &[("request", 3), ("request", 7)],
+            ),
+            (
+                [shared.clone(), caller_rows("request", &[]), shared.clone()],
+                4,
+                &[("agent", 3), ("agent", 7), ("request", 3), ("request", 7)],
+            ),
+        ];
+        for (lists, walked_rows, expected) in cases {
+            let (db, symbols) = setup_repeated_seed_project();
+            let mut cache = WalkCache::default();
+            for (sym, rows) in symbols.iter().zip(lists) {
+                cache.references.insert(symbol_identity_key(sym), rows);
+            }
+            let req = ImpactRequest {
+                target: ImpactTarget::File {
+                    path: "lib.js".to_string(),
+                },
+                depth: 1,
+                source_only: false,
+            };
+            let out =
+                impact_analysis_walk_shared(&db, &req, MAX_FRONTIER, None, Some(&mut cache), false)
+                    .unwrap();
+            assert_eq!(cache.walked_rows, walked_rows, "{expected:?}");
+            assert_eq!(out.entries.len(), 1);
+            let mut reasons: Vec<(&str, u32)> = out.entries[0]
+                .reasons
+                .iter()
+                .map(|reason| (reason.via_symbol.as_str(), reason.line))
+                .collect();
+            reasons.sort_unstable();
+            assert_eq!(reasons, expected);
+            assert_eq!(out.edge_counts["caller.js"], expected.len() as u32);
+        }
     }
 }

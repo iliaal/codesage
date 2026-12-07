@@ -2,6 +2,7 @@
 
 ### Changed
 
+- `session-start`, `overview`, `risk-batch`, and `review-inputs` walk a reference list shared by same-named definitions once per impact depth instead of once per definition: on express, `session-start --json` went from 2,095 ms to 394 ms median (-81.2% time). Output is unchanged.
 - Model downloads through an HTTP proxy percent-decode the user name and password from `HTTPS_PROXY`/`HTTP_PROXY`; write a literal `%` in proxy credentials as `%25`.
 - `codesage index` of Python projects stores each `python_bindings` import site as a `[file, to_name, line, col]` array instead of an object: a full structural index of Django (2,980 files) went from 18.2 s to 16.2 s median (-11.2% time) and the index from 1.54 GB to 1.15 GB. Query output is unchanged; existing indexes and older versions read both forms.
 - PHP parsing uses tree-sitter-php 0.25.2, which parses `match` expressions as cast and `clone` operands, such as `(int) match ($x) {...}`; the next `codesage index` reparses every file.
