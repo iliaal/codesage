@@ -461,8 +461,18 @@ mod tests {
             line: 1,
             col: 7,
         };
-        // Other answers filling their budgets do not keep site loads out.
-        let sites = [site("app.py", "pkg.a")];
+        // One answer's charge: its entry, every site, and every name.
+        let charge = |sites: &[PythonImportSite], module: &str| {
+            std::mem::size_of::<(Vec<PythonImportSite>, Option<bool>)>()
+                + std::mem::size_of_val(sites)
+                + module.len()
+                + sites
+                    .iter()
+                    .map(|site| site.file.len() + site.to_name.len())
+                    .sum::<usize>()
+        };
+        // Other answers filling their budgets do not keep site loads out, and
+        // site loads never charge them.
         let mut memo = PythonMemo {
             binding_bytes: PythonMemo::MAX_BINDING_BYTES,
             first_load_bytes: PythonMemo::MAX_FIRST_LOAD_BYTES,
@@ -470,42 +480,59 @@ mod tests {
             bytes: PythonMemo::MAX_BYTES,
             ..PythonMemo::default()
         };
-        memo.set_site_load(&sites, "pkg.b", Some(true));
-        assert_eq!(memo.site_load(&sites, "pkg.b"), Some(Some(true)));
-        assert_eq!(memo.site_load(&sites, "pkg.c"), None);
-        assert_eq!(memo.site_load(&[site("app.py", "pkg.c")], "pkg.b"), None);
+        let others = |memo: &PythonMemo| {
+            (
+                memo.bytes,
+                memo.binding_bytes,
+                memo.first_load_bytes,
+                memo.symbol_bytes,
+            )
+        };
+        let full = others(&memo);
 
-        // An answer that fills the budget exactly is kept; one byte more is
-        // not, whichever name carries the byte.
-        let fixed = std::mem::size_of::<(Vec<PythonImportSite>, Option<bool>)>()
-            + std::mem::size_of::<PythonImportSite>();
-        let fill = PythonMemo::MAX_SITE_LOAD_BYTES - fixed - "a.py".len() - "m".len();
-        let exact = "x".repeat(fill);
-        let over = "x".repeat(fill + 1);
-        for (file, to_name, module, kept) in [
-            ("a.py", exact.as_str(), "m", true),
-            ("a.py", over.as_str(), "m", false),
-            ("ab.py", exact.as_str(), "m", false),
-            ("a.py", exact.as_str(), "mm", false),
-        ] {
-            let sites = [site(file, to_name)];
-            let mut memo = PythonMemo::default();
-            memo.set_site_load(&sites, module, None);
+        // Answers accumulate on one memo; a two-site list is charged for both
+        // sites. The key is the whole ordered list and the module.
+        let two = [site("app.py", "pkg.a"), site("lib/x.py", "pkg.d")];
+        memo.set_site_load(&two, "pkg.b", Some(true));
+        let first = charge(&two, "pkg.b");
+        assert_eq!(memo.site_load_bytes, first);
+        let one = [site("other.py", "pkg.c")];
+        memo.set_site_load(&one, "pkg.c", Some(false));
+        let used = first + charge(&one, "pkg.c");
+        assert_eq!(memo.site_load_bytes, used);
+        assert_eq!(memo.site_load(&two, "pkg.b"), Some(Some(true)));
+        assert_eq!(memo.site_load(&one, "pkg.c"), Some(Some(false)));
+        assert_eq!(memo.site_load(&two, "pkg.c"), None);
+        assert_eq!(memo.site_load(&two[..1], "pkg.b"), None);
+        assert_eq!(
+            memo.site_load(&[two[1].clone(), two[0].clone()], "pkg.b"),
+            None
+        );
+
+        // An answer that fills the rest of the budget exactly is kept; after
+        // it, even the smallest answer is left out and nothing is charged.
+        let fill = PythonMemo::MAX_SITE_LOAD_BYTES - used - charge(&[site("a.py", "")], "m");
+        let exact = [site("a.py", &"x".repeat(fill))];
+        memo.set_site_load(&exact, "m", None);
+        assert_eq!(memo.site_load(&exact, "m"), Some(None));
+        assert_eq!(memo.site_load_bytes, PythonMemo::MAX_SITE_LOAD_BYTES);
+        memo.set_site_load(&[], "m", Some(false));
+        assert_eq!(memo.site_load(&[], "m"), None);
+        assert_eq!(memo.site_load_bytes, PythonMemo::MAX_SITE_LOAD_BYTES);
+        assert_eq!(memo.site_load(&two, "pkg.b"), Some(Some(true)));
+        assert_eq!(others(&memo), full);
+
+        // A scoped lookup whose answer is left out still returns the walk's.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("index.db")).unwrap();
+        let _scope = db.python_memo_scope();
+        db.python_memo().unwrap().site_load_bytes = PythonMemo::MAX_SITE_LOAD_BYTES;
+        for _ in 0..2 {
             assert_eq!(
-                memo.site_load(&sites, module).is_some(),
-                kept,
-                "{file} {module}"
+                db.python_import_sites_load_module(&[], "m").unwrap(),
+                Some(false)
             );
-            // The charge lands on the site-load budget only.
-            assert_eq!(
-                (
-                    memo.bytes,
-                    memo.binding_bytes,
-                    memo.first_load_bytes,
-                    memo.symbol_bytes
-                ),
-                (0, 0, 0, 0)
-            );
+            assert_eq!(db.python_memo().unwrap().site_load(&[], "m"), None);
         }
     }
 

@@ -3226,6 +3226,82 @@ fn scoped_first_module_loads_match_unscoped_walks() {
 }
 
 #[test]
+fn scoped_import_site_loads_match_unscoped_walks() {
+    use codesage_protocol::python::PythonImportSite;
+
+    let (_root, db) = project(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/a.py", "from . import b\n"),
+        ("pkg/b.py", "VALUE = 1\n"),
+        ("pkg/c.py", "import os\n"),
+        ("app.py", "import pkg.a\n"),
+        ("other.py", "import pkg.c\n"),
+        ("both.py", "import pkg.c\nimport pkg.a\n"),
+    ]);
+    let sites = |file: &str| -> Vec<PythonImportSite> {
+        db.references_in_file_range(file, 0, u32::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.kind == ReferenceKind::Import)
+            .map(|row| PythonImportSite {
+                file: row.from_file,
+                to_name: row.to_name,
+                line: row.line,
+                col: row.col,
+            })
+            .collect()
+    };
+    let (app, other, both) = (sites("app.py"), sites("other.py"), sites("both.py"));
+    assert_eq!(both.len(), 2);
+    // A site in an unindexed file makes the walk give up when it reaches it,
+    // so the order of the sites decides the answer.
+    let unknown = PythonImportSite {
+        file: "missing.py".into(),
+        to_name: "pkg.a".into(),
+        line: 1,
+        col: 7,
+    };
+    let reversed = |sites: &[PythonImportSite]| sites.iter().rev().cloned().collect::<Vec<_>>();
+    let app_then_unknown = [app.clone(), vec![unknown]].concat();
+    let lists = [
+        app.clone(),
+        other.clone(),
+        reversed(&both),
+        both,
+        [app.clone(), other].concat(),
+        reversed(&app_then_unknown),
+        app_then_unknown,
+    ];
+    let modules = ["pkg.a", "pkg.b", "pkg.c", "os", "pkg.zzz"];
+    let pairs: Vec<_> = lists
+        .iter()
+        .flat_map(|sites| {
+            modules
+                .iter()
+                .map(move |module| (sites.as_slice(), *module))
+        })
+        .collect();
+    let walk = |(sites, module): (&[PythonImportSite], &str)| {
+        db.python_import_sites_load_module(sites, module).unwrap()
+    };
+    let expected: Vec<_> = pairs.iter().map(|pair| walk(*pair)).collect();
+    for answer in [Some(true), Some(false), None] {
+        assert!(expected.contains(&answer), "{answer:?}");
+    }
+    let [.., unknown_first, unknown_last] = &lists;
+    assert_eq!(walk((unknown_first, "pkg.b")), Some(true));
+    assert_eq!(walk((unknown_last, "pkg.b")), None);
+
+    // Forward, then reverse: every scoped answer, first or repeated, is the
+    // unscoped one.
+    let _scope = db.python_memo_scope();
+    for pair in pairs.iter().chain(pairs.iter().rev()) {
+        let at = pairs.iter().position(|other| other == pair).unwrap();
+        assert_eq!(walk(*pair), expected[at], "{pair:?}");
+    }
+}
+
+#[test]
 fn scoped_import_loads_answer_only_for_the_scope_file_set() {
     let (_root, db) = project(&[
         (
