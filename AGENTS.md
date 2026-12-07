@@ -123,7 +123,7 @@ This repo follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 **Every release-notable product change must update `CHANGELOG.md` in the same commit.** Release-notable means: new CLI flags or subcommands, new or changed MCP tools, behavior changes, breaking changes, new dependencies, schema migrations, hook template changes, config surface changes, and security fixes that affect shipped CodeSage behavior.
 
-No changelog entry for pure internal refactors, tests, benchmark/eval harnesses, review-process fixes, doc-only changes, or performance-only internals whose output and operator contract are unchanged.
+No changelog entry for pure internal refactors, tests, benchmark/eval harnesses, review-process fixes, or doc-only changes. A performance change users can observe gets a `Changed` entry even when output is unchanged: name the command, MCP tool, or indexing run and give the measured before/after figure. Skip the entry only for internal performance work with no measured effect on anything users run.
 
 Write entries in terse style:
 
