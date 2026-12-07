@@ -1311,7 +1311,29 @@ impl Database {
         self.python_import_targets_indexed(row, &indexed, &PythonPackageProbes::default())
     }
 
+    /// Whether the load-time imports reachable from `sites` load `module`;
+    /// `None` when that is unknown. Inside a [`super::PythonMemoScope`] each
+    /// `(sites, module)` pair is walked once.
     pub fn python_import_sites_load_module(
+        &self,
+        sites: &[codesage_protocol::python::PythonImportSite],
+        module: &str,
+    ) -> Result<Option<bool>> {
+        if let Some(loads) = self
+            .python_memo()
+            .and_then(|memo| memo.site_load(sites, module))
+        {
+            codesage_protocol::work::checkpoint()?;
+            return Ok(loads);
+        }
+        let loads = self.python_import_sites_load_module_uncached(sites, module)?;
+        if let Some(mut memo) = self.python_memo() {
+            memo.set_site_load(sites, module, loads);
+        }
+        Ok(loads)
+    }
+
+    fn python_import_sites_load_module_uncached(
         &self,
         sites: &[codesage_protocol::python::PythonImportSite],
         module: &str,
