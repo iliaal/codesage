@@ -37,10 +37,14 @@ pub(crate) struct PythonMemo {
     symbols: HashMap<String, Arc<Vec<Symbol>>>,
     /// `(initializer, child module)` to the first statement that loads it.
     first_loads: HashMap<(String, String), PythonModuleLoad>,
+    /// Module to import sites to whether those sites load it at import time.
+    site_loads: HashMap<String, HashMap<Vec<PythonImportSite>, Option<bool>>>,
     /// Estimated bytes of `bindings`, whose decoded targets dominate.
     binding_bytes: usize,
     /// Estimated bytes of `first_loads`.
     first_load_bytes: usize,
+    /// Estimated bytes of `site_loads`.
+    site_load_bytes: usize,
     /// Estimated bytes of `symbols`.
     symbol_bytes: usize,
     /// Estimated bytes of every other answer.
@@ -59,6 +63,10 @@ impl PythonMemo {
     /// own budget and are not crowded out once the other answers fill
     /// `MAX_BYTES`.
     const MAX_FIRST_LOAD_BYTES: usize = 1024 * 1024;
+    /// Site-load answers are keyed by a binding's whole import-site list
+    /// (Django overview: 1,129 keys, about 1.2 MB charged) and each replaces
+    /// a walk of up to 32 files, so they get their own budget too.
+    const MAX_SITE_LOAD_BYTES: usize = 4 * 1024 * 1024;
     /// A file's symbols are re-read from many references, and import answers
     /// alone can fill `MAX_BYTES` (on Django they do), so symbols get their
     /// own budget, the size of the binding budget.
@@ -181,6 +189,38 @@ impl PythonMemo {
 }
 
 impl PythonMemo {
+    pub(super) fn site_load(
+        &self,
+        sites: &[PythonImportSite],
+        module: &str,
+    ) -> Option<Option<bool>> {
+        self.site_loads.get(module)?.get(sites).copied()
+    }
+
+    pub(super) fn set_site_load(
+        &mut self,
+        sites: &[PythonImportSite],
+        module: &str,
+        loads: Option<bool>,
+    ) {
+        let bytes = sites.iter().fold(
+            std::mem::size_of::<(Vec<PythonImportSite>, Option<bool>)>()
+                .saturating_add(std::mem::size_of_val(sites))
+                .saturating_add(module.len()),
+            |bytes, site| {
+                bytes
+                    .saturating_add(site.file.len())
+                    .saturating_add(site.to_name.len())
+            },
+        );
+        if admit(&mut self.site_load_bytes, Self::MAX_SITE_LOAD_BYTES, bytes) {
+            self.site_loads
+                .entry(module.to_string())
+                .or_default()
+                .insert(sites.to_vec(), loads);
+        }
+    }
+
     fn symbols(&self, path: &str) -> Option<Arc<Vec<Symbol>>> {
         self.symbols.get(path).cloned()
     }
@@ -406,6 +446,66 @@ mod tests {
             let mut memo = PythonMemo::default();
             memo.set_first_load(initializer, child, Unknown);
             assert_eq!(memo.first_load(initializer, child), None, "{}", child);
+        }
+    }
+
+    #[test]
+    fn site_loads_have_their_own_budget_counting_every_name() {
+        use codesage_protocol::python::PythonImportSite;
+
+        use super::PythonMemo;
+
+        let site = |file: &str, to_name: &str| PythonImportSite {
+            file: file.into(),
+            to_name: to_name.into(),
+            line: 1,
+            col: 7,
+        };
+        // Other answers filling their budgets do not keep site loads out.
+        let sites = [site("app.py", "pkg.a")];
+        let mut memo = PythonMemo {
+            binding_bytes: PythonMemo::MAX_BINDING_BYTES,
+            first_load_bytes: PythonMemo::MAX_FIRST_LOAD_BYTES,
+            symbol_bytes: PythonMemo::MAX_SYMBOL_BYTES,
+            bytes: PythonMemo::MAX_BYTES,
+            ..PythonMemo::default()
+        };
+        memo.set_site_load(&sites, "pkg.b", Some(true));
+        assert_eq!(memo.site_load(&sites, "pkg.b"), Some(Some(true)));
+        assert_eq!(memo.site_load(&sites, "pkg.c"), None);
+        assert_eq!(memo.site_load(&[site("app.py", "pkg.c")], "pkg.b"), None);
+
+        // An answer that fills the budget exactly is kept; one byte more is
+        // not, whichever name carries the byte.
+        let fixed = std::mem::size_of::<(Vec<PythonImportSite>, Option<bool>)>()
+            + std::mem::size_of::<PythonImportSite>();
+        let fill = PythonMemo::MAX_SITE_LOAD_BYTES - fixed - "a.py".len() - "m".len();
+        let exact = "x".repeat(fill);
+        let over = "x".repeat(fill + 1);
+        for (file, to_name, module, kept) in [
+            ("a.py", exact.as_str(), "m", true),
+            ("a.py", over.as_str(), "m", false),
+            ("ab.py", exact.as_str(), "m", false),
+            ("a.py", exact.as_str(), "mm", false),
+        ] {
+            let sites = [site(file, to_name)];
+            let mut memo = PythonMemo::default();
+            memo.set_site_load(&sites, module, None);
+            assert_eq!(
+                memo.site_load(&sites, module).is_some(),
+                kept,
+                "{file} {module}"
+            );
+            // The charge lands on the site-load budget only.
+            assert_eq!(
+                (
+                    memo.bytes,
+                    memo.binding_bytes,
+                    memo.first_load_bytes,
+                    memo.symbol_bytes
+                ),
+                (0, 0, 0, 0)
+            );
         }
     }
 

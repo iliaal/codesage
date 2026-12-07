@@ -3096,6 +3096,77 @@ fn scoped_first_module_loads_answer_once_per_initializer_and_child() {
 }
 
 #[test]
+fn scoped_import_site_loads_answer_once_per_sites_and_module() {
+    use codesage_protocol::python::PythonImportSite;
+
+    let root = tempfile::tempdir().unwrap();
+    let write = |path: &str, source: &str| {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    };
+    write("pkg/__init__.py", "");
+    write("pkg/a.py", "from . import b\n");
+    write("pkg/b.py", "VALUE = 1\n");
+    write("pkg/c.py", "VALUE = 2\n");
+    write("app.py", "import pkg.a\n");
+    write("other.py", "import pkg.c\n");
+    let path = root.path().join(".codesage/index.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let reader = Database::open(&path).unwrap();
+    full_index(root.path(), &reader, &[], false).unwrap();
+    let writer = Database::open(&path).unwrap();
+    let sites = |file: &str| -> Vec<PythonImportSite> {
+        reader
+            .references_in_file_range(file, 0, u32::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.kind == ReferenceKind::Import)
+            .map(|row| PythonImportSite {
+                file: row.from_file,
+                to_name: row.to_name,
+                line: row.line,
+                col: row.col,
+            })
+            .collect()
+    };
+    let (app, other) = (sites("app.py"), sites("other.py"));
+    assert_eq!(app.len(), 1);
+    assert_eq!(other.len(), 1);
+    let loads = |sites: &[PythonImportSite], module: &str| {
+        reader
+            .python_import_sites_load_module(sites, module)
+            .unwrap()
+    };
+
+    let scope = reader.python_memo_scope();
+    assert_eq!(loads(&app, "pkg.b"), Some(true));
+    // Each answer is keyed by both the sites and the module.
+    assert_eq!(loads(&app, "pkg.zzz"), Some(false));
+    assert_eq!(loads(&other, "pkg.b"), Some(false));
+    // A remembered answer still stops on cancellation, like the walk it skips.
+    {
+        use codesage_protocol::work::{StopReason, WorkControl, WorkStopped};
+        let control = WorkControl::new(None);
+        let _work = control.enter();
+        control.cancel(StopReason::ClientCancelled);
+        let error = reader
+            .python_import_sites_load_module(&app, "pkg.b")
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<WorkStopped>().unwrap().reason,
+            StopReason::ClientCancelled
+        );
+    }
+    // Another connection drops the import; the scope keeps its first answer.
+    write("pkg/a.py", "VALUE = 0\n");
+    full_index(root.path(), &writer, &[], false).unwrap();
+    assert_eq!(loads(&app, "pkg.b"), Some(true));
+    drop(scope);
+    assert_eq!(loads(&app, "pkg.b"), Some(false));
+}
+
+#[test]
 fn scoped_first_module_loads_match_unscoped_walks() {
     use codesage_protocol::python::PythonModuleLoad;
 
