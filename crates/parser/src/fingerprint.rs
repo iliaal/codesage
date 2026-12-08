@@ -186,6 +186,7 @@ fn file_fingerprints_with_control(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut definition_names = crate::extract::DefinitionNames::new(root, source, language);
+    let php_aliases = crate::extract::php_method_aliases(source, language);
 
     while let Some(m) = matches.next() {
         if control.is_some_and(|control| control.check().is_err()) {
@@ -209,9 +210,14 @@ fn file_fingerprints_with_control(
         if dead.covers(&def) {
             continue;
         }
-        let Some((name_node, kind)) =
-            crate::extract::definition_capture(def, name_cap.node, kind, language, source)
-        else {
+        let Some((name_node, kind)) = crate::extract::definition_capture(
+            def,
+            name_cap.node,
+            kind,
+            language,
+            source,
+            &php_aliases,
+        ) else {
             continue;
         };
         if !matches!(kind, SymbolKind::Function | SymbolKind::Method) {
@@ -226,7 +232,8 @@ fn file_fingerprints_with_control(
         } else {
             captured
         };
-        if crate::extract::is_recovered_statement(&def, &name, kind, language, source) {
+        if crate::extract::is_recovered_statement(&def, &name, kind, language, source, &php_aliases)
+        {
             continue;
         }
         let line_start = def.start_position().row as u32 + 1;

@@ -940,3 +940,74 @@ int real(void) { return 0; }
             .any(|call| call.0 == "EXPORT_FUNC" && call.1 == 5)
     );
 }
+
+#[test]
+fn local_php_method_wrappers_keep_the_real_class_and_call_spans() {
+    let source = r#"#define EXCEL_METHOD(class_name, method_name) \
+    PHP_METHOD(Excel ## class_name, method_name)
+#define LOCAL_METHOD(C, M) ZEND_METHOD(C, M)
+EXCEL_METHOD(Sheet, readRange) {
+    load_cell();
+}
+LOCAL_METHOD(DateTime, format) {
+    format_date();
+}
+PHP_METHOD(Test, control) {
+    control_helper();
+}
+"#;
+    let tree = parse_file(source.as_bytes(), Language::C).unwrap();
+    let symbols = extract_symbols(&tree, source.as_bytes(), Language::C, "ext.c").unwrap();
+    let owned_methods = symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Method)
+        .map(|s| (s.qualified_name.as_str(), s.line_start, s.line_end))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        owned_methods,
+        [
+            ("ExcelSheet::readRange", 4, 6),
+            ("DateTime::format", 7, 9),
+            ("Test::control", 10, 12),
+        ]
+    );
+    assert_eq!(
+        calls(source, Language::C, "ext.c"),
+        owned(&[
+            ("load_cell", 5, 4),
+            ("format_date", 8, 4),
+            ("control_helper", 11, 4),
+        ])
+    );
+}
+
+#[test]
+fn ambiguous_or_nonforwarding_php_macros_are_not_inferred_as_methods() {
+    let before = "WRAP(Example, custom) { action(); }\n#define WRAP(C,M) PHP_METHOD(C,M)\n";
+    let tree = parse_file(before.as_bytes(), Language::C).unwrap();
+    let symbols = extract_symbols(&tree, before.as_bytes(), Language::C, "ext.c").unwrap();
+    assert!(!symbols.iter().any(|s| s.kind == SymbolKind::Method));
+
+    let cases = [
+        "#if FEATURE\n#define WRAP(C,M) PHP_METHOD(C,M)\n#endif",
+        "#define WRAP(C,M) PHP_METHOD(C,M)\n#undef WRAP",
+        "#define WRAP(C,M) PHP_METHOD(C,M)\n#include \"another.h\"",
+        "#define WRAP(C,M) PHP_METHOD(C,M)\n#define WRAP(C,M) ZEND_METHOD(C,M)",
+        "#define WRAP(C,M) PHP_METHOD(M,C)",
+        "#define WRAP(C,M) PHP_METHOD(C,M) SUFFIX",
+        "#define WRAP(C,M) PHP_METHOD(C ## M,M)",
+        "#define WRAP(C,M) PHP_METHOD(C ## C,M)",
+        "#define WRAP(C,M) PHP_METHOD(M ## C,M)",
+        "#define WRAP (C,M) PHP_METHOD(C,M)",
+        "/* #define WRAP(C,M) PHP_METHOD(C,M) */",
+    ];
+    for head in cases {
+        let source = format!("{head}\nWRAP(Example, custom) {{ action(); }}\n");
+        let tree = parse_file(source.as_bytes(), Language::C).unwrap();
+        let symbols = extract_symbols(&tree, source.as_bytes(), Language::C, "ext.c").unwrap();
+        assert!(
+            !symbols.iter().any(|s| s.kind == SymbolKind::Method),
+            "{head}"
+        );
+    }
+}
