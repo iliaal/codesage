@@ -120,7 +120,7 @@ CLI `search` and `export` reuse the daemon's reranker through internal `rerank_p
 
 The daemon co-trusts every process under the same Unix UID. Runtime dirs, socket mode `0o600`, and `SO_PEERCRED` keep other users out, but a compromised same-UID agent can ask the daemon to read any onboarded project index. Use a separate Unix user for untrusted agents that need project isolation. MCP tools are capped for agent safety; CLI commands are the operator surface and intentionally keep broader limits unless a command documents its own cap.
 
-Consistency during reindex: the structural indexer commits in batches of 50 files, so cross-file queries issued while a large reindex is running can see a blend of pre- and post-change state. The per-response `index.dirty_paths` annotation (deprecated `_meta.stale_files`) flags results referencing files that changed on disk but aren't reindexed yet. Both windows close when the index pass finishes.
+Consistency during reindex: the structural indexer commits in batches of 200 files, so cross-file queries issued while a large reindex is running can see a blend of pre- and post-change state. The per-response `index.dirty_paths` annotation (deprecated `_meta.stale_files`) flags results referencing files that changed on disk but aren't reindexed yet. Both windows close when the index pass finishes.
 
 Use `codesage mcp --direct` only when debugging the old single-process stdio path. Use `codesage daemon` to run the foreground daemon explicitly. Socket state lives under `$CODESAGE_DAEMON_RUNTIME_DIR`, `$XDG_RUNTIME_DIR/codesage`, or `/tmp/codesage-$UID`; the socket name includes the running binary's version and executable metadata so rebuilt binaries don't attach to stale daemons.
 

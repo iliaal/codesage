@@ -165,7 +165,7 @@ pub enum IndexStrategy {
     Incremental,
 }
 
-const STRUCTURAL_INDEX_BATCH_SIZE: usize = 50;
+const STRUCTURAL_INDEX_BATCH_SIZE: usize = 200;
 
 /// Bump the relevant component whenever unchanged bytes can yield different
 /// symbols, references, fingerprints, or trust boundaries. Raw hashes stay separate.
