@@ -7,6 +7,7 @@
 - `codesage index` of Python projects stores each `python_bindings` import site as a `[file, to_name, line, col]` array instead of an object: a full structural index of Django (2,980 files) went from 18.2 s to 16.2 s median (-11.2% time) and the index from 1.54 GB to 1.15 GB. Query output is unchanged; existing indexes and older versions read both forms.
 - PHP parsing uses tree-sitter-php 0.25.2, which parses `match` expressions as cast and `clone` operands, such as `(int) match ($x) {...}`; the next `codesage index` reparses every file.
 - Python reverse-dependency queries answer each import-site load once per request instead of once per reference: on Django (2,980 files), `overview --json` went from 36.1 s to 18.8 s median (-47.8% time) and `session-start --json` from 38.3 s to 21.7 s (-43.4%). Output is unchanged.
+- `codesage index` checks each file's text as UTF-8 once during symbol extraction instead of once per symbol: extracting symbols from php-src's 2.3 MB `Zend/zend_vm_execute.h` (1,117 symbols) took 142 ms instead of 270 ms (-47% time, median of 11 runs, Linux x86-64, Intel Xeon @ 2.30GHz). Output is unchanged.
 
 ### Fixed
 

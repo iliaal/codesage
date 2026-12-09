@@ -356,7 +356,17 @@ pub fn extract(
     language: Language,
     name: &str,
 ) -> Option<CallableSignature> {
-    let source = std::str::from_utf8(source).ok()?;
+    extract_from_str(node, std::str::from_utf8(source).ok()?, language, name)
+}
+
+/// [`extract`] for a source already checked as UTF-8, so a caller reading
+/// many symbols from one file validates it once.
+pub(crate) fn extract_from_str(
+    node: Node<'_>,
+    source: &str,
+    language: Language,
+    name: &str,
+) -> Option<CallableSignature> {
     let node = callable(node, source, name)?;
     let params = node
         .child_by_field_name("parameters")
