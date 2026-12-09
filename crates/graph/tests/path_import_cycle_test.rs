@@ -2,12 +2,14 @@
 //! package imports that must not bind to a same-spelled project symbol.
 
 use codesage_graph::{
-    assess_risk, assess_risk_diff, build_review_rehearsal, file_import_pairs, find_references,
-    full_index, impact_analysis, index_files, list_dependencies, session_start,
+    DescribeOptions, assess_risk, assess_risk_diff, build_review_rehearsal, describe,
+    file_import_pairs, find_references, full_index, impact_analysis, index_files,
+    list_dependencies, session_start,
 };
 use codesage_parser::discover::content_hash;
 use codesage_protocol::{
-    FileInfo, FindReferencesRequest, ImpactRequest, ImpactTarget, Language, ReferenceKind,
+    DescribeDetail, FileInfo, FindReferencesRequest, ImpactRequest, ImpactTarget, Language,
+    ReferenceKind,
 };
 use codesage_storage::Database;
 use std::path::Path;
@@ -156,6 +158,68 @@ fn rehearsal_and_session_snapshot_see_path_import_cycles() {
             vec!["ts/e.ts".to_string(), "ts/f.ts".to_string()],
         ]
     );
+}
+
+#[test]
+fn symbol_describe_only_reports_multi_file_cycles() {
+    let (dir, db) = index_tree(&[
+        (
+            "entry.js",
+            "import { leaf } from './leaf.js'; export function entry() { return leaf(); }",
+        ),
+        ("leaf.js", "export function leaf() { return 1; }"),
+        ("isolated.js", "export function isolated() { return 2; }"),
+        (
+            "a.js",
+            "import { b } from './b.js'; export function a() { return b(); }",
+        ),
+        (
+            "b.js",
+            "import { a } from './a.js'; export function b() { return a(); }",
+        ),
+    ]);
+    let pairs = file_import_pairs(&db).unwrap();
+    assert!(pairs.eager.contains(&("entry.js".into(), "leaf.js".into())));
+
+    let options = DescribeOptions {
+        sections: Some(vec!["cycles".into()]),
+        detail: DescribeDetail::Full,
+        section_budget: std::time::Duration::from_secs(30),
+        ..Default::default()
+    };
+    for (symbol, size) in [
+        ("entry", 0),
+        ("leaf", 0),
+        ("isolated", 0),
+        ("a", 2),
+        ("b", 2),
+    ] {
+        let path = format!("{symbol}.js");
+        let handle = format!("sym:{path}#{symbol}");
+        let card = describe(dir.path(), &db, &handle, &options)
+            .unwrap()
+            .card
+            .unwrap();
+        let cycles = &card.sections["cycles"].data;
+        assert_eq!(cycles["scope"], "file_imports");
+        assert_eq!(cycles["member"], size > 0, "{handle}: {cycles}");
+        assert_eq!(cycles["size"], size, "{handle}: {cycles}");
+        let mut files = cycles["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap())
+            .collect::<Vec<_>>();
+        files.sort_unstable();
+        if size == 0 {
+            assert!(files.is_empty(), "{handle}: {cycles}");
+        } else {
+            assert_eq!(files, vec!["file:a.js", "file:b.js"]);
+        }
+        let risk = assess_risk(&db, &path).unwrap();
+        assert_eq!(risk.in_cycle, size > 0, "{path}: {risk:?}");
+        assert_eq!(risk.cycle_size, size, "{path}: {risk:?}");
+    }
 }
 
 #[test]

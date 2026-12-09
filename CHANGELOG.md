@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- `codesage describe` and the MCP `describe` tool no longer report an import cycle on a symbol card just because its file has a one-way import. Real multi-file cycles still appear.
 - `codesage features-list --tag` and the MCP `features` tag filter match literal substrings within individual tags instead of matching JSON escapes and separators.
 
 - `codesage watch` starts when a directory below a top-level project directory is unreadable instead of exiting with `Permission denied`, no longer re-registers watches in a loop when such a directory appears while it runs, and watches the directory after a permission change makes it readable.
