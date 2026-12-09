@@ -2900,6 +2900,181 @@ mod tests {
         assert!(crate::db::semantic::embedding_from_bytes(&[0, 0, 0]).is_err());
     }
 
+    type Open = fn(&Path) -> Result<Database>;
+
+    /// Every constructor that opens an index file. `open_in_memory` only ever
+    /// opens a fresh database.
+    fn index_file_opens() -> [(&'static str, Open); 12] {
+        [
+            ("open", Database::open),
+            ("open_existing", Database::open_existing),
+            ("open_existing_read", Database::open_existing_read),
+            ("open_read_only", Database::open_read_only),
+            ("open_for_model", |p| Database::open_for_model(p, "m", 4)),
+            ("open_for_model_existing", |p| {
+                Database::open_for_model_existing(p, "m", 4)
+            }),
+            ("open_for_model_with_fingerprint", |p| {
+                Database::open_for_model_with_fingerprint(p, "m", 4, "fp")
+            }),
+            ("open_for_model_existing_with_fingerprint", |p| {
+                Database::open_for_model_existing_with_fingerprint(p, "m", 4, "fp")
+            }),
+            ("open_for_model_rebuild", |p| {
+                Database::open_for_model_rebuild(p, "m", 4)
+            }),
+            ("open_for_existing_model", |p| {
+                Database::open_for_existing_model(p, "m")
+            }),
+            ("open_read_only_for_existing_model", |p| {
+                Database::open_read_only_for_existing_model(p, "m")
+            }),
+            ("open_read_only_for_model", |p| {
+                Database::open_read_only_for_model(p, "m", 4)
+            }),
+        ]
+    }
+
+    /// Every open that can migrate or write refuses an index a newer binary
+    /// marked with a breaking migration; the read opens, which run no
+    /// migrations, open it and leave each query to cope with the schema.
+    #[test]
+    fn writable_opens_refuse_an_unknown_breaking_migration_and_read_opens_proceed() {
+        let read_opens = [
+            "open_existing_read",
+            "open_read_only",
+            "open_for_existing_model",
+            "open_read_only_for_existing_model",
+            "open_read_only_for_model",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        drop(Database::open_for_model(&path, "m", 4).unwrap());
+        for (name, open) in index_file_opens() {
+            open(&path).unwrap_or_else(|e| panic!("{name} before the marker: {e:#}"));
+        }
+        let marker = format!("{}9999_future", crate::schema::BREAKING_MIGRATION_PREFIX);
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO schema_migrations (name) VALUES (?1)",
+                rusqlite::params![marker],
+            )
+            .unwrap();
+        for (name, open) in index_file_opens() {
+            match open(&path) {
+                Ok(_) => assert!(read_opens.contains(&name), "{name} opened it"),
+                Err(error) => {
+                    assert!(!read_opens.contains(&name), "{name}: {error:#}");
+                    assert!(format!("{error:#}").contains(&marker), "{name}: {error:#}");
+                }
+            }
+        }
+    }
+
+    /// Statements prepared on `conn` and not yet finalized; the statement
+    /// cache keeps its entries prepared.
+    fn live_statements(conn: &Connection) -> usize {
+        let mut count = 0;
+        // SAFETY: the handle is only walked, on the thread that owns `conn`.
+        unsafe {
+            let db = conn.handle();
+            let mut stmt = rusqlite::ffi::sqlite3_next_stmt(db, std::ptr::null_mut());
+            while !stmt.is_null() {
+                count += 1;
+                stmt = rusqlite::ffi::sqlite3_next_stmt(db, stmt);
+            }
+        }
+        count
+    }
+
+    /// The distinct statements of one file's structural write, every row kind
+    /// present, outnumber rusqlite's default cache of 16 and fit
+    /// `STATEMENT_CACHE_CAPACITY`.
+    #[test]
+    fn one_file_write_fits_the_statement_cache() {
+        use codesage_protocol::php::{PhpName, PhpNameKind};
+        use codesage_protocol::python::{PythonBindingTarget, PythonBindings, PythonImportSite};
+        let db = Database::open_in_memory().unwrap();
+        db.conn.set_prepared_statement_cache_capacity(1000);
+        let before = live_statements(&db.conn);
+        let target = PythonBindingTarget {
+            name: "x".into(),
+            import_sites: vec![PythonImportSite {
+                file: "a.py".into(),
+                to_name: "os".into(),
+                line: 1,
+                col: 0,
+            }],
+            ..Default::default()
+        };
+        for path in ["a.py", "b.py"] {
+            let file_id = db.upsert_file(&make_file(path)).unwrap();
+            db.insert_symbols(file_id, &[make_symbol("f", SymbolKind::Function)])
+                .unwrap();
+            db.insert_references(file_id, &[make_reference("g", ReferenceKind::Call)])
+                .unwrap();
+            db.insert_python_bindings(
+                file_id,
+                &PythonBindings {
+                    exports: vec![("x".into(), target.clone())],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            db.insert_php_names(
+                file_id,
+                &[PhpName {
+                    kind: PhpNameKind::Class,
+                    name: "A".into(),
+                    target: "B\\A".into(),
+                    line: 1,
+                }],
+            )
+            .unwrap();
+            db.insert_fingerprints(
+                file_id,
+                &[FingerprintInput {
+                    name: "f",
+                    kind: "function",
+                    line_start: 1,
+                    line_end: 2,
+                    leaf_count: 3,
+                    fp: &[1; 64],
+                }],
+            )
+            .unwrap();
+            db.replace_file_trust_boundaries(file_id, &[TrustBoundary::Network])
+                .unwrap();
+            db.record_file_interpretation(file_id, "i").unwrap();
+        }
+        let distinct = live_statements(&db.conn) - before;
+        assert!(
+            distinct > 16 && distinct <= crate::schema::STATEMENT_CACHE_CAPACITY,
+            "{distinct} distinct statements"
+        );
+    }
+
+    /// Every constructor sets `STATEMENT_CACHE_CAPACITY`, so a working set of
+    /// that many statements stays prepared.
+    #[test]
+    fn every_open_applies_the_statement_cache_capacity() {
+        let capacity = crate::schema::STATEMENT_CACHE_CAPACITY;
+        let fill = |name: &str, db: &Database| {
+            for i in 0..capacity {
+                db.conn.prepare_cached(&format!("SELECT {i}")).unwrap();
+            }
+            assert!(live_statements(&db.conn) >= capacity, "{name}");
+        };
+        fill("open_in_memory", &Database::open_in_memory().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        drop(Database::open_for_model(&path, "m", 4).unwrap());
+        for (name, open) in index_file_opens() {
+            fill(name, &open(&path).unwrap());
+        }
+    }
+
     #[test]
     fn recorded_semantic_dim_reads_the_model_row_without_the_model() {
         let dir = tempfile::tempdir().unwrap();

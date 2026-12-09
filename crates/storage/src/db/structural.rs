@@ -727,6 +727,9 @@ impl Database {
             Some((None, key)) => Some(key),
             None => None,
         };
+        // The row and the lists it names are separate reads; a reindex
+        // committed between them would replace those lists.
+        let _snapshot = self.read_snapshot()?;
         if !self.python_bindings_table_exists()? {
             return Ok(None);
         }
@@ -739,6 +742,8 @@ impl Database {
             )?
             .query_row(params![file, kind, name, line, col], |row| row.get(0))
             .optional()?;
+        #[cfg(test)]
+        python_sites::between_reads();
         let target = json
             .as_deref()
             .map(|json| {

@@ -555,6 +555,7 @@ pub(crate) fn set_busy_timeout(conn: &Connection, ordinary_ms: i64) -> rusqlite:
 /// Connection-local read pragmas; init_db also changes journal mode and migrates.
 pub fn init_db_read_only(conn: &Connection) -> rusqlite::Result<()> {
     set_busy_timeout(conn, READ_BUSY_TIMEOUT_MS)?;
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     conn.execute_batch("PRAGMA mmap_size=268435456;")?;
     conn.execute_batch("PRAGMA cache_size=-65536;")?;
     Ok(())
@@ -808,10 +809,10 @@ const MIGRATIONS: &[(&str, MigrationUp)] = &[
     ),
 ];
 
-/// Cached prepared statements per connection. Writing one file's rows runs
-/// more distinct `prepare_cached` statements than rusqlite's default of 16,
-/// and an LRU cache smaller than that working set re-prepares every statement
-/// for every file.
+/// Cached prepared statements per connection. Writing one file's rows with
+/// every row kind present runs 19 distinct `prepare_cached` statements, more
+/// than rusqlite's default of 16, and an LRU cache smaller than that working
+/// set re-prepares every statement for every file. 64 is headroom over 19.
 pub(crate) const STATEMENT_CACHE_CAPACITY: usize = 64;
 
 /// The reference kinds that can form a file-level import edge, as a SQL list.
@@ -913,13 +914,16 @@ fn migrate_0036_refs_macro_mask(conn: &Connection) -> rusqlite::Result<()> {
 /// One row per distinct non-empty import-site list of a file; Python binding
 /// targets name the row id instead of repeating the list. Older binaries read
 /// `import_sites` as an array and would fail on the id, so this is a breaking
-/// migration: they refuse to open the index rather than error on Python
-/// queries. Existing rows keep their inline arrays, which still decode, until
-/// the bumped `BINDING_INTERPRETATION` reparses their files.
+/// migration: their migrating opens refuse the index, while their read-only
+/// opens, which predate that check, fail on the first Python binding they
+/// read. Existing rows keep their inline arrays, which still decode, until
+/// the bumped `BINDING_INTERPRETATION` reparses their files. AUTOINCREMENT
+/// never reuses the id of a list a reindex deleted, so a stale id fails as a
+/// missing row instead of naming another list.
 fn migrate_0037_python_import_sites(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS python_import_sites (
-             id INTEGER PRIMARY KEY,
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
              file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
              sites TEXT NOT NULL
          );

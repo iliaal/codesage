@@ -1,8 +1,8 @@
 //! Stored form of Python binding targets.
 //!
 //! Every binding in a module copies the module's visible imports into
-//! `import_sites`, so inline lists made up most of `python_bindings` (Django:
-//! 799 MB of a 1.22 GiB index, but only 11,992 distinct lists). A non-empty
+//! `import_sites`, so inline lists made up most of `python_bindings` while a
+//! file has only a few distinct lists. A non-empty
 //! list is stored once per file in `python_import_sites`, and `target` holds
 //! its row id in place of the array. An inline array is still read as is:
 //! empty lists stay inline, and so do the lists of structural overlay rows,
@@ -50,6 +50,23 @@ impl<F: FnMut(&str) -> Result<i64>> ImportSiteInterner<F> {
         })
         .map(Cow::into_owned)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BETWEEN_READS: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test seam: runs after `python_binding` reads a row and before it reads
+/// the lists the row names.
+#[cfg(test)]
+pub(super) fn between_reads() {
+    BETWEEN_READS.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
 }
 
 /// Decode a stored `target`, reading each referenced list with `sites`.
@@ -367,6 +384,100 @@ mod tests {
                 .to_string()
                 .contains("python_import_sites has no row 99"),
             "{error:#}"
+        );
+    }
+
+    fn list_ids(db: &Database) -> Vec<i64> {
+        db.conn
+            .prepare("SELECT id FROM python_import_sites ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn one_list(path: &str, to_name: &str) -> PythonBindings {
+        PythonBindings {
+            references: vec![binding(
+                1,
+                &PythonBindingTarget {
+                    name: "x".into(),
+                    import_sites: vec![site(path, to_name, 1)],
+                    ..Default::default()
+                },
+            )],
+            ..Default::default()
+        }
+    }
+
+    /// A reindex never hands a deleted list's id to a new list, so a stale id
+    /// fails as a missing row.
+    #[test]
+    fn reindexed_lists_get_new_ids() {
+        let db = Database::open_in_memory().unwrap();
+        let id = db.upsert_file(&file("a.py")).unwrap();
+        db.insert_python_bindings(id, &one_list("a.py", "os"))
+            .unwrap();
+        let old = list_ids(&db);
+        let id = db.upsert_file(&file("a.py")).unwrap();
+        db.insert_python_bindings(id, &one_list("a.py", "sys"))
+            .unwrap();
+        let new = list_ids(&db);
+        assert_eq!((old.len(), new.len()), (1, 1));
+        assert!(new[0] > old[0], "{old:?} -> {new:?}");
+    }
+
+    /// A reindex committed on another connection between the row read and the
+    /// list read leaves the reader on the lists of the row it read.
+    #[test]
+    fn a_reindex_between_the_two_reads_does_not_change_the_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let writer = Database::open(&path).unwrap();
+        let id = writer.upsert_file(&file("a.py")).unwrap();
+        writer
+            .insert_python_bindings(id, &one_list("a.py", "os"))
+            .unwrap();
+        let reader = Database::open_existing(&path).unwrap();
+        super::BETWEEN_READS.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let id = writer.upsert_file(&file("a.py")).unwrap();
+                writer
+                    .insert_python_bindings(id, &one_list("a.py", "sys"))
+                    .unwrap();
+            }))
+        });
+        let read = reader.python_reference_binding(&reference("a.py", 1));
+        super::BETWEEN_READS.with(|hook| hook.borrow_mut().take());
+        let sites = read.unwrap().unwrap().import_sites;
+        assert_eq!(sites, vec![site("a.py", "os", 1)]);
+        // The reindex did commit.
+        let sites = reader
+            .python_reference_binding(&reference("a.py", 1))
+            .unwrap()
+            .unwrap()
+            .import_sites;
+        assert_eq!(sites, vec![site("a.py", "sys", 1)]);
+    }
+
+    /// The per-file delete every reindex runs, and the cascade from `files`,
+    /// find a file's lists through `idx_python_import_sites_file`.
+    #[test]
+    fn the_per_file_delete_uses_the_file_index() {
+        let db = Database::open_in_memory().unwrap();
+        let plan: Vec<String> = db
+            .conn
+            .prepare("EXPLAIN QUERY PLAN DELETE FROM python_import_sites WHERE file_id = ?1")
+            .unwrap()
+            .query_map([1], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("USING COVERING INDEX idx_python_import_sites_file")),
+            "{plan:?}"
         );
     }
 }
