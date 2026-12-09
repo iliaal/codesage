@@ -26,6 +26,7 @@ mod hash_cache;
 mod js_paths;
 mod overlay;
 mod python_memo;
+mod python_sites;
 mod semantic;
 mod sidecar_verdicts;
 mod structural;
@@ -453,6 +454,7 @@ fn open_connection_no_migrations(path: &Path) -> Result<Connection> {
     })?;
     install_work_control(&mut conn)?;
     conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+    conn.set_prepared_statement_cache_capacity(crate::schema::STATEMENT_CACHE_CAPACITY);
     crate::schema::set_busy_timeout(&conn, READ_BUSY_TIMEOUT_MS)?;
     conn.execute_batch("PRAGMA mmap_size=268435456;")?;
     conn.execute_batch("PRAGMA cache_size=-65536;")?;
