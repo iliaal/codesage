@@ -378,3 +378,23 @@ fn typescript_rest_tuples_and_aliases_do_not_claim_unbounded_arity() {
         })
     );
 }
+
+#[test]
+fn non_utf8_source_has_no_signatures() {
+    // A file that isn't valid UTF-8 gets no signatures, as before; here the
+    // bad byte sits in a comment after both functions.
+    let mut source =
+        b"int first(int a) { return a; }\nint second(char *b) { return 0; }\n// ".to_vec();
+    source.push(0xFF);
+    source.push(b'\n');
+    let tree = parse_file(&source, Language::C).unwrap();
+    let symbols = extract_symbols(&tree, &source, Language::C, "api.c").unwrap();
+    let names: Vec<_> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+    assert_eq!(names, ["first", "second"]);
+    assert!(symbols.iter().all(|symbol| symbol.signature.is_none()));
+
+    let valid = &source[..source.len() - 2];
+    let tree = parse_file(valid, Language::C).unwrap();
+    let symbols = extract_symbols(&tree, valid, Language::C, "api.c").unwrap();
+    assert!(symbols.iter().all(|symbol| symbol.signature.is_some()));
+}

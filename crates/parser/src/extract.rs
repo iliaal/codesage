@@ -278,6 +278,8 @@ pub fn extract_symbols(
         _ => None,
     };
     let test_ctx = crate::test_marks::FileTestContext::scan(&root, source, language);
+    // Validated once here rather than per symbol in `signature::extract`.
+    let source_text = std::str::from_utf8(source).ok();
 
     let mut symbols: Vec<Symbol> = Vec::new();
     let mut seen_defs = std::collections::HashSet::new();
@@ -409,7 +411,9 @@ pub fn extract_symbols(
         {
             None
         } else {
-            crate::signature::extract(def_node, source, language, &name)
+            source_text.and_then(|text| {
+                crate::signature::extract_from_str(def_node, text, language, &name)
+            })
         };
 
         let symbol = Symbol {
