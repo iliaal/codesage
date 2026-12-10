@@ -2317,8 +2317,9 @@ fn import_path_targets_file(spec: &str, caller_file: &str, sym_file: &str) -> bo
 enum PathTarget {
     /// Rust `./x` from a module file: the module path under its subtree.
     RustModule(Option<String>),
-    /// `./x` or `../x`, joined onto the importer's directory.
-    Relative(Option<String>, ImporterDialect),
+    /// `./x` or `../x`, joined onto the importer's directory, with the
+    /// position of its complete module extension's dot read once.
+    Relative(Option<(String, Option<usize>)>, ImporterDialect),
     /// A bare JavaScript/TypeScript specifier names a package.
     Package,
     /// A C/C++ include or other bare path, matched as written.
@@ -2335,7 +2336,14 @@ impl PathTarget {
         }
         if spec.starts_with("./") || spec.starts_with("../") {
             let base = caller_file.rsplit_once('/').map_or("", |(dir, _)| dir);
-            return Self::Relative(lexical_join(base, spec), importer_dialect(caller_file));
+            let dialect = importer_dialect(caller_file);
+            return Self::Relative(
+                lexical_join(base, spec).map(|resolved| {
+                    let dot = complete_extension_dot(&resolved);
+                    (resolved, dot)
+                }),
+                dialect,
+            );
         }
         // A bare JavaScript/TypeScript specifier names a package, matching
         // `import_ref_targets_file`; aliases arrive already rewritten.
@@ -2354,9 +2362,11 @@ impl PathTarget {
                 sym_file.strip_suffix(".rs") == Some(path)
                     || sym_file.strip_suffix("/mod.rs") == Some(path)
             }),
-            Self::Relative(resolved, dialect) => resolved
-                .as_deref()
-                .is_some_and(|resolved| relative_file_matches(resolved, sym_file, *dialect)),
+            Self::Relative(resolved, dialect) => {
+                resolved.as_ref().is_some_and(|(resolved, dot)| {
+                    relative_file_matches_at(resolved, *dot, sym_file, *dialect)
+                })
+            }
             Self::Package => false,
             // Do not infer extensions for package paths. Include suffixes
             // require a separator boundary so `net/utils.h` cannot claim
@@ -2577,16 +2587,36 @@ pub(crate) fn js_joined_paths_loading(target: &str) -> Vec<String> {
 /// decided without building the list: this runs once per import row per
 /// target file.
 fn relative_file_matches(resolved: &str, sym_file: &str, dialect: ImporterDialect) -> bool {
+    relative_file_matches_at(
+        resolved,
+        complete_extension_dot(resolved),
+        sym_file,
+        dialect,
+    )
+}
+
+/// The offset of the dot before `resolved`'s extension when that extension
+/// is a complete module extension. A dot in a directory name leaves a `/` in
+/// the extension, which no complete module extension contains. A joined path
+/// matched against many files reads it once.
+fn complete_extension_dot(resolved: &str) -> Option<usize> {
+    let dot = resolved.rfind('.')?;
+    is_complete_module_extension(&resolved[dot + 1..]).then_some(dot)
+}
+
+/// [`relative_file_matches`] with `dot` from [`complete_extension_dot`].
+fn relative_file_matches_at(
+    resolved: &str,
+    dot: Option<usize>,
+    sym_file: &str,
+    dialect: ImporterDialect,
+) -> bool {
     let order = match dialect {
         ImporterDialect::TypeScript => &TS_EXTENSION_ORDER,
         ImporterDialect::JavaScript => &JS_EXTENSION_ORDER,
         ImporterDialect::CFamily | ImporterDialect::Other => return resolved == sym_file,
     };
-    let segment_start = resolved.rfind('/').map_or(0, |i| i + 1);
-    if let Some(dot) = resolved[segment_start..].rfind('.')
-        && is_complete_module_extension(&resolved[segment_start + dot + 1..])
-    {
-        let dot = segment_start + dot;
+    if let Some(dot) = dot {
         return resolved == sym_file
             || sym_file
                 .strip_prefix(&resolved[..dot])
@@ -2707,6 +2737,54 @@ fn chunk_at_line(
 #[cfg(test)]
 pub(crate) mod import_path_tests {
     use super::*;
+
+    #[test]
+    fn relative_path_target_matches_exactly_its_candidates() {
+        let joined_paths = [
+            "src/a",
+            "src/a.js",
+            "src/a.jsx",
+            "src/a.mjs",
+            "src/a.cjs",
+            "src/a.ts",
+            "src/a.d.ts",
+            "src/a.json",
+            "src/a.config",
+            "src/a.config.js",
+            "src/dir.v1/a",
+            "src/dir.v1/a.js",
+            "a",
+        ];
+        let importers = ["main.ts", "main.js", "main.c", "main.py"];
+        let mut files: Vec<String> = [
+            "src/ab.ts",
+            "src/a.foo.ts",
+            "src/a.js.ts",
+            "src/a.d.ts.ts",
+            "src/dir.ts",
+        ]
+        .map(String::from)
+        .to_vec();
+        for joined in joined_paths {
+            for importer in importers {
+                files.extend(relative_file_candidates(joined, importer_dialect(importer)));
+            }
+        }
+        for joined in joined_paths {
+            let spec = format!("./{joined}");
+            for importer in importers {
+                let target = PathTarget::new(&spec, importer);
+                let candidates = relative_file_candidates(joined, importer_dialect(importer));
+                for file in &files {
+                    assert_eq!(
+                        target.matches(&spec, file),
+                        candidates.contains(file),
+                        "{importer} imports {spec}, file {file}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn joined_paths_loading_a_target_cover_every_candidate() {
