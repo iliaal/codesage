@@ -2317,13 +2317,26 @@ fn import_path_targets_file(spec: &str, caller_file: &str, sym_file: &str) -> bo
 enum PathTarget {
     /// Rust `./x` from a module file: the module path under its subtree.
     RustModule(Option<String>),
-    /// `./x` or `../x`, joined onto the importer's directory, with the
-    /// position of its complete module extension's dot read once.
-    Relative(Option<(String, Option<usize>)>, ImporterDialect),
+    /// `./x` or `../x`, joined onto the importer's directory.
+    Relative(Option<ResolvedRelative>, ImporterDialect),
     /// A bare JavaScript/TypeScript specifier names a package.
     Package,
     /// A C/C++ include or other bare path, matched as written.
     Include,
+}
+
+/// A relative specifier joined onto its importer's directory, with the
+/// position of its complete module extension's dot read once.
+struct ResolvedRelative {
+    path: String,
+    ext_dot: Option<usize>,
+}
+
+impl ResolvedRelative {
+    fn new(path: String) -> Self {
+        let ext_dot = complete_extension_dot(&path);
+        Self { path, ext_dot }
+    }
 }
 
 impl PathTarget {
@@ -2337,13 +2350,7 @@ impl PathTarget {
         if spec.starts_with("./") || spec.starts_with("../") {
             let base = caller_file.rsplit_once('/').map_or("", |(dir, _)| dir);
             let dialect = importer_dialect(caller_file);
-            return Self::Relative(
-                lexical_join(base, spec).map(|resolved| {
-                    let dot = complete_extension_dot(&resolved);
-                    (resolved, dot)
-                }),
-                dialect,
-            );
+            return Self::Relative(lexical_join(base, spec).map(ResolvedRelative::new), dialect);
         }
         // A bare JavaScript/TypeScript specifier names a package, matching
         // `import_ref_targets_file`; aliases arrive already rewritten.
@@ -2362,11 +2369,9 @@ impl PathTarget {
                 sym_file.strip_suffix(".rs") == Some(path)
                     || sym_file.strip_suffix("/mod.rs") == Some(path)
             }),
-            Self::Relative(resolved, dialect) => {
-                resolved.as_ref().is_some_and(|(resolved, dot)| {
-                    relative_file_matches_at(resolved, *dot, sym_file, *dialect)
-                })
-            }
+            Self::Relative(resolved, dialect) => resolved.as_ref().is_some_and(|resolved| {
+                relative_file_matches_at(&resolved.path, resolved.ext_dot, sym_file, *dialect)
+            }),
             Self::Package => false,
             // Do not infer extensions for package paths. Include suffixes
             // require a separator boundary so `net/utils.h` cannot claim
@@ -2650,13 +2655,7 @@ fn relative_file_candidates(resolved: &str, dialect: ImporterDialect) -> Vec<Str
         ImporterDialect::JavaScript => &JS_EXTENSION_ORDER,
         ImporterDialect::CFamily | ImporterDialect::Other => return vec![resolved.to_string()],
     };
-    let segment_start = resolved.rfind('/').map_or(0, |i| i + 1);
-    let dot = resolved[segment_start..]
-        .rfind('.')
-        .map(|dot| segment_start + dot);
-    if let Some(dot) = dot
-        && is_complete_module_extension(&resolved[dot + 1..])
-    {
+    if let Some(dot) = complete_extension_dot(resolved) {
         let stem = &resolved[..dot];
         let sources = emitted_extension_sources(&resolved[dot + 1..])
             .iter()
@@ -2753,6 +2752,10 @@ pub(crate) mod import_path_tests {
             "src/a.config.js",
             "src/dir.v1/a",
             "src/dir.v1/a.js",
+            "src/lib.js/a",
+            "src/lib.ts/a.js",
+            "src/.js",
+            "a.js/index",
             "a",
         ];
         let importers = ["main.ts", "main.js", "main.c", "main.py"];
@@ -3404,6 +3407,30 @@ pub(crate) mod import_path_tests {
             "src/client.ts",
             "src/dir.v1/foo.ts"
         ));
+        // A directory named like a complete module extension is still a
+        // directory: `lib.js/a` gains extensions, `lib.ts/a.js` keeps its own.
+        for (spec, file, targets) in [
+            ("./lib.js/a", "src/lib.js/a.ts", true),
+            ("./lib.js/a", "src/lib.js/a/index.ts", true),
+            ("./lib.js/a", "src/lib.ts", false),
+            ("./lib.ts/a.js", "src/lib.ts/a.ts", true),
+            ("./lib.ts/a.js", "src/lib.ts/a.js.ts", false),
+        ] {
+            assert_eq!(
+                import_path_targets_file(spec, "src/client.ts", file),
+                targets,
+                "{spec} -> {file}"
+            );
+            assert_eq!(
+                relative_file_candidates(
+                    &format!("src/{}", &spec[2..]),
+                    ImporterDialect::TypeScript
+                )
+                .contains(&file.to_string()),
+                targets,
+                "candidates of {spec} -> {file}"
+            );
+        }
     }
 
     #[test]
