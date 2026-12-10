@@ -2428,11 +2428,7 @@ fn any_relative_candidate(
         ImporterDialect::JavaScript => &JS_EXTENSION_ORDER,
         ImporterDialect::CFamily | ImporterDialect::Other => return exists(resolved),
     };
-    let segment_start = resolved.rfind('/').map_or(0, |i| i + 1);
-    if resolved[segment_start..]
-        .rfind('.')
-        .is_some_and(|dot| is_complete_module_extension(&resolved[segment_start + dot + 1..]))
-    {
+    if complete_extension_dot(resolved).is_some() {
         for candidate in relative_file_candidates(resolved, dialect) {
             if exists(&candidate)? {
                 return Ok(true);
@@ -2778,6 +2774,15 @@ pub(crate) mod import_path_tests {
             for importer in importers {
                 let target = PathTarget::new(&spec, importer);
                 let candidates = relative_file_candidates(joined, importer_dialect(importer));
+                let mut probed = Vec::new();
+                let found =
+                    any_relative_candidate(joined, importer_dialect(importer), &mut |file| {
+                        probed.push(file.to_string());
+                        Ok(false)
+                    })
+                    .unwrap();
+                assert!(!found);
+                assert_eq!(probed, candidates, "{importer} probes for {joined}");
                 for file in &files {
                     assert_eq!(
                         target.matches(&spec, file),
@@ -2787,6 +2792,22 @@ pub(crate) mod import_path_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_complete_extension_dot_decides_extension_completeness() {
+        let source = include_str!("bundle.rs");
+        let body_start = source.find("fn complete_extension_dot(").unwrap();
+        let body_end = body_start + source[body_start..].find("\n}\n").unwrap();
+        let calls: Vec<usize> = source
+            .match_indices(concat!("is_complete_module_extension", "("))
+            .map(|(at, _)| at)
+            .filter(|&at| !source[..at].ends_with("fn "))
+            .collect();
+        assert!(
+            calls.iter().all(|&at| (body_start..body_end).contains(&at)) && calls.len() == 1,
+            "only complete_extension_dot may call is_complete_module_extension; calls at byte offsets {calls:?}"
+        );
     }
 
     #[test]
