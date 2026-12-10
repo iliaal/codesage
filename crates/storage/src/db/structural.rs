@@ -12,6 +12,7 @@ use codesage_protocol::{
 };
 use rusqlite::{OptionalExtension, params};
 
+use super::python_sites::{self, ImportSiteInterner};
 use crate::schema::{IMPORT_EDGE_KINDS_SQL, name_tail};
 
 /// A reference is test code when its enclosing definition is, or when the
@@ -491,6 +492,9 @@ impl Database {
             .prepare_cached("DELETE FROM python_bindings WHERE file_id = ?1")?
             .execute(params![file_id])?;
         self.conn
+            .prepare_cached("DELETE FROM python_import_sites WHERE file_id = ?1")?
+            .execute(params![file_id])?;
+        self.conn
             .prepare_cached("DELETE FROM php_names WHERE file_id = ?1")?
             .execute(params![file_id])?;
         self.conn
@@ -623,6 +627,13 @@ impl Database {
             "INSERT INTO python_bindings (file_id, kind, to_name, line, col, target)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
+        let mut sites = self
+            .conn
+            .prepare_cached("INSERT INTO python_import_sites (file_id, sites) VALUES (?1, ?2)")?;
+        let mut targets = ImportSiteInterner::new(|json: &str| {
+            sites.execute(params![file_id, json])?;
+            Ok(self.conn.last_insert_rowid())
+        });
         for binding in &bindings.references {
             stmt.execute(params![
                 file_id,
@@ -630,7 +641,7 @@ impl Database {
                 binding.to_name,
                 binding.line,
                 binding.col,
-                serde_json::to_string(&binding.target)?
+                targets.encode(&binding.target)?
             ])?;
         }
         for (name, target) in &bindings.exports {
@@ -640,7 +651,7 @@ impl Database {
                 name,
                 0,
                 0,
-                serde_json::to_string(target)?
+                targets.encode(target)?
             ])?;
         }
         for binding in &bindings.classes {
@@ -650,7 +661,7 @@ impl Database {
                 format!("{}.{}", binding.qualified_class, binding.name),
                 binding.definition_line,
                 0,
-                serde_json::to_string(&binding.target)?
+                targets.encode(&binding.target)?
             ])?;
         }
         Ok(())
@@ -716,6 +727,9 @@ impl Database {
             Some((None, key)) => Some(key),
             None => None,
         };
+        // The row and the lists it names are separate reads; a reindex
+        // committed between them would replace those lists.
+        let _snapshot = self.read_snapshot()?;
         if !self.python_bindings_table_exists()? {
             return Ok(None);
         }
@@ -728,9 +742,19 @@ impl Database {
             )?
             .query_row(params![file, kind, name, line, col], |row| row.get(0))
             .optional()?;
+        #[cfg(test)]
+        python_sites::between_reads();
         let target = json
             .as_deref()
-            .map(serde_json::from_str::<PythonBindingTarget>)
+            .map(|json| {
+                python_sites::decode(json, |id| {
+                    Ok(self
+                        .conn
+                        .prepare_cached("SELECT sites FROM python_import_sites WHERE id = ?1")?
+                        .query_row(params![id], |row| row.get(0))
+                        .optional()?)
+                })
+            })
             .transpose()?;
         if let (Some(key), Some(mut memo)) = (key, self.python_memo()) {
             memo.set_binding(key, &target);

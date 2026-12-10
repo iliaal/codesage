@@ -226,6 +226,7 @@ fn fresh_db_records_migrations_exactly_once() {
         "0034_php_nocase_lookups",
         "0035_php_names",
         "0036_refs_macro_mask",
+        "breaking_0037_python_import_sites",
     ];
     for migration in expected_migrations {
         let count: i64 = conn

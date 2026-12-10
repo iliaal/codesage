@@ -897,6 +897,66 @@ mod tests {
         assert_eq!(refs[0].macro_mask, 0);
     }
 
+    fn sites_target(path: &str, module: &str) -> PythonBindingTarget {
+        PythonBindingTarget {
+            name: "patch".into(),
+            import_sites: vec![codesage_protocol::python::PythonImportSite {
+                file: path.into(),
+                to_name: module.into(),
+                line: 1,
+                col: 0,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Overlay rows keep their import-site lists inline, beside indexed rows
+    /// that name `python_import_sites` ids.
+    #[test]
+    fn overlay_inline_lists_read_beside_indexed_list_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("index.db");
+        {
+            let db = Database::open(&path).unwrap();
+            for name in ["dirty.py", "clean.py"] {
+                let id = db.upsert_file(&file(name, "indexed")).unwrap();
+                let mut bindings = PythonBindings::default();
+                bindings
+                    .exports
+                    .push(("patch".into(), sites_target(name, "indexed")));
+                db.insert_python_bindings(id, &bindings).unwrap();
+            }
+        }
+        let db = Database::open_read_only(&path).unwrap();
+        let _snapshot = db.read_snapshot().unwrap();
+        let edited = sites_target("dirty.py", "edited");
+        let mut bindings = PythonBindings::default();
+        bindings.exports.push(("patch".into(), edited.clone()));
+        db.install_structural_overlay(
+            &["dirty.py".into()],
+            &[StructuralOverlayFile {
+                file: &file("dirty.py", "edited"),
+                symbols: &[],
+                references: &[],
+                python_bindings: &bindings,
+                php_names: &[],
+                fingerprints: &[],
+                trust_boundaries: &[],
+                interpretation: "current",
+                source: "",
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            db.python_export_binding("dirty.py", "patch").unwrap(),
+            Some(edited)
+        );
+        assert_eq!(
+            db.python_export_binding("clean.py", "patch").unwrap(),
+            Some(sites_target("clean.py", "indexed"))
+        );
+    }
+
     #[test]
     fn failed_overlay_rolls_back_rows_and_views_inside_snapshot() {
         let temp = tempfile::tempdir().unwrap();

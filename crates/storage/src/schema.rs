@@ -555,6 +555,7 @@ pub(crate) fn set_busy_timeout(conn: &Connection, ordinary_ms: i64) -> rusqlite:
 /// Connection-local read pragmas; init_db also changes journal mode and migrates.
 pub fn init_db_read_only(conn: &Connection) -> rusqlite::Result<()> {
     set_busy_timeout(conn, READ_BUSY_TIMEOUT_MS)?;
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     conn.execute_batch("PRAGMA mmap_size=268435456;")?;
     conn.execute_batch("PRAGMA cache_size=-65536;")?;
     Ok(())
@@ -580,6 +581,7 @@ pub fn init_db(conn: &Connection) -> rusqlite::Result<()> {
         );
     }
     conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
     // WAL/NORMAL may lose commits since the last checkpoint on power loss, but
     // this derived index is rebuildable. Negative cache_size is KiB (64 MiB);
     // mmap uses the OS page cache without pinning RSS.
@@ -801,7 +803,17 @@ const MIGRATIONS: &[(&str, MigrationUp)] = &[
     ("0034_php_nocase_lookups", migrate_0034_php_nocase_lookups),
     ("0035_php_names", migrate_0035_php_names),
     ("0036_refs_macro_mask", migrate_0036_refs_macro_mask),
+    (
+        "breaking_0037_python_import_sites",
+        migrate_0037_python_import_sites,
+    ),
 ];
+
+/// Cached prepared statements per connection. Writing one file's rows with
+/// every row kind present runs 19 distinct `prepare_cached` statements, more
+/// than rusqlite's default of 16, and an LRU cache smaller than that working
+/// set re-prepares every statement for every file. 64 is headroom over 19.
+pub(crate) const STATEMENT_CACHE_CAPACITY: usize = 64;
 
 /// The reference kinds that can form a file-level import edge, as a SQL list.
 /// `idx_refs_import_edges` is partial on exactly this list. SQLite uses a
@@ -896,6 +908,27 @@ fn migrate_0036_refs_macro_mask(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_refs_macro_mask ON refs(from_file_id)
              WHERE macro_mask IS NOT NULL;",
+    )
+}
+
+/// One row per distinct non-empty import-site list of a file; Python binding
+/// targets name the row id instead of repeating the list. Older binaries read
+/// `import_sites` as an array and would fail on the id, so this is a breaking
+/// migration: their migrating opens refuse the index, while their read-only
+/// opens, which predate that check, fail on the first Python binding they
+/// read. Existing rows keep their inline arrays, which still decode, until
+/// the bumped `BINDING_INTERPRETATION` reparses their files. AUTOINCREMENT
+/// never reuses the id of a list a reindex deleted, so a stale id fails as a
+/// missing row instead of naming another list.
+fn migrate_0037_python_import_sites(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS python_import_sites (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+             sites TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_python_import_sites_file
+             ON python_import_sites(file_id);",
     )
 }
 
@@ -2239,6 +2272,33 @@ mod tests {
             "[]"
         );
     }
+    #[test]
+    fn older_binary_refuses_an_index_with_python_import_sites() {
+        let conn = open_initialized();
+        let older: Vec<&str> = MIGRATIONS
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| *name != "breaking_0037_python_import_sites")
+            .collect();
+        assert_eq!(older.len() + 1, MIGRATIONS.len());
+        // What an older binary's `unknown_migrations` would report.
+        let unknown: Vec<String> = conn
+            .prepare("SELECT name FROM schema_migrations ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|name| !older.contains(&name.as_str()))
+            .collect();
+        let error = refuse_breaking_unknown_migrations(&unknown)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("breaking migration \"breaking_0037_python_import_sites\""),
+            "{error}"
+        );
+    }
+
     #[test]
     fn python_binding_migration_is_additive_and_preserves_legacy_references() {
         let conn = open_initialized();
