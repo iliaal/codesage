@@ -889,15 +889,10 @@ fn acted_on(
 fn compute_cycles(db: &Database) -> Result<(Vec<Vec<String>>, u32)> {
     let cycles = crate::git_history::ImportCycles::load(db).context("loading import cycles")?;
     let lazy_edges = cycles.suppressed_pairs.len() as u32;
-    let mut out: Vec<Vec<String>> = cycles
-        .components
-        .into_iter()
-        .filter(|c| c.len() >= 2)
-        .map(|mut c| {
-            c.sort();
-            c
-        })
-        .collect();
+    let mut out = cycles.components;
+    for component in &mut out {
+        component.sort();
+    }
     out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     Ok((out, lazy_edges))
 }

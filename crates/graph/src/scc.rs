@@ -6,11 +6,13 @@ use std::collections::HashMap;
 ///
 /// An explicit DFS stack avoids call-stack overflow on deep import chains.
 ///
-/// Input: edge list `(from, to)`. Output: list of SCCs, each a `Vec<String>`
-/// of node names. Nodes not in any edge are omitted (they can't be part of a
-/// multi-node cycle). Order within each SCC matches finish-order from the DFS;
+/// Input: edge list `(from, to)`. Output: SCCs of at least two nodes, as used
+/// by the file-import graph (self-pairs are excluded there). Order within
+/// each SCC matches finish-order from the DFS;
 /// callers that need stable output should sort.
-pub(crate) fn tarjan_scc(edges: &[(String, String)]) -> anyhow::Result<Vec<Vec<String>>> {
+pub(crate) fn tarjan_nontrivial_scc(
+    edges: &[(String, String)],
+) -> anyhow::Result<Vec<Vec<String>>> {
     codesage_protocol::work::checkpoint()?;
     let mut idx_of: HashMap<&str, usize> = HashMap::new();
     let mut nodes: Vec<&str> = Vec::new();
@@ -71,17 +73,24 @@ pub(crate) fn tarjan_scc(edges: &[(String, String)]) -> anyhow::Result<Vec<Vec<S
                 }
             } else {
                 if lowlink[v] == index[v] {
-                    let mut component: Vec<String> = Vec::new();
-                    loop {
+                    if stack.last() == Some(&v) {
+                        // A singleton is not an import cycle.
                         codesage_protocol::work::checkpoint()?;
-                        let w = stack.pop().expect("stack underflow");
-                        on_stack[w] = false;
-                        component.push(nodes[w].to_string());
-                        if w == v {
-                            break;
+                        stack.pop();
+                        on_stack[v] = false;
+                    } else {
+                        let mut component: Vec<String> = Vec::new();
+                        loop {
+                            codesage_protocol::work::checkpoint()?;
+                            let w = stack.pop().expect("stack underflow");
+                            on_stack[w] = false;
+                            component.push(nodes[w].to_string());
+                            if w == v {
+                                break;
+                            }
                         }
+                        components.push(component);
                     }
-                    components.push(component);
                 }
                 work.pop();
                 if let Some(&(parent, _)) = work.last() {
@@ -107,7 +116,7 @@ mod tests {
         let control = WorkControl::new(Some(Instant::now() + Duration::from_millis(5)));
         let _scope = control.enter();
         assert_eq!(control.reason(), None);
-        let error = tarjan_scc(&edges).unwrap_err();
+        let error = tarjan_nontrivial_scc(&edges).unwrap_err();
         assert_eq!(
             error.downcast_ref::<WorkStopped>().unwrap().reason,
             StopReason::DeadlineExceeded

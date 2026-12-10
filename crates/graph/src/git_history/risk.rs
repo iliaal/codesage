@@ -88,7 +88,7 @@ fn test_gap_note(no_symbols: bool, walk_capped: bool) -> String {
 type CycleToken = (u64, u64, i64);
 type CycleComponentCache = HashMap<String, (CycleToken, Arc<ImportCycles>)>;
 
-/// Tarjan SCCs over the load-time import graph plus the lazy-only file pairs
+/// Non-trivial Tarjan SCCs over the load-time import graph plus the lazy-only file pairs
 /// the cut suppressed: pairs that share a non-trivial SCC once lazy edges are
 /// counted, i.e. the ones that would have closed or enlarged a cycle.
 pub(crate) struct ImportCycles {
@@ -106,7 +106,7 @@ impl ImportCycles {
     pub(crate) fn load(db: &Database) -> Result<Self> {
         let pairs =
             crate::import_graph::file_import_pairs(db).with_context(|| "file_import_pairs")?;
-        let components = crate::scc::tarjan_scc(&pairs.eager)?;
+        let components = crate::scc::tarjan_nontrivial_scc(&pairs.eager)?;
         let component_edges = {
             let index = component_index(&components);
             pairs
@@ -129,7 +129,7 @@ impl ImportCycles {
             let eager_component = component_index(&components);
             let mut all = pairs.eager;
             all.extend(pairs.lazy_only.iter().cloned());
-            let full = crate::scc::tarjan_scc(&all)?;
+            let full = crate::scc::tarjan_nontrivial_scc(&all)?;
             let full_component = component_index(&full);
             pairs
                 .lazy_only
@@ -209,7 +209,7 @@ impl ImportCycles {
 /// Map each member of a non-trivial component to that component's index.
 fn component_index(components: &[Vec<String>]) -> HashMap<&str, usize> {
     let mut index: HashMap<&str, usize> = HashMap::new();
-    for (i, component) in components.iter().enumerate().filter(|(_, c)| c.len() >= 2) {
+    for (i, component) in components.iter().enumerate() {
         for file in component {
             index.insert(file.as_str(), i);
         }
@@ -1977,10 +1977,6 @@ fn find_cycles_touching(db: &Database, patch_files: &[String]) -> Result<PatchCy
     let mut out: Vec<CycleEntry> = Vec::new();
     for component in cycles.components.iter() {
         codesage_protocol::work::checkpoint()?;
-        // Trivial SCCs (single-node, no self-edge) aren't cycles.
-        if component.len() < 2 {
-            continue;
-        }
         if !component.iter().any(|f| patch.contains(f.as_str())) {
             continue;
         }
@@ -2017,11 +2013,6 @@ fn cycle_entry_for_file(
     file_path: &str,
 ) -> Result<Option<CycleEntry>> {
     for component in cycles.components.iter() {
-        // Trivial SCCs (single-node, no self-edge) aren't cycles, the same
-        // rule as `find_cycles_touching`.
-        if component.len() < 2 {
-            continue;
-        }
         if !component.iter().any(|f| f == file_path) {
             continue;
         }
