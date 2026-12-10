@@ -2298,15 +2298,6 @@ fn emitted_extension_sources(ext: &str) -> &'static [&'static str] {
     }
 }
 
-/// Extensions the resolver takes as written, never appending another: every
-/// JavaScript/TypeScript module flavor plus JSON.
-fn is_complete_module_extension(ext: &str) -> bool {
-    matches!(
-        ext,
-        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "json"
-    )
-}
-
 fn import_path_targets_file(spec: &str, caller_file: &str, sym_file: &str) -> bool {
     PathTarget::new(spec, caller_file).matches(spec, sym_file)
 }
@@ -2596,13 +2587,28 @@ fn relative_file_matches(resolved: &str, sym_file: &str, dialect: ImporterDialec
     )
 }
 
-/// The offset of the dot before `resolved`'s extension when that extension
-/// is a complete module extension. A dot in a directory name leaves a `/` in
-/// the extension, which no complete module extension contains. A joined path
-/// matched against many files reads it once.
-fn complete_extension_dot(resolved: &str) -> Option<usize> {
-    let dot = resolved.rfind('.')?;
-    is_complete_module_extension(&resolved[dot + 1..]).then_some(dot)
+use module_extension::complete_extension_dot;
+
+/// Private so that [`complete_extension_dot`] is the only code that decides
+/// whether an extension is complete.
+mod module_extension {
+    /// Extensions the resolver takes as written, never appending another:
+    /// every JavaScript/TypeScript module flavor plus JSON.
+    fn is_complete_module_extension(ext: &str) -> bool {
+        matches!(
+            ext,
+            "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "json"
+        )
+    }
+
+    /// The offset of the dot before `resolved`'s extension when that
+    /// extension is a complete module extension. A dot in a directory name
+    /// leaves a `/` in the extension, which no complete module extension
+    /// contains. A joined path matched against many files reads it once.
+    pub(super) fn complete_extension_dot(resolved: &str) -> Option<usize> {
+        let dot = resolved.rfind('.')?;
+        is_complete_module_extension(&resolved[dot + 1..]).then_some(dot)
+    }
 }
 
 /// [`relative_file_matches`] with `dot` from [`complete_extension_dot`].
@@ -2792,22 +2798,6 @@ pub(crate) mod import_path_tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn only_complete_extension_dot_decides_extension_completeness() {
-        let source = include_str!("bundle.rs");
-        let body_start = source.find("fn complete_extension_dot(").unwrap();
-        let body_end = body_start + source[body_start..].find("\n}\n").unwrap();
-        let calls: Vec<usize> = source
-            .match_indices(concat!("is_complete_module_extension", "("))
-            .map(|(at, _)| at)
-            .filter(|&at| !source[..at].ends_with("fn "))
-            .collect();
-        assert!(
-            calls.iter().all(|&at| (body_start..body_end).contains(&at)) && calls.len() == 1,
-            "only complete_extension_dot may call is_complete_module_extension; calls at byte offsets {calls:?}"
-        );
     }
 
     #[test]
