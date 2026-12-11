@@ -253,6 +253,7 @@ pub fn extract_symbols(
 
     let root = tree.root_node();
     let dead = crate::preproc::DeadRegions::scan(root, source, language);
+    let mut columns = crate::position::Utf8Columns::new(source);
     let mut cursor = QueryCursor::new();
     let control = codesage_protocol::work::current();
     let mut progress = |_: &tree_sitter::QueryCursorState| {
@@ -373,8 +374,8 @@ pub fn extract_symbols(
             build_qualified_name(&name, kind, &def_node, source, language, &namespace)
         };
 
-        let (start_row, col_start) = crate::position::node_start_utf8(&def_node, source);
-        let (end_row, col_end) = crate::position::node_end_utf8(&def_node, source);
+        let (start_row, col_start) = columns.node_start(&def_node);
+        let (end_row, col_end) = columns.node_end(&def_node);
 
         let mut rationale = match language {
             Language::Rust => crate::rationale::extract_rust_rationale(&def_node, source),
