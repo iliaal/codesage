@@ -9,7 +9,7 @@ use anyhow::Result;
 use codesage_parser::discover::{content_hash, discover_go_manifests};
 use codesage_parser::go_imports::{decode_import_path, package_header_excluded};
 use codesage_parser::parse::parse_file_tolerant;
-use codesage_parser::position::{node_end_utf8, node_start_utf8};
+use codesage_parser::position::Utf8Columns;
 use codesage_parser::references::simple_go_selector_parts;
 use codesage_parser::source::{read_indexable_file_bounded, read_indexable_file_prefix};
 use codesage_protocol::work::checkpoint;
@@ -713,6 +713,7 @@ impl GoCalls {
             package: package.to_owned(),
             ..Surface::default()
         };
+        let mut columns = Utf8Columns::new(&bytes);
         let mut stack = vec![root];
         let mut count = 0;
         while let Some(node) = stack.pop() {
@@ -736,7 +737,9 @@ impl GoCalls {
                             || callee.end_byte() != field.end_byte()
                             || bytes.get(operand.end_byte()..field.start_byte()) != Some(b"."))
                     {
-                        result.normalized_selectors.insert(start(callee, &bytes));
+                        result
+                            .normalized_selectors
+                            .insert(start(callee, &mut columns));
                     }
                 }
                 "import_spec" => {
@@ -757,14 +760,19 @@ impl GoCalls {
                     }
                 }
                 "type_switch_statement" => {
-                    record_type_switch_alias(node, &bytes, &mut result.shadows);
+                    record_type_switch_alias(node, &bytes, &mut columns, &mut result.shadows);
                 }
                 "method_declaration" => {
-                    record_receiver_type_parameters(node, &bytes, &mut result.shadows);
+                    record_receiver_type_parameters(
+                        node,
+                        &bytes,
+                        &mut columns,
+                        &mut result.shadows,
+                    );
                 }
                 "identifier" | "type_identifier" => {
                     if let Some(name) = text(node, &bytes)
-                        && let Some(scope) = binding_scope(node, &bytes)
+                        && let Some(scope) = binding_scope(node, &mut columns)
                     {
                         result
                             .shadows
@@ -802,19 +810,20 @@ fn ordinary_package<'a>(root: Node<'_>, bytes: &'a [u8]) -> Option<&'a str> {
 type Position = (u32, u32);
 type BindingScope = (Position, Position);
 
-fn start(node: Node<'_>, bytes: &[u8]) -> Position {
-    let (line, col) = node_start_utf8(&node, bytes);
+fn start(node: Node<'_>, columns: &mut Utf8Columns<'_>) -> Position {
+    let (line, col) = columns.node_start(&node);
     (line + 1, col)
 }
 
-fn end(node: Node<'_>, bytes: &[u8]) -> Position {
-    let (line, col) = node_end_utf8(&node, bytes);
+fn end(node: Node<'_>, columns: &mut Utf8Columns<'_>) -> Position {
+    let (line, col) = columns.node_end(&node);
     (line + 1, col)
 }
 
 fn record_type_switch_alias(
     node: Node<'_>,
     bytes: &[u8],
+    columns: &mut Utf8Columns<'_>,
     shadows: &mut HashMap<String, Vec<BindingScope>>,
 ) {
     let Some(alias) = node
@@ -829,7 +838,7 @@ fn record_type_switch_alias(
         if matches!(case.kind(), "type_case" | "default_case")
             && let Some(colon) = case.children(&mut case.walk()).find(|n| n.kind() == ":")
         {
-            scopes.push((end(colon, bytes), end(case, bytes)));
+            scopes.push((end(colon, columns), end(case, columns)));
         }
     }
 }
@@ -837,6 +846,7 @@ fn record_type_switch_alias(
 fn record_receiver_type_parameters(
     node: Node<'_>,
     bytes: &[u8],
+    columns: &mut Utf8Columns<'_>,
     shadows: &mut HashMap<String, Vec<BindingScope>>,
 ) {
     let Some(receiver) = node
@@ -863,14 +873,13 @@ fn record_receiver_type_parameters(
             shadows
                 .entry(spelling.to_owned())
                 .or_default()
-                .push((end(name, bytes), end(node, bytes)));
+                .push((end(name, columns), end(node, columns)));
         }
     }
 }
 
-fn binding_scope(node: Node<'_>, bytes: &[u8]) -> Option<BindingScope> {
+fn binding_scope(node: Node<'_>, columns: &mut Utf8Columns<'_>) -> Option<BindingScope> {
     let parent = node.parent()?;
-    let end = |n| end(n, bytes);
     match parent.kind() {
         "parameter_declaration"
         | "variadic_parameter_declaration"
@@ -879,16 +888,16 @@ fn binding_scope(node: Node<'_>, bytes: &[u8]) -> Option<BindingScope> {
         {
             let owner = parent.parent()?.parent()?;
             if parent.kind() == "type_parameter_declaration" {
-                return Some((end(node), end(owner)));
+                return Some((end(node, columns), end(owner, columns)));
             }
             let body = owner.child_by_field_name("body")?;
-            Some((start(body, bytes), end(body)))
+            Some((start(body, columns), end(body, columns)))
         }
         "type_spec" | "type_alias" if named_binding(parent, node) => {
-            Some((end(node), end(local_scope(parent)?)))
+            Some((end(node, columns), end(local_scope(parent)?, columns)))
         }
         "const_spec" | "var_spec" if named_binding(parent, node) => {
-            Some((end(parent), end(local_scope(parent)?)))
+            Some((end(parent, columns), end(local_scope(parent)?, columns)))
         }
         "expression_list" => {
             let declaration = parent.parent()?;
@@ -900,7 +909,10 @@ fn binding_scope(node: Node<'_>, bytes: &[u8]) -> Option<BindingScope> {
                 "range_clause" | "receive_statement" if short_declaration(declaration) => {}
                 _ => return None,
             }
-            Some((end(declaration), end(local_scope(declaration)?)))
+            Some((
+                end(declaration, columns),
+                end(local_scope(declaration)?, columns),
+            ))
         }
         _ => None,
     }

@@ -1387,6 +1387,7 @@ fn tree_references(
     };
 
     let mut refs = Vec::new();
+    let mut columns = crate::position::Utf8Columns::new(source);
     for p in &pending {
         codesage_protocol::work::checkpoint()?;
         let Some(kind) = kind_map(p.pattern) else {
@@ -1514,7 +1515,7 @@ fn tree_references(
             _ => stripped.to_string(),
         };
 
-        let (row, col) = crate::position::node_start_utf8(&ref_node, source);
+        let (row, col) = columns.node_start(&ref_node);
         let directive = matches!(
             kind,
             ReferenceKind::Import | ReferenceKind::ImportBinding | ReferenceKind::Include

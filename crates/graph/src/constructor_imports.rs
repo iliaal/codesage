@@ -213,6 +213,7 @@ fn surface(root: Node<'_>, bytes: &[u8]) -> Result<Option<Surface>> {
     }
     let mut result = Surface::default();
     let mut modules: HashMap<&str, Arc<str>> = HashMap::new();
+    let mut columns = codesage_parser::position::Utf8Columns::new(bytes);
     for node in nodes {
         checkpoint()?;
         if let Some((binding, module)) = named_import(node, bytes)
@@ -227,7 +228,7 @@ fn surface(root: Node<'_>, bytes: &[u8]) -> Result<Option<Surface>> {
                 module: Arc::clone(modules.entry(module).or_insert_with(|| Arc::from(module))),
             });
             for site in sites.iter().filter(|site| is_constructor(**site)) {
-                let (row, col) = codesage_parser::position::node_start_utf8(site, bytes);
+                let (row, col) = columns.node_start(site);
                 result
                     .constructions
                     .insert((row + 1, col), Arc::clone(&import));

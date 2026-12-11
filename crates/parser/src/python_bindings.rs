@@ -42,6 +42,7 @@ enum Directive {
 struct LexicalBindings<'a> {
     file: String,
     source: &'a [u8],
+    columns: crate::position::Utf8Columns<'a>,
     symbols: &'a [Symbol],
     scopes: Vec<Scope>,
     bindings: HashMap<(usize, String), Vec<Binding>>,
@@ -67,6 +68,7 @@ pub fn extract_python_bindings<'a>(
             .or_else(|| symbols.first().map(|symbol| symbol.file_path.clone()))
             .unwrap_or_default(),
         source,
+        columns: crate::position::Utf8Columns::new(source),
         symbols,
         scopes: vec![Scope {
             parent: None,
@@ -471,7 +473,7 @@ impl<'a> LexicalBindings<'a> {
     }
 
     fn collect_node(&mut self, node: Node<'a>, scope: usize, pending: &mut Vec<(Node<'a>, usize)>) {
-        let (line, col) = crate::position::node_start_utf8(&node, self.source);
+        let (line, col) = self.columns.node_start(&node);
         self.nodes.insert((line + 1, col), (node, scope));
         if matches!(
             node.kind(),
