@@ -2,6 +2,7 @@
 
 ### Changed
 
+- Call resolution through relative JavaScript/TypeScript imports finds each import path's extension once instead of once per candidate file: on outline (2,498 files), `impact app/stores/DocumentsStore.ts` went from 179 ms to 150 ms median (-16.4% time) and `risk server/models/Document.ts` from 385 ms to 341 ms (-11.4%). Output is unchanged.
 - `session-start`, `overview`, `risk-batch`, and `review-inputs` walk a reference list shared by same-named definitions once per impact depth instead of once per definition: on express, `session-start --json` went from 2,095 ms to 394 ms median (-81.2% time). Output is unchanged.
 - `codesage index` checks each file's text as UTF-8 once during symbol extraction instead of once per symbol: extracting symbols from php-src's 2.3 MB `Zend/zend_vm_execute.h` (1,117 symbols) took 142 ms instead of 270 ms (-47% time, median of 11 runs, Linux x86-64, Intel Xeon @ 2.30GHz). Output is unchanged.
 - Model downloads through an HTTP proxy percent-decode the user name and password from `HTTPS_PROXY`/`HTTP_PROXY`; write a literal `%` in proxy credentials as `%25`.
