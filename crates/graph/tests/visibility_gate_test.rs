@@ -259,26 +259,78 @@ fn ambiguous_header_fallback_does_not_prove_static_visibility() {
 }
 
 #[test]
-fn header_include_bound_keeps_unverified_call_unbound() {
+fn unindexed_local_header_cannot_select_a_fallback_static() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    std::fs::write(
-        root.join("helper.h"),
-        "static inline int helper(void) { return 0; }\n",
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::create_dir(root.join("include")).unwrap();
+    for (path, source) in [
+        (
+            "src/helper.h",
+            "static inline int helper(void) { return 1; }\n",
+        ),
+        (
+            "include/helper.h",
+            "static inline int helper(void) { return 2; }\n",
+        ),
+        (
+            "src/main.c",
+            "#include \"helper.h\"\nint run(void) { return helper(); }\n",
+        ),
+    ] {
+        std::fs::write(root.join(path), source).unwrap();
+    }
+    let db = Database::open_in_memory().unwrap();
+    let excludes = ["src/helper.h".to_string()];
+    assert_eq!(
+        full_index(root, &db, &excludes, false)
+            .unwrap()
+            .files_indexed,
+        2
+    );
+    assert!(!path_found(&db, "run", "sym:include/helper.h#helper"));
+    let refs = find_references(
+        &db,
+        &FindReferencesRequest {
+            symbol_name: "helper".to_string(),
+            kind: Some(ReferenceKind::Call),
+        },
     )
     .unwrap();
+    assert_eq!(refs.results.len(), 1);
+    assert!(refs.results[0].to.is_none());
+}
+
+#[test]
+fn capped_include_walk_does_not_choose_between_unverified_header_statics() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (path, source) in [
+        (
+            "a_helper.h",
+            "static inline int helper(void) { return 1; }\n",
+        ),
+        ("filler.h", "/* empty header */\n"),
+        (
+            "z_helper.h",
+            "static inline int helper(void) { return 2; }\n",
+        ),
+    ] {
+        std::fs::write(root.join(path), source).unwrap();
+    }
     let source = format!(
-        "{}#include \"helper.h\"\nint run(void) {{ return helper(); }}\n",
-        "#include <stddef.h>\n".repeat(1024)
+        "#ifdef USE_A\n#include \"a_helper.h\"\n#else\n#include \"z_helper.h\"\n#endif\n\
+         {}int run(void) {{ return helper(); }}\n",
+        "#include \"filler.h\"\n".repeat(511)
     );
     std::fs::write(root.join("main.c"), source).unwrap();
     let db = Database::open_in_memory().unwrap();
-    assert_eq!(full_index(root, &db, &[], false).unwrap().files_indexed, 2);
+    assert_eq!(full_index(root, &db, &[], false).unwrap().files_indexed, 4);
     let report = trace_call_path(
         &db,
         &CallPathRequest {
             from: "run".to_string(),
-            to: "helper".to_string(),
+            to: "sym:a_helper.h#helper".to_string(),
             max_depth: 4,
         },
     )

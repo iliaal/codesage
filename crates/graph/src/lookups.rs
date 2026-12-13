@@ -10,8 +10,9 @@ use codesage_protocol::{
 use codesage_storage::Database;
 
 use crate::bundle::{
-    HeaderIncludes, import_ref_targets_file_with_indexed, import_ref_targets_symbol_with_modules,
-    import_refs_for_file, resolve_callee_definitions_with_modules,
+    HeaderIncludeDeadline, HeaderIncludes, import_ref_targets_file_with_indexed,
+    import_ref_targets_symbol_with_modules, import_refs_for_file,
+    resolve_callee_definitions_with_modules,
 };
 use crate::impact::is_qualified_symbol_name;
 use crate::resolver::{ResolveOptions, matched_symbols, resolve_symbols, retain_definitions};
@@ -534,7 +535,7 @@ fn attach_handles(
         } else {
             Arc::new(crate::rust_modules::RustModules::default())
         };
-        let mut candidates = resolve_callee_definitions_with_modules(
+        let mut candidates = match resolve_callee_definitions_with_modules(
             db,
             from_file,
             &row.to_name,
@@ -542,7 +543,14 @@ fn attach_handles(
             &modules,
             Some(row.kind),
             &mut header_includes,
-        )?;
+        ) {
+            Ok(candidates) => candidates,
+            Err(error) if error.is::<HeaderIncludeDeadline>() => {
+                capped = true;
+                break;
+            }
+            Err(error) => return Err(error),
+        };
         go_calls.retain_fallback_targets(db, row, &mut candidates)?;
         capped |= go_calls.capped();
         capped |= modules.capped();

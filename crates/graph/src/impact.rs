@@ -11,8 +11,8 @@ use codesage_protocol::{
 use codesage_storage::Database;
 
 use crate::bundle::{
-    CalleeContext, HeaderIncludes, import_ref_targets_file_with_indexed, import_refs_for_file,
-    resolve_callee_definitions, resolve_callee_definitions_with_lookup,
+    CalleeContext, HeaderIncludeDeadline, HeaderIncludes, import_ref_targets_file_with_indexed,
+    import_refs_for_file, resolve_callee_definitions, resolve_callee_definitions_with_lookup,
 };
 use crate::resolver::{ResolveOptions, TargetError, matched_symbols, resolve_symbols};
 
@@ -211,6 +211,21 @@ impl WalkCache {
         let raw = raw?;
         let rows = resolve_references_to_symbol(db, sym, raw, Some(self))?;
         Ok(self.retain_references(key, rows))
+    }
+
+    fn references_until(
+        &mut self,
+        db: &Database,
+        sym: &Symbol,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Arc<Vec<Reference>>>> {
+        let previous = self.header_includes.replace_deadline(deadline);
+        let result = self.references(db, sym);
+        self.header_includes.replace_deadline(previous);
+        match result {
+            Err(error) if error.is::<HeaderIncludeDeadline>() => Ok(None),
+            result => result.map(Some),
+        }
     }
 
     /// Retain `rows` under `key` when the entry and byte budgets allow, and
@@ -1237,7 +1252,13 @@ pub(crate) fn impact_analysis_walk_shared(
                     break;
                 }
                 let rows = match cache.as_deref_mut() {
-                    Some(cache) => cache.references(db, sym)?,
+                    Some(cache) => {
+                        let Some(rows) = cache.references_until(db, sym, b.deadline)? else {
+                            b.over_deadline();
+                            break;
+                        };
+                        rows
+                    }
                     None => Arc::new(references_for_symbol(db, sym)?),
                 };
                 level.push((sym, rows));
@@ -1846,6 +1867,33 @@ fn symbol_contains_position(symbol: &Symbol, line: u32, col: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_include_deadline_does_not_cache_an_incomplete_reference_walk() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/visibility/c");
+        let db = Database::open_in_memory().unwrap();
+        crate::full_index(&root, &db, &[], false).unwrap();
+        let definitions = db.find_symbols("clamp", None).unwrap();
+        let [header_static] = definitions.as_slice() else {
+            panic!("expected one clamp definition: {definitions:?}");
+        };
+        let mut cache = WalkCache::default();
+        assert!(
+            cache
+                .references_until(&db, header_static, Some(Instant::now()))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !cache
+                .references
+                .contains_key(&symbol_identity_key(header_static))
+        );
+        let rows = cache.references(&db, header_static).unwrap();
+        assert!(rows.iter().any(|row| row.from_file == "main.c"));
+        assert!(rows.iter().any(|row| row.from_file == "util.c"));
+    }
 
     #[test]
     fn same_line_static_constructor_has_no_instance_call_in_either_cache_order() {

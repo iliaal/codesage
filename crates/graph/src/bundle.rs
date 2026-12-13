@@ -1342,7 +1342,11 @@ pub(crate) fn resolve_callee_definitions_with_lookup(
     let mut candidates = Vec::new();
     for symbol in all_candidates {
         let admitted = if is_header_static(symbol) && symbol.file_path != caller_file {
-            header_includes.contains(db, caller_file, &symbol.file_path)?
+            let Some(admitted) = header_includes.contains(db, caller_file, &symbol.file_path)?
+            else {
+                return Ok(Vec::new());
+            };
+            admitted
         } else if symbol.visibility == Some(Visibility::Module)
             && let Some(admits) = modules.module_contains(&symbol.file_path, caller_file)
         {
@@ -2116,11 +2120,13 @@ pub(crate) fn indexed_path_import_candidates(
     indexed: &HashSet<String>,
 ) -> Vec<String> {
     let candidates = path_import_candidates(import_ref, importer_file);
+    let base = importer_file.rsplit_once('/').map_or("", |(dir, _)| dir);
     if importer_dialect(importer_file) == ImporterDialect::CFamily
-        && let Some(local) = local_include_candidate(&candidates, import_ref, importer_file)
-        && indexed.contains(local)
+        && let Some(local) = lexical_join(base, import_ref)
+        && candidates.first() == Some(&local)
+        && indexed.contains(&local)
     {
-        return vec![local.to_string()];
+        return vec![local];
     }
     candidates
         .into_iter()
@@ -2141,24 +2147,38 @@ pub(crate) fn resolved_path_import_candidates(
     }
 }
 
-fn local_include_candidate<'a>(
-    candidates: &'a [String],
-    spec: &str,
-    importer: &str,
-) -> Option<&'a str> {
-    let base = importer.rsplit_once('/').map_or("", |(dir, _)| dir);
-    candidates
-        .first()
-        .filter(|path| lexical_join(base, spec).as_ref() == Some(path))
-        .map(String::as_str)
-}
-
 const MAX_HEADER_INCLUDE_WORK: u32 = 1024;
 const MAX_HEADER_INCLUDE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Debug)]
+pub(crate) struct HeaderIncludeDeadline;
+
+impl std::fmt::Display for HeaderIncludeDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("C/C++ header include walk reached its deadline")
+    }
+}
+
+impl std::error::Error for HeaderIncludeDeadline {}
+
+struct IncludedHeaders {
+    paths: HashSet<String>,
+    complete: bool,
+}
+
+impl IncludedHeaders {
+    fn contains(&self, path: &str) -> Option<bool> {
+        if self.paths.contains(path) {
+            Some(true)
+        } else {
+            self.complete.then_some(false)
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct HeaderIncludes {
-    reached: HashMap<String, HashSet<String>>,
+    reached: HashMap<String, IncludedHeaders>,
     cached_bytes: usize,
     deadline: Option<Instant>,
     capped: bool,
@@ -2176,21 +2196,29 @@ impl HeaderIncludes {
         self.capped
     }
 
-    fn contains(&mut self, db: &Database, caller: &str, header: &str) -> Result<bool> {
+    pub(crate) fn replace_deadline(&mut self, deadline: Option<Instant>) -> Option<Instant> {
+        std::mem::replace(&mut self.deadline, deadline)
+    }
+
+    /// None means the caller's include walk left this candidate unexamined.
+    fn contains(&mut self, db: &Database, caller: &str, header: &str) -> Result<Option<bool>> {
         if let Some(reached) = self.reached.get(caller) {
             return Ok(reached.contains(header));
         }
         let reached = self.walk(db, caller)?;
+        self.capped |= !reached.complete;
         let found = reached.contains(header);
         let bytes = caller
             .len()
-            .saturating_add(std::mem::size_of::<(String, HashSet<String>)>())
+            .saturating_add(std::mem::size_of::<(String, IncludedHeaders)>())
             .saturating_add(
                 reached
+                    .paths
                     .capacity()
                     .saturating_mul(std::mem::size_of::<String>() + 1),
             );
         let bytes = reached
+            .paths
             .iter()
             .fold(bytes, |total, path| total.saturating_add(path.capacity()));
         if bytes <= MAX_HEADER_INCLUDE_CACHE_BYTES.saturating_sub(self.cached_bytes) {
@@ -2200,63 +2228,62 @@ impl HeaderIncludes {
         Ok(found)
     }
 
-    fn walk(&mut self, db: &Database, caller: &str) -> Result<HashSet<String>> {
-        let mut reached = HashSet::new();
+    fn walk(&self, db: &Database, caller: &str) -> Result<IncludedHeaders> {
+        let mut paths = HashSet::new();
         if importer_dialect(caller) != ImporterDialect::CFamily {
-            return Ok(reached);
+            return Ok(IncludedHeaders {
+                paths,
+                complete: true,
+            });
         }
         let mut remaining = MAX_HEADER_INCLUDE_WORK;
         let mut frontier = VecDeque::from([caller.to_string()]);
-        'walk: while let Some(file) = frontier.pop_front() {
-            codesage_protocol::work::checkpoint()?;
-            if self
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                self.capped = true;
-                break;
-            }
+        let complete = 'walk: loop {
+            let Some(file) = frontier.pop_front() else {
+                break true;
+            };
+            self.check_deadline()?;
+            let directory = file.rsplit_once('/').map_or("", |(dir, _)| dir);
             for spec in db.include_refs_for_file(&file, remaining + 1)? {
                 if !self.take_step(&mut remaining)? {
-                    break 'walk;
+                    break 'walk false;
                 }
-                let candidates = path_import_candidates(&spec, &file);
-                let mut target = None;
-                let local = local_include_candidate(&candidates, &spec, &file).is_some();
-                for (index, path) in candidates.into_iter().enumerate() {
-                    if !self.take_step(&mut remaining)? {
-                        break 'walk;
-                    }
-                    if db.file_id_for_path(&path)?.is_some() {
-                        if target.is_some() {
-                            target = None;
-                            break;
-                        }
-                        target = Some(path);
-                        if local && index == 0 {
-                            break;
-                        }
-                    }
+                // An unindexed local header may shadow every compiler search root.
+                if spec.starts_with(['<', '/']) {
+                    continue;
                 }
-                if let Some(target) = target
-                    && target != caller
-                    && reached.insert(target.clone())
+                let Some(target) = lexical_join(directory, &spec) else {
+                    continue;
+                };
+                if !self.take_step(&mut remaining)? {
+                    break 'walk false;
+                }
+                if target != caller
+                    && !paths.contains(&target)
+                    && db.file_id_for_path(&target)?.is_some()
                 {
+                    paths.insert(target.clone());
                     frontier.push_back(target);
                 }
             }
-        }
-        Ok(reached)
+        };
+        Ok(IncludedHeaders { paths, complete })
     }
 
-    fn take_step(&mut self, remaining: &mut u32) -> Result<bool> {
+    fn check_deadline(&self) -> Result<()> {
         codesage_protocol::work::checkpoint()?;
-        if *remaining == 0
-            || self
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            self.capped = true;
+            return Err(HeaderIncludeDeadline.into());
+        }
+        Ok(())
+    }
+
+    fn take_step(&self, remaining: &mut u32) -> Result<bool> {
+        self.check_deadline()?;
+        if *remaining == 0 {
             return Ok(false);
         }
         *remaining -= 1;
