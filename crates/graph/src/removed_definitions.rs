@@ -19,7 +19,8 @@ use codesage_parser::detect::detect_language;
 use codesage_parser::discover::{MAX_INDEXABLE_FILE_BYTES, content_hash};
 use codesage_parser::source::read_indexable_file;
 use codesage_protocol::{
-    FileInfo, Language, Reference, ReviewObjection, ReviewSeverity, Symbol, Visibility,
+    FileInfo, Language, Reference, ReferenceKind, ReviewObjection, ReviewSeverity, Symbol,
+    Visibility,
 };
 use codesage_storage::Database;
 
@@ -468,16 +469,37 @@ fn broken_caller(
     };
     if let Some(sources) = caches.js_glob_sources.get(&symbol.file_path)
         && crate::bundle::is_js_importer(&row.from_file)
+        && survivors.iter().any(|s| sources.contains(&s.file_path))
     {
         // For the remaining removals, these glob sources were checked and
         // do not re-export the name. Name-based binding alone cannot keep it.
         let imports = after.1.caller_imports(after.0, &row.from_file)?;
+        let binding_from_removed_file = match caches.sources[&row.from_file]
+            .as_deref()
+            .and_then(|source| js_import_binding_source(row, source))
+        {
+            Some(specifier) => {
+                let aliases = crate::bundle::JsAliases::load(before.0)?;
+                let specifier =
+                    aliases.effective(ReferenceKind::Import, specifier, &row.from_file)?;
+                let mut from_removed_file = false;
+                for path in crate::bundle::path_import_candidates(&specifier, &row.from_file) {
+                    if before.0.file_id_for_path(&path)?.is_some() {
+                        from_removed_file = path == symbol.file_path;
+                        break;
+                    }
+                }
+                from_removed_file
+            }
+            None => false,
+        };
         survivors.retain(|s| {
             s.file_path == row.from_file
                 || !sources.contains(&s.file_path)
-                || imports.iter().any(|import| {
-                    crate::bundle::import_ref_targets_file(import, &row.from_file, &s.file_path)
-                })
+                || !binding_from_removed_file
+                    && imports.iter().any(|import| {
+                        crate::bundle::import_ref_targets_file(import, &row.from_file, &s.file_path)
+                    })
         });
     }
     if survivors.is_empty() {
@@ -752,6 +774,7 @@ struct Reexports {
     names: HashSet<String>,
     /// Import text of each glob re-export (`crate::util::*`, `./util.js`).
     globs: Vec<String>,
+    unverified_js_exports: bool,
 }
 
 /// Drop removals the working tree still exports from elsewhere: a member of
@@ -776,6 +799,7 @@ fn keep_reexported(
         files: None,
         modules: None,
         checked_js_sources: HashSet::new(),
+        unverified_js_exports: false,
     };
     let mut js_glob_sources: HashMap<String, HashSet<String>> = HashMap::new();
     for (path, names) in removed_names.iter_mut() {
@@ -798,6 +822,7 @@ fn keep_reexported(
         for glob in &exports.globs {
             let mut visited = HashSet::from([path.clone()]);
             globs.checked_js_sources.clear();
+            globs.unverified_js_exports = false;
             match globs.exported_through(path, glob, 1, &mut visited)? {
                 Ok(exported) => {
                     kept.extend(
@@ -806,7 +831,7 @@ fn keep_reexported(
                             .filter(|name| exported.contains(*name))
                             .cloned(),
                     );
-                    if !globs.checked_js_sources.is_empty() {
+                    if !globs.unverified_js_exports && !globs.checked_js_sources.is_empty() {
                         js_glob_sources
                             .entry(path.clone())
                             .or_default()
@@ -844,6 +869,7 @@ struct GlobResolver<'a> {
     files: Option<Vec<String>>,
     modules: Option<crate::rust_modules::RustModules>,
     checked_js_sources: HashSet<String>,
+    unverified_js_exports: bool,
 }
 
 impl GlobResolver<'_> {
@@ -935,8 +961,14 @@ impl GlobResolver<'_> {
                         .map(|s| s.qualified_name.clone()),
                 );
                 exported.remove("default");
-                if checkable && !file.ends_with(".cjs") && !file.ends_with(".cts") {
+                if checkable
+                    && !own.unverified_js_exports
+                    && !file.ends_with(".cjs")
+                    && !file.ends_with(".cts")
+                {
                     self.checked_js_sources.insert(file.to_string());
+                } else {
+                    self.unverified_js_exports = true;
                 }
             }
             _ => {}
@@ -990,6 +1022,11 @@ fn js_exported_declarations(language: Language, bytes: &[u8]) -> (HashSet<String
         return (out, false);
     };
     let root = parsed.tree.root_node();
+    let mut checkable = !parsed.degraded
+        && std::str::from_utf8(bytes).is_ok_and(|text| {
+            !(text.contains("exports") || text.contains("module"))
+                || !may_reference_commonjs_exports(root, bytes)
+        });
     let mut cursor = root.walk();
     for statement in root
         .named_children(&mut cursor)
@@ -1006,22 +1043,55 @@ fn js_exported_declarations(language: Language, bytes: &[u8]) -> (HashSet<String
             continue;
         };
         if let Some(name) = declaration.child_by_field_name("name") {
-            out.insert(node_text(name, bytes).to_string());
+            if matches!(name.kind(), "identifier" | "type_identifier") {
+                out.insert(node_text(name, bytes).to_string());
+            } else {
+                checkable = false;
+            }
+            continue;
         }
         let mut inner = declaration.walk();
+        let mut found_declarator = false;
         for declarator in declaration
             .named_children(&mut inner)
             .filter(|node| node.kind() == "variable_declarator")
         {
-            if let Some(name) = declarator.child_by_field_name("name") {
+            found_declarator = true;
+            if let Some(name) = declarator
+                .child_by_field_name("name")
+                .filter(|name| name.kind() == "identifier")
+            {
                 out.insert(node_text(name, bytes).to_string());
+            } else {
+                checkable = false;
+            }
+        }
+        checkable &= found_declarator;
+    }
+    (out, checkable)
+}
+
+fn may_reference_commonjs_exports(root: tree_sitter::Node<'_>, bytes: &[u8]) -> bool {
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if matches!(node.kind(), "identifier" | "shorthand_property_identifier")
+            && matches!(node_text(node, bytes), "module" | "exports")
+            && !node.parent().is_some_and(|p| {
+                p.kind() == "variable_declarator" && p.child_by_field_name("name") == Some(node)
+            })
+        {
+            return true;
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
             }
         }
     }
-    // CommonJS may supply exports outside the ESM syntax inspected here.
-    let checkable =
-        !parsed.degraded && std::str::from_utf8(bytes).is_ok_and(|text| !text.contains("exports"));
-    (out, checkable)
 }
 
 fn owner(qualified: &str) -> &str {
@@ -1128,10 +1198,27 @@ fn js_export_names(statement: tree_sitter::Node<'_>, bytes: &[u8], out: &mut Ree
         out.globs.push(specifier.to_string());
         return;
     }
+    if let Some(namespace) = children
+        .iter()
+        .find(|node| node.kind() == "namespace_export")
+    {
+        let mut names = namespace.walk();
+        if let Some(name) = namespace
+            .named_children(&mut names)
+            .find(|name| matches!(name.kind(), "identifier" | "string"))
+        {
+            add_js_export_name(name, bytes, out);
+        } else {
+            out.unverified_js_exports = true;
+        }
+        return;
+    }
+    let mut found_clause = false;
     for clause in children
         .iter()
         .filter(|child| child.kind() == "export_clause")
     {
+        found_clause = true;
         let mut inner = clause.walk();
         for specifier in clause
             .named_children(&mut inner)
@@ -1141,10 +1228,63 @@ fn js_export_names(statement: tree_sitter::Node<'_>, bytes: &[u8], out: &mut Ree
                 .child_by_field_name("alias")
                 .or_else(|| specifier.child_by_field_name("name"));
             if let Some(exported) = exported {
-                out.names.insert(node_text(exported, bytes).to_string());
+                add_js_export_name(exported, bytes, out);
+            } else {
+                out.unverified_js_exports = true;
             }
         }
     }
+    if !found_clause
+        && statement.child_by_field_name("declaration").is_none()
+        && !children.iter().any(|node| node.kind() == "default")
+    {
+        out.unverified_js_exports = true;
+    }
+}
+
+fn add_js_export_name(node: tree_sitter::Node<'_>, bytes: &[u8], out: &mut Reexports) {
+    let text = node_text(node, bytes);
+    if text.is_empty() || text.contains('\\') {
+        out.unverified_js_exports = true;
+    } else {
+        out.names.insert(text.trim_matches(['\'', '"']).to_string());
+    }
+}
+
+fn js_import_binding_source<'a>(row: &Reference, source: &'a str) -> Option<&'a str> {
+    if row.kind != ReferenceKind::ImportBinding {
+        return None;
+    }
+    let language = detect_language(Path::new(&row.from_file))?;
+    let line = row.line.checked_sub(1)? as usize;
+    let (col, ch) = source
+        .split('\n')
+        .nth(line)?
+        .char_indices()
+        .nth(row.col as usize)?;
+    let start = tree_sitter::Point::new(line, col);
+    let end = tree_sitter::Point::new(line, col + ch.len_utf8());
+    let bytes = source.as_bytes();
+    let parsed = codesage_parser::parse::parse_file_tolerant(bytes, language).ok()?;
+    if parsed.degraded {
+        return None;
+    }
+    let mut node = parsed
+        .tree
+        .root_node()
+        .descendant_for_point_range(start, end)?;
+    if node.start_position() != start || node_text(node, bytes) != row.to_name {
+        return None;
+    }
+    while let Some(parent) = node.parent() {
+        if node.kind() == "import_clause" && parent.kind() == "import_statement" {
+            let specifier =
+                node_text(parent.child_by_field_name("source")?, bytes).trim_matches(['\'', '"']);
+            return (!specifier.contains('\\')).then_some(specifier);
+        }
+        node = parent;
+    }
+    None
 }
 
 /// Whether the caller's working-tree file still spells the referenced name.
@@ -2063,9 +2203,39 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_direct_imports_do_not_keep_a_removed_glob_binding() {
+        let (root, path) = repo(&[
+            (
+                "lib.js",
+                "export * from './b.js';\nexport function used() {}\n",
+            ),
+            ("b.js", "function used() {}\nexport function other() {}\n"),
+            (
+                "u1.js",
+                "import { other } from './b.js';\nimport { used } from './lib.js';\nexport function f1() { other(); used(); }\n",
+            ),
+            (
+                "u2.js",
+                "import './b.js';\nimport { used as libUsed } from './lib.js';\nexport function f2() { libUsed(); }\n",
+            ),
+        ]);
+        let db = Database::open_read_only(&path).unwrap();
+        write(root.path(), "lib.js", "export * from './b.js';\n");
+        let objection = removed(&db, root.path(), &["lib.js"]).expect("broken named imports");
+        assert_eq!(objection.severity, ReviewSeverity::High);
+        assert_eq!(objection.files, ["u1.js", "u2.js"]);
+    }
+
+    #[test]
     fn indexed_private_glob_homonym_does_not_keep_javascript_callers() {
         for (source_path, source, breaks, direct_caller) in [
             ("b.js", "function used() {}\n", true, ""),
+            (
+                "b.js",
+                "// No named exports for used.\nconst exportsSummary = {};\nfunction used() {}\n",
+                true,
+                "",
+            ),
             (
                 "b.js",
                 "export default function used() {}\n",
@@ -2074,6 +2244,30 @@ mod tests {
             ),
             ("b.js", "export function used() {}\n", false, ""),
             ("b.js", "function used() {}\nexport { used };\n", false, ""),
+            (
+                "b.js",
+                "function used() {}\nexport { used as \"used\" };\n",
+                false,
+                "",
+            ),
+            (
+                "b.js",
+                "function used() {}\nexport { used as \"\\u0075sed\" };\n",
+                false,
+                "",
+            ),
+            (
+                "b.js",
+                "function used() {}\nexport * as used from './c.js';\n",
+                false,
+                "",
+            ),
+            (
+                "b.js",
+                "function used() {}\nmodule.exports.used = used;\n",
+                false,
+                "",
+            ),
             (
                 "b.cjs",
                 "function used() {}\nexports.used = used;\n",
@@ -2085,6 +2279,7 @@ mod tests {
             let (root, path) = repo(&[
                 ("lib.js", &format!("{glob}export function used() {{}}\n")),
                 (source_path, source),
+                ("c.js", "export const other = 1;\n"),
                 (
                     "u1.js",
                     "import { used } from './lib.js';\nexport function f1() { used(); }\n",
