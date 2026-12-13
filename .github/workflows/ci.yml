@@ -63,6 +63,10 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y jq ripgrep shellcheck shfmt
+      - name: Install Python regression test dependencies
+        run: |
+          python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/codesage-python-tests" 'pytest==9.0.2' 'PyYAML==6.0.3'
+          echo "PYTHONPATH=$RUNNER_TEMP/codesage-python-tests" >> "$GITHUB_ENV"
       - run: >
           shellcheck
           scripts/*.sh
@@ -84,6 +88,7 @@ jobs:
           plugins/codesage-tools/bin/codesage-prompt-override
           bench/cleanup-orphan-models.sh
       - run: python3 scripts/check-plugin-versions.py --root .
+      - run: python3 -m pytest -q scripts/tests/test_reranker_distill.py
       - run: bash scripts/regression-tests.sh
 
   changelog:
