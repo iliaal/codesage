@@ -25,6 +25,7 @@
 - `codesage describe` and the MCP `describe` tool no longer report an import cycle on a symbol card just because its file has a one-way import. Real multi-file cycles still appear.
 - `codesage features-list --tag` and the MCP `features` tag filter match literal substrings within individual tags instead of matching JSON escapes and separators.
 - `codesage tests-for` and MCP `recommend_tests` find `.test` and `.spec` siblings ending in `.mjs`, `.cjs`, or `.jsx` for JavaScript and TypeScript sources. The next index reparses files to mark the new test suffixes.
+- `codesage rehearse` and MCP `review_rehearsal` now report broken JavaScript/TypeScript named imports when a removed export shares a name with a private definition behind a glob re-export.
 
 - `codesage watch` starts when a directory below a top-level project directory is unreadable instead of exiting with `Permission denied`, no longer re-registers watches in a loop when such a directory appears while it runs, and watches the directory after a permission change makes it readable.
 - `codesage watch` honors the shared Git `info/exclude` rules in linked worktrees, matching initial discovery.
