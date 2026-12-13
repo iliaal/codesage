@@ -307,7 +307,7 @@ fn check_with_git_deadline(
         .iter()
         .filter_map(|file| Some((file.path.as_str(), file.working.as_deref()?)))
         .collect();
-    keep_reexported(
+    let js_glob_sources = keep_reexported(
         root,
         after,
         &working_bytes,
@@ -340,7 +340,10 @@ fn check_with_git_deadline(
     let deadline = Instant::now() + CALLER_DEADLINE;
     let mut before_cache = WalkCache::default();
     let mut after_cache = WalkCache::default();
-    let mut caches = CallerCaches::default();
+    let mut caches = CallerCaches {
+        js_glob_sources,
+        ..CallerCaches::default()
+    };
     let mut removed: Vec<Removed> = Vec::new();
     let mut rows_left = ROW_BUDGET;
     let mut examined = 0usize;
@@ -460,9 +463,23 @@ fn broken_caller(
         }
         GoResolution::Unrelated => {}
     }
-    let Some(survivors) = after.1.reference_target_symbols(after.0, row)? else {
+    let Some(mut survivors) = after.1.reference_target_symbols(after.0, row)? else {
         return Ok(None);
     };
+    if let Some(sources) = caches.js_glob_sources.get(&symbol.file_path)
+        && crate::bundle::is_js_importer(&row.from_file)
+    {
+        // For the remaining removals, these glob sources were checked and
+        // do not re-export the name. Name-based binding alone cannot keep it.
+        let imports = after.1.caller_imports(after.0, &row.from_file)?;
+        survivors.retain(|s| {
+            s.file_path == row.from_file
+                || !sources.contains(&s.file_path)
+                || imports.iter().any(|import| {
+                    crate::bundle::import_ref_targets_file(import, &row.from_file, &s.file_path)
+                })
+        });
+    }
     if survivors.is_empty() {
         return Ok(Some(evidenced));
     }
@@ -480,6 +497,7 @@ fn broken_caller(
 struct CallerCaches {
     sources: HashMap<String, Option<String>>,
     after_imports: HashMap<String, HashSet<String>>,
+    js_glob_sources: HashMap<String, HashSet<String>>,
     unverified_go: bool,
 }
 
@@ -750,14 +768,16 @@ fn keep_reexported(
     removed_names: &mut BTreeMap<String, HashSet<String>>,
     reexported: &HashMap<String, Reexports>,
     gaps: &mut Gaps,
-) -> Result<()> {
+) -> Result<HashMap<String, HashSet<String>>> {
     let mut globs = GlobResolver {
         root,
         after,
         working,
         files: None,
         modules: None,
+        checked_js_sources: HashSet::new(),
     };
+    let mut js_glob_sources: HashMap<String, HashSet<String>> = HashMap::new();
     for (path, names) in removed_names.iter_mut() {
         let Some(exports) = reexported.get(path) else {
             continue;
@@ -777,13 +797,22 @@ fn keep_reexported(
         }
         for glob in &exports.globs {
             let mut visited = HashSet::from([path.clone()]);
+            globs.checked_js_sources.clear();
             match globs.exported_through(path, glob, 1, &mut visited)? {
-                Ok(exported) => kept.extend(
-                    names
-                        .iter()
-                        .filter(|name| exported.contains(*name))
-                        .cloned(),
-                ),
+                Ok(exported) => {
+                    kept.extend(
+                        names
+                            .iter()
+                            .filter(|name| exported.contains(*name))
+                            .cloned(),
+                    );
+                    if !globs.checked_js_sources.is_empty() {
+                        js_glob_sources
+                            .entry(path.clone())
+                            .or_default()
+                            .extend(globs.checked_js_sources.drain());
+                    }
+                }
                 Err(GlobGap::Unresolved) => gaps.unverified_globs.push(format!("{path}: {glob}")),
                 Err(GlobGap::Chain) => gaps.unbounded_globs.push(format!("{path}: {glob}")),
             }
@@ -793,7 +822,7 @@ fn keep_reexported(
         }
     }
     removed_names.retain(|_, names| !names.is_empty());
-    Ok(())
+    Ok(js_glob_sources)
 }
 
 /// Glob hops followed from a patch file before a chain counts as unverified.
@@ -814,6 +843,7 @@ struct GlobResolver<'a> {
     working: &'a HashMap<&'a str, &'a [u8]>,
     files: Option<Vec<String>>,
     modules: Option<crate::rust_modules::RustModules>,
+    checked_js_sources: HashSet<String>,
 }
 
 impl GlobResolver<'_> {
@@ -896,15 +926,20 @@ impl GlobResolver<'_> {
                     })
                     .map(|s| s.qualified_name.clone()),
             ),
-            _ => {
-                let declared = js_exported_declarations(language, bytes);
+            Language::JavaScript | Language::TypeScript => {
+                let (declared, checkable) = js_exported_declarations(language, bytes);
                 exported.extend(
                     symbols
                         .iter()
                         .filter(|s| declared.contains(owner(&s.qualified_name)))
                         .map(|s| s.qualified_name.clone()),
                 );
+                exported.remove("default");
+                if checkable && !file.ends_with(".cjs") && !file.ends_with(".cts") {
+                    self.checked_js_sources.insert(file.to_string());
+                }
             }
+            _ => {}
         }
         for glob in &own.globs {
             match self.exported_through(file, glob, depth + 1, visited)? {
@@ -948,15 +983,11 @@ impl GlobResolver<'_> {
     }
 }
 
-/// Names a JavaScript/TypeScript file declares with `export` (`export
-/// function`, `export class`, `export const`, `export default function`).
-fn js_exported_declarations(language: Language, bytes: &[u8]) -> HashSet<String> {
+/// Named export declarations and whether their absence is usable as evidence.
+fn js_exported_declarations(language: Language, bytes: &[u8]) -> (HashSet<String>, bool) {
     let mut out = HashSet::new();
-    if !matches!(language, Language::JavaScript | Language::TypeScript) {
-        return out;
-    }
     let Ok(parsed) = codesage_parser::parse::parse_file_tolerant(bytes, language) else {
-        return out;
+        return (out, false);
     };
     let root = parsed.tree.root_node();
     let mut cursor = root.walk();
@@ -964,6 +995,13 @@ fn js_exported_declarations(language: Language, bytes: &[u8]) -> HashSet<String>
         .named_children(&mut cursor)
         .filter(|node| node.kind() == "export_statement")
     {
+        let mut tokens = statement.walk();
+        if statement
+            .children(&mut tokens)
+            .any(|token| token.kind() == "default")
+        {
+            continue;
+        }
         let Some(declaration) = statement.child_by_field_name("declaration") else {
             continue;
         };
@@ -980,7 +1018,10 @@ fn js_exported_declarations(language: Language, bytes: &[u8]) -> HashSet<String>
             }
         }
     }
-    out
+    // CommonJS may supply exports outside the ESM syntax inspected here.
+    let checkable =
+        !parsed.degraded && std::str::from_utf8(bytes).is_ok_and(|text| !text.contains("exports"));
+    (out, checkable)
 }
 
 fn owner(qualified: &str) -> &str {
@@ -2019,6 +2060,52 @@ mod tests {
         assert!(rust_chain(&[("src/b.rs", "fn used(x: i32) -> i32 { x }\n")], &["b"]).is_some());
         assert!(js_chain("export function used(x) { return x; }\n", "").is_none());
         assert!(js_chain("function used(x) { return x; }\n", "").is_some());
+    }
+
+    #[test]
+    fn indexed_private_glob_homonym_does_not_keep_javascript_callers() {
+        for (source_path, source, breaks, direct_caller) in [
+            ("b.js", "function used() {}\n", true, ""),
+            (
+                "b.js",
+                "export default function used() {}\n",
+                true,
+                "import used from './b.js';\nexport function direct() { used(); }\n",
+            ),
+            ("b.js", "export function used() {}\n", false, ""),
+            ("b.js", "function used() {}\nexport { used };\n", false, ""),
+            (
+                "b.cjs",
+                "function used() {}\nexports.used = used;\n",
+                false,
+                "",
+            ),
+        ] {
+            let glob = format!("export * from './{source_path}';\n");
+            let (root, path) = repo(&[
+                ("lib.js", &format!("{glob}export function used() {{}}\n")),
+                (source_path, source),
+                (
+                    "u1.js",
+                    "import { used } from './lib.js';\nexport function f1() { used(); }\n",
+                ),
+                (
+                    "u2.js",
+                    "import { used } from './lib.js';\nexport function f2() { used(); }\n",
+                ),
+                ("direct.js", direct_caller),
+            ]);
+            let db = Database::open_read_only(&path).unwrap();
+            write(root.path(), "lib.js", &glob);
+            let result = removed(&db, root.path(), &["lib.js"]);
+            if breaks {
+                let objection = result.expect(source);
+                assert_eq!(objection.severity, ReviewSeverity::High);
+                assert_eq!(objection.files, ["u1.js", "u2.js"]);
+            } else {
+                assert!(result.is_none(), "{source}: {result:?}");
+            }
+        }
     }
 
     #[test]
