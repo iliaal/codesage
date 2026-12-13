@@ -3,8 +3,9 @@
 
 use anyhow::Result;
 use codesage_graph::{
-    FindSymbolOptions, TargetError, export_context, export_context_for_target, find_references,
-    find_similar, find_symbol_with_options, impact_analysis_report, list_dependencies, search_page,
+    FindSymbolOptions, RerankDefaults, TargetError, export_context_for_target,
+    export_context_with_rerank_defaults, find_references, find_similar, find_symbol_with_options,
+    impact_analysis_report, list_dependencies, search_page_with_rerank_defaults,
 };
 use codesage_protocol::{
     ContextBundle, ExportRequest, FileCategory, FindReferencesRequest, FindSymbolRequest,
@@ -160,11 +161,16 @@ pub(crate) fn cmd_search(req: SearchRequest, json: bool) -> Result<()> {
     let query = &req.query;
     let page = with_query_stack(&root, |db, embedder, reranker| {
         let query_embedding = embedder.embed_one(&req.query)?;
+        let rerank_defaults = RerankDefaults::for_model(
+            reranker
+                .as_deref()
+                .map(crate::query_reranker::QueryReranker::model),
+        );
         let rerank_fn: Option<codesage_graph::RerankFn<'_>> = reranker.map(|r| {
             Box::new(move |q: &str, docs: &[&str]| r.score_pairs(q, docs))
                 as Box<dyn FnMut(&str, &[&str]) -> Result<Vec<f32>>>
         });
-        search_page(db, &query_embedding, rerank_fn, &req)
+        search_page_with_rerank_defaults(db, &query_embedding, rerank_fn, rerank_defaults, &req)
     })?;
 
     if !json && let Some(reason) = &page.lexical_fallback_reason {
@@ -638,11 +644,22 @@ fn export_bundle_at(
     } else {
         with_query_stack(root, |db, embedder, reranker| {
             let query_embedding = embedder.embed_one(req.query.as_deref().unwrap_or_default())?;
+            let rerank_defaults = RerankDefaults::for_model(
+                reranker
+                    .as_deref()
+                    .map(crate::query_reranker::QueryReranker::model),
+            );
             let rerank_fn: Option<codesage_graph::RerankFn<'_>> = reranker.map(|r| {
                 Box::new(move |q: &str, docs: &[&str]| r.score_pairs(q, docs))
                     as Box<dyn FnMut(&str, &[&str]) -> Result<Vec<f32>>>
             });
-            export_context(db, &query_embedding, rerank_fn, &req)
+            export_context_with_rerank_defaults(
+                db,
+                &query_embedding,
+                rerank_fn,
+                rerank_defaults,
+                &req,
+            )
         })
     }
 }

@@ -12,7 +12,10 @@ use codesage_storage::Database;
 
 use crate::impact::{WalkCache, is_qualified_symbol_name};
 use crate::resolver::{ResolveOptions, TargetError, matched_symbols, require_one, resolve_symbols};
-use crate::search::{RerankFn, annotate_with_symbols, env_default_on, parse_db_language, search};
+use crate::search::{
+    RerankDefaults, RerankFn, annotate_with_symbols, env_default_on, parse_db_language,
+    search_with_rerank_defaults,
+};
 
 /// Default-on; opt-out via `CODESAGE_BUNDLE_LINE_NUMBERS=0` (or "false").
 static BUNDLE_LINE_NUMBERS_ENABLED: OnceLock<bool> = OnceLock::new();
@@ -107,6 +110,16 @@ pub fn export_context(
     rerank: Option<RerankFn<'_>>,
     req: &ExportRequest,
 ) -> Result<ContextBundle> {
+    export_context_with_rerank_defaults(db, query_embedding, rerank, RerankDefaults::default(), req)
+}
+
+pub fn export_context_with_rerank_defaults(
+    db: &Database,
+    query_embedding: &[f32],
+    rerank: Option<RerankFn<'_>>,
+    rerank_defaults: RerankDefaults,
+    req: &ExportRequest,
+) -> Result<ContextBundle> {
     if let Some(bundle) = export_context_for_target(db, req)? {
         return Ok(bundle);
     }
@@ -125,7 +138,8 @@ pub fn export_context(
         adaptive_limit: false,
         explain: false,
     };
-    let primary = search(db, query_embedding, rerank, &search_req)?;
+    let primary =
+        search_with_rerank_defaults(db, query_embedding, rerank, rerank_defaults, &search_req)?;
 
     let mut symbol_defs: Vec<Symbol> = Vec::new();
     let mut seen_sym: HashSet<(String, String, SymbolKind, u32, u32)> = HashSet::new();

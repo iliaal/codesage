@@ -36,8 +36,8 @@ mod trace_locate;
 
 pub use brief::build_edit_brief;
 pub use bundle::{
-    export_context, export_context_for_symbol, export_context_for_target, feature_bundle,
-    feature_bundle_with_definitions,
+    export_context, export_context_for_symbol, export_context_for_target,
+    export_context_with_rerank_defaults, feature_bundle, feature_bundle_with_definitions,
 };
 pub use call_path::trace_call_path;
 pub use describe::{DescribeOptions, DescribeParameterError, describe, describe_with_ranking};
@@ -74,7 +74,10 @@ pub use rehearsal::{
     ReviewInputs, build_branch_only_rehearsal, build_review_inputs, build_review_rehearsal,
 };
 pub use resolver::{ResolveOptions, TargetError, require_one, resolve_target};
-pub use search::{RerankFn, search, search_page};
+pub use search::{
+    RerankDefaults, RerankFn, search, search_page, search_page_with_rerank_defaults,
+    search_with_rerank_defaults,
+};
 pub use semantic::{
     ArtifactLookup, EmbedderInit, LazyEmbedder, SemanticFingerprint, SemanticTableState,
     StaleSemanticTable, TextEmbedder, require_current_semantic_table, resolve_semantic_fingerprint,
