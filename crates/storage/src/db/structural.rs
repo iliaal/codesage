@@ -2470,6 +2470,18 @@ impl Database {
         Ok(rows)
     }
 
+    pub fn include_refs_for_file(&self, path: &str, limit: u32) -> Result<Vec<String>> {
+        let sql = format!(
+            "SELECT to_name FROM refs
+             WHERE kind = 'include' AND kind IN {IMPORT_EDGE_KINDS_SQL}
+               AND from_file_id = (SELECT id FROM files WHERE path = ?1)
+             ORDER BY to_name LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![path, limit], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Replace every `file_trust_boundaries` row for `file_id` with `tags`.
     /// Idempotent (writing the same set twice yields the same DB state). Use
     /// inside an `execute_batch` for indexer-time writes; the wrapper opens

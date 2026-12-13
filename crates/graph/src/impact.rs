@@ -11,8 +11,8 @@ use codesage_protocol::{
 use codesage_storage::Database;
 
 use crate::bundle::{
-    import_ref_targets_file_with_indexed, import_refs_for_file, resolve_callee_definitions,
-    resolve_callee_definitions_with_lookup,
+    CalleeContext, HeaderIncludes, import_ref_targets_file_with_indexed, import_refs_for_file,
+    resolve_callee_definitions, resolve_callee_definitions_with_lookup,
 };
 use crate::resolver::{ResolveOptions, TargetError, matched_symbols, resolve_symbols};
 
@@ -135,6 +135,7 @@ pub(crate) struct WalkCache {
     python_references: PythonReferences,
     import_matches: HashMap<String, Arc<Vec<usize>>>,
     rust_modules: Option<Arc<crate::rust_modules::RustModules>>,
+    header_includes: HeaderIncludes,
     go_calls: crate::go_modules::GoCalls,
     constructors: crate::construction::Constructors,
     /// Raw candidate rows per spelling, read once for all definitions that
@@ -385,6 +386,7 @@ impl WalkCache {
             .is_some_and(|modules| modules.capped())
             || self.constructors.capped()
             || self.go_calls.capped()
+            || self.header_includes.capped()
     }
 
     pub(crate) fn resolve_symbols(
@@ -411,16 +413,21 @@ impl WalkCache {
         // The name memo leaves `self` for the call so the import loader can
         // borrow it; it goes back whether or not resolution succeeds.
         let mut named = std::mem::take(&mut self.symbols_named);
+        let mut header_includes = std::mem::take(&mut self.header_includes);
         let resolved = resolve_callee_definitions_with_lookup(
             db,
             caller_file,
             spelling,
             &mut || self.caller_imports(db, caller_file),
             &mut |name| named.get(db, name),
-            &modules,
-            kind,
+            CalleeContext {
+                modules: &modules,
+                kind,
+                header_includes: &mut header_includes,
+            },
         );
         self.symbols_named = named;
+        self.header_includes = header_includes;
         resolved
     }
 

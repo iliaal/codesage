@@ -1,5 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use anyhow::Result;
 use codesage_protocol::js_paths::lexical_join;
@@ -1175,7 +1176,15 @@ pub(crate) fn resolve_callee_definitions_with_imports(
     } else {
         crate::rust_modules::RustModules::default()
     };
-    resolve_callee_definitions_with_modules(db, caller_file, to_name, load_imports, &modules, None)
+    resolve_callee_definitions_with_modules(
+        db,
+        caller_file,
+        to_name,
+        load_imports,
+        &modules,
+        None,
+        &mut HeaderIncludes::default(),
+    )
 }
 
 pub(crate) fn resolve_callee_definitions_with_modules(
@@ -1185,6 +1194,7 @@ pub(crate) fn resolve_callee_definitions_with_modules(
     load_imports: &mut dyn FnMut() -> Result<Arc<Vec<String>>>,
     modules: &crate::rust_modules::RustModules,
     kind: Option<ReferenceKind>,
+    header_includes: &mut HeaderIncludes,
 ) -> Result<Vec<Symbol>> {
     resolve_callee_definitions_with_lookup(
         db,
@@ -1192,9 +1202,18 @@ pub(crate) fn resolve_callee_definitions_with_modules(
         to_name,
         load_imports,
         &mut |name| Ok(Arc::new(db.find_symbols(name, None)?)),
-        modules,
-        kind,
+        CalleeContext {
+            modules,
+            kind,
+            header_includes,
+        },
     )
+}
+
+pub(crate) struct CalleeContext<'a> {
+    pub modules: &'a crate::rust_modules::RustModules,
+    pub kind: Option<ReferenceKind>,
+    pub header_includes: &'a mut HeaderIncludes,
 }
 
 /// [`resolve_callee_definitions_with_modules`] with the same-name definition
@@ -1207,9 +1226,13 @@ pub(crate) fn resolve_callee_definitions_with_lookup(
     to_name: &str,
     load_imports: &mut dyn FnMut() -> Result<Arc<Vec<String>>>,
     find_named: &mut dyn FnMut(&str) -> Result<Arc<Vec<Symbol>>>,
-    modules: &crate::rust_modules::RustModules,
-    kind: Option<ReferenceKind>,
+    context: CalleeContext<'_>,
 ) -> Result<Vec<Symbol>> {
+    let CalleeContext {
+        modules,
+        kind,
+        header_includes,
+    } = context;
     if caller_file.ends_with(".rs") && modules.macro_shadowed(db, caller_file, to_name)? {
         return Ok(Vec::new());
     }
@@ -1316,22 +1339,25 @@ pub(crate) fn resolve_callee_definitions_with_lookup(
             return Ok(php_bound);
         }
     }
-    let candidates: Vec<&Symbol> = all_candidates
-        .into_iter()
-        .filter(|s| {
-            if s.visibility == Some(Visibility::Module)
-                && let Some(admits) = modules.module_contains(&s.file_path, caller_file)
-            {
-                return admits;
-            }
-            if s.visibility == Some(Visibility::Crate)
-                && let Some(admits) = modules.same_crate(caller_file, &s.file_path)
-            {
-                return admits;
-            }
-            visibility_admits(s, caller_file)
-        })
-        .collect();
+    let mut candidates = Vec::new();
+    for symbol in all_candidates {
+        let admitted = if is_header_static(symbol) && symbol.file_path != caller_file {
+            header_includes.contains(db, caller_file, &symbol.file_path)?
+        } else if symbol.visibility == Some(Visibility::Module)
+            && let Some(admits) = modules.module_contains(&symbol.file_path, caller_file)
+        {
+            admits
+        } else if symbol.visibility == Some(Visibility::Crate)
+            && let Some(admits) = modules.same_crate(caller_file, &symbol.file_path)
+        {
+            admits
+        } else {
+            visibility_admits(symbol, caller_file)
+        };
+        if admitted {
+            candidates.push(symbol);
+        }
+    }
     let owned = |symbols: Vec<&Symbol>| symbols.into_iter().cloned().collect();
     if module_qualified {
         return Ok(owned(candidates));
@@ -1375,6 +1401,7 @@ pub(crate) fn resolve_callee_definitions_with_lookup(
         .into_iter()
         .filter(|s| {
             is_local(s)
+                || is_header_static(s)
                 || prepared
                     .iter()
                     .any(|imp| prepared_import_targets_symbol(imp, importer, to_name, s, modules))
@@ -1625,6 +1652,14 @@ fn language_admits(caller_file: &str, caller: Option<Language>, symbol: &Symbol)
                     Language::JavaScript | Language::TypeScript
                 )
         )
+}
+
+pub(crate) fn is_header_static(symbol: &Symbol) -> bool {
+    symbol.visibility == Some(Visibility::File)
+        && symbol
+            .file_path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| codesage_parser::detect::is_c_header_extension(ext))
 }
 
 /// Whether a reference in `caller_file` may name `sym` under its recorded
@@ -2081,13 +2116,11 @@ pub(crate) fn indexed_path_import_candidates(
     indexed: &HashSet<String>,
 ) -> Vec<String> {
     let candidates = path_import_candidates(import_ref, importer_file);
-    let base = importer_file.rsplit_once('/').map_or("", |(dir, _)| dir);
     if importer_dialect(importer_file) == ImporterDialect::CFamily
-        && let Some(local) = lexical_join(base, import_ref)
-        && candidates.first() == Some(&local)
-        && indexed.contains(&local)
+        && let Some(local) = local_include_candidate(&candidates, import_ref, importer_file)
+        && indexed.contains(local)
     {
-        return vec![local];
+        return vec![local.to_string()];
     }
     candidates
         .into_iter()
@@ -2105,6 +2138,129 @@ pub(crate) fn resolved_path_import_candidates(
         Vec::new()
     } else {
         candidates
+    }
+}
+
+fn local_include_candidate<'a>(
+    candidates: &'a [String],
+    spec: &str,
+    importer: &str,
+) -> Option<&'a str> {
+    let base = importer.rsplit_once('/').map_or("", |(dir, _)| dir);
+    candidates
+        .first()
+        .filter(|path| lexical_join(base, spec).as_ref() == Some(path))
+        .map(String::as_str)
+}
+
+const MAX_HEADER_INCLUDE_WORK: u32 = 1024;
+const MAX_HEADER_INCLUDE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+pub(crate) struct HeaderIncludes {
+    reached: HashMap<String, HashSet<String>>,
+    cached_bytes: usize,
+    deadline: Option<Instant>,
+    capped: bool,
+}
+
+impl HeaderIncludes {
+    pub(crate) fn with_deadline(deadline: Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn capped(&self) -> bool {
+        self.capped
+    }
+
+    fn contains(&mut self, db: &Database, caller: &str, header: &str) -> Result<bool> {
+        if let Some(reached) = self.reached.get(caller) {
+            return Ok(reached.contains(header));
+        }
+        let reached = self.walk(db, caller)?;
+        let found = reached.contains(header);
+        let bytes = caller
+            .len()
+            .saturating_add(std::mem::size_of::<(String, HashSet<String>)>())
+            .saturating_add(
+                reached
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>() + 1),
+            );
+        let bytes = reached
+            .iter()
+            .fold(bytes, |total, path| total.saturating_add(path.capacity()));
+        if bytes <= MAX_HEADER_INCLUDE_CACHE_BYTES.saturating_sub(self.cached_bytes) {
+            self.cached_bytes += bytes;
+            self.reached.insert(caller.to_string(), reached);
+        }
+        Ok(found)
+    }
+
+    fn walk(&mut self, db: &Database, caller: &str) -> Result<HashSet<String>> {
+        let mut reached = HashSet::new();
+        if importer_dialect(caller) != ImporterDialect::CFamily {
+            return Ok(reached);
+        }
+        let mut remaining = MAX_HEADER_INCLUDE_WORK;
+        let mut frontier = VecDeque::from([caller.to_string()]);
+        'walk: while let Some(file) = frontier.pop_front() {
+            codesage_protocol::work::checkpoint()?;
+            if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                self.capped = true;
+                break;
+            }
+            for spec in db.include_refs_for_file(&file, remaining + 1)? {
+                if !self.take_step(&mut remaining)? {
+                    break 'walk;
+                }
+                let candidates = path_import_candidates(&spec, &file);
+                let mut target = None;
+                let local = local_include_candidate(&candidates, &spec, &file).is_some();
+                for (index, path) in candidates.into_iter().enumerate() {
+                    if !self.take_step(&mut remaining)? {
+                        break 'walk;
+                    }
+                    if db.file_id_for_path(&path)?.is_some() {
+                        if target.is_some() {
+                            target = None;
+                            break;
+                        }
+                        target = Some(path);
+                        if local && index == 0 {
+                            break;
+                        }
+                    }
+                }
+                if let Some(target) = target
+                    && target != caller
+                    && reached.insert(target.clone())
+                {
+                    frontier.push_back(target);
+                }
+            }
+        }
+        Ok(reached)
+    }
+
+    fn take_step(&mut self, remaining: &mut u32) -> Result<bool> {
+        codesage_protocol::work::checkpoint()?;
+        if *remaining == 0
+            || self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.capped = true;
+            return Ok(false);
+        }
+        *remaining -= 1;
+        Ok(true)
     }
 }
 

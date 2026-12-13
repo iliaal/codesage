@@ -227,14 +227,18 @@ fn c_static_functions_and_objects_are_file_visible() {
 }
 
 #[test]
-fn c_static_in_header_stays_unknown() {
+fn c_static_in_header_records_internal_linkage() {
     let syms = symbols(C_SOURCE, Language::C, "include/util.h");
-    assert_eq!(visibility_of(&syms, "file_helper"), None);
-    assert_eq!(visibility_of(&syms, "FILE_LIMIT"), None);
-    // Every header extension the language router indexes is exempt.
+    assert_eq!(visibility_of(&syms, "file_helper"), Some(Visibility::File));
+    assert_eq!(visibility_of(&syms, "FILE_LIMIT"), Some(Visibility::File));
+    assert_eq!(visibility_of(&syms, "external_fn"), None);
     for path in ["k.hh", "k.hpp", "k.hxx", "k.h++", "k.cuh", "k.tpp", "k.ipp"] {
         let syms = symbols(C_SOURCE, Language::Cpp, path);
-        assert_eq!(visibility_of(&syms, "file_helper"), None, "{path}");
+        assert_eq!(
+            visibility_of(&syms, "file_helper"),
+            Some(Visibility::File),
+            "{path}"
+        );
     }
     let syms = symbols(C_SOURCE, Language::Cpp, "k.cu");
     assert_eq!(visibility_of(&syms, "file_helper"), Some(Visibility::File));
@@ -269,6 +273,13 @@ fn cpp_static_linkage_excludes_class_members() {
     let run: Vec<&Symbol> = syms.iter().filter(|s| s.name == "run").collect();
     assert!(!run.is_empty());
     assert!(run.iter().all(|s| s.visibility.is_none()), "{run:?}");
+    let header = symbols(CPP_SOURCE, Language::Cpp, "include/widget.hpp");
+    assert_eq!(visibility_of(&header, "make"), None);
+    assert_eq!(visibility_of(&header, "CAPACITY"), None);
+    assert_eq!(
+        visibility_of(&header, "free_helper"),
+        Some(Visibility::File)
+    );
 }
 
 #[test]

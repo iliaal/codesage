@@ -1289,10 +1289,8 @@ fn java_visibility(node: &Node<'_>) -> Option<Visibility> {
         })
 }
 
-/// C/C++ internal linkage: a `static` function or file-scope object is
-/// nameable only from its own translation unit. A `static` in a header is
-/// meant to be textually included by several units, so it stays unknown.
-/// Class-member `static` is storage, not linkage, and is skipped.
+/// A C/C++ file-scope `static` has internal linkage, including in a
+/// textually included header. Class-member `static` does not set linkage.
 fn c_visibility(
     def_node: &Node,
     source: &[u8],
@@ -1300,9 +1298,6 @@ fn c_visibility(
     file_path: &str,
 ) -> Option<Visibility> {
     if !matches!(def_node.kind(), "function_definition" | "declaration") {
-        return None;
-    }
-    if is_c_header_path(file_path) {
         return None;
     }
     if language == Language::Cpp && is_inside_impl_or_class(def_node, language) {
@@ -1314,7 +1309,10 @@ fn c_visibility(
     });
     if is_static {
         Some(Visibility::File)
-    } else if language == Language::C && def_node.kind() == "function_definition" {
+    } else if language == Language::C
+        && def_node.kind() == "function_definition"
+        && !is_c_header_path(file_path)
+    {
         let mut parent = def_node.parent();
         while let Some(node) = parent {
             if node.kind() == "function_definition" {

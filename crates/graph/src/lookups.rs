@@ -10,7 +10,7 @@ use codesage_protocol::{
 use codesage_storage::Database;
 
 use crate::bundle::{
-    import_ref_targets_file_with_indexed, import_ref_targets_symbol_with_modules,
+    HeaderIncludes, import_ref_targets_file_with_indexed, import_ref_targets_symbol_with_modules,
     import_refs_for_file, resolve_callee_definitions_with_modules,
 };
 use crate::impact::is_qualified_symbol_name;
@@ -387,6 +387,7 @@ fn attach_handles(
     let mut rust_calls = HashMap::new();
     let mut resolved_pairs = HashSet::new();
     let mut go_calls = crate::go_modules::GoCalls::with_deadline(deadline);
+    let mut header_includes = HeaderIncludes::with_deadline(deadline);
     for (index, row) in rows.iter_mut().enumerate() {
         codesage_protocol::work::checkpoint()?;
         if redirectable.get(index) == Some(&false) {
@@ -471,6 +472,7 @@ fn attach_handles(
                         &mut || caches.imports(from_file),
                         &modules,
                         Some(row.kind),
+                        &mut header_includes,
                     )?;
                     entry.insert((candidates.len() <= MAX_TARGET_CANDIDATES).then_some(candidates))
                 }
@@ -539,10 +541,12 @@ fn attach_handles(
             &mut || caches.imports(from_file),
             &modules,
             Some(row.kind),
+            &mut header_includes,
         )?;
         go_calls.retain_fallback_targets(db, row, &mut candidates)?;
         capped |= go_calls.capped();
         capped |= modules.capped();
+        capped |= header_includes.capped();
         let resolved_entry = match candidates.as_slice() {
             [only] if caches.has_evidence(from_file, &row.to_name, only)? => {
                 Some((caches.unique_handle(only)?, symbol_identity(only)))
@@ -870,8 +874,8 @@ impl<'a> EvidenceCaches<'a> {
     /// spelling that matches, the caller's own file, an import edge into the
     /// symbol, an import or type reference naming its owner, or (C/C++) an
     /// include of the header that pairs with its file (`util.h` for
-    /// `util.c`). A header that itself declares the name is a second
-    /// candidate, which bundle resolution already narrows by include path.
+    /// `util.c`). Header statics already required an indexed include path
+    /// during callee resolution.
     fn has_evidence(
         &mut self,
         caller_file: &str,
@@ -890,7 +894,7 @@ impl<'a> EvidenceCaches<'a> {
         {
             return Ok(true);
         }
-        if candidate.file_path == caller_file {
+        if candidate.file_path == caller_file || crate::bundle::is_header_static(candidate) {
             return Ok(true);
         }
         if crate::bundle::c_abi_function_name(self.db, candidate)? == Some(spelling) {

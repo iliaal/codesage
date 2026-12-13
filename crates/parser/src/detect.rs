@@ -33,9 +33,8 @@ pub fn detect_language_with_dialect(path: &Path, header_is_cpp: bool) -> Option<
     }
 }
 
-/// Every header extension the routing above indexes as C or C++. A `static`
-/// definition in one of these is textually included, so symbol extraction
-/// leaves its visibility unknown instead of file-local.
+/// Header extensions indexed as C or C++. Internal linkage in these files
+/// can be visible in a different file through a textual include.
 pub fn is_c_header_extension(ext: &str) -> bool {
     matches!(
         ext,
