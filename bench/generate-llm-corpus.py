@@ -53,7 +53,10 @@ COMMIT_PREFIX = re.compile(
     re.I,
 )
 DECLARED_SYMBOL = re.compile(
-    r"\b(?:class|def|enum|fn|function|interface|struct|trait|type)\s+([A-Za-z_][A-Za-z0-9_]*)"
+    r"^[ \t]*(?:(?:pub(?:\([^)]*\))?|export|default|async|static|extern|typedef|"
+    r"abstract|final|private|protected|public|inline|constexpr|const|unsafe)\s+)*"
+    r"(?:class|def|enum|fn|function|interface|struct|trait|type)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    re.M,
 )
 ASSIGNED_CONSTANT = re.compile(
     r"^[ \t]*(_*[A-Z][A-Z0-9_]*)[ \t]*(?::[^=\r\n]*)?=(?!=)", re.M
@@ -63,9 +66,16 @@ MIN_LINES = 30
 MAX_LINES = 500
 
 CODEX_QUERY_SCHEMA = {
-    "type": "string",
-    "minLength": 8,
-    "maxLength": 200,
+    "type": "object",
+    "properties": {
+        "query": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 200,
+        }
+    },
+    "required": ["query"],
+    "additionalProperties": False,
 }
 
 
@@ -191,8 +201,8 @@ Constraints:
 - Do NOT include the file name, path, or any verbatim symbol from the file.
 - Describe WHAT the code does (behaviour / responsibility), not just
   keywords from it.
-- Output the query on a single line, with no surrounding quotes or
-  preamble. Nothing else.
+- Return ONLY a JSON object with a single key: {{"query": "<your 4-15 word query>"}}.
+  No markdown fences, extra keys, or commentary.
 
 File: {rel_path}
 
@@ -307,6 +317,8 @@ def generate_query(file_path: Path, project_root: Path) -> str | None:
                     "--ignore-user-config",
                     "--ignore-rules",
                     "-c",
+                    'approval_policy="never"',
+                    "-c",
                     'web_search="disabled"',
                     "--disable",
                     "shell_tool",
@@ -323,7 +335,7 @@ def generate_query(file_path: Path, project_root: Path) -> str | None:
                 input=prompt,
                 text=True,
                 capture_output=True,
-                timeout=180,
+                timeout=60,
                 env=codex_query_env(),
             )
             query_text = parse_codex_query_output(proc.stdout, last_message)

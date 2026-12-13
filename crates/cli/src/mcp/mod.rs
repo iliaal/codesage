@@ -24,10 +24,11 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use codesage_graph::{
-    assess_risk_batch, assess_risk_diff, export_context, export_context_for_target,
-    feature_bundle_with_definitions, find_coupling, find_references, find_similar, find_symbol,
-    from_trace, impact_analysis_report, list_dependencies, recommend_tests_with_reachability,
-    search_page, session_end, session_start, trace_call_path,
+    assess_risk_batch, assess_risk_diff, export_context_for_target,
+    export_context_with_rerank_defaults, feature_bundle_with_definitions, find_coupling,
+    find_references, find_similar, find_symbol, from_trace, impact_analysis_report,
+    list_dependencies, recommend_tests_with_reachability, search_page_with_rerank_defaults,
+    session_end, session_start, trace_call_path,
 };
 use codesage_protocol::{
     CallPathReport, CallPathRequest, ContextBundle, CouplingReport, DependencyEntry,
@@ -656,9 +657,13 @@ impl CodeSageServer {
                     .map(|paths| validate_file_list_len(paths, "search.paths", &["paths"]))
                     .unwrap_or(Ok(()))
                     .and_then(|()| {
-                        s.with_project_query(&params.project, &query_for_embed, |db, emb, rr| {
-                            search_page(db, emb, rr, &req)
-                        })
+                        s.with_project_query(
+                            &params.project,
+                            &query_for_embed,
+                            |db, emb, rr, defaults| {
+                                search_page_with_rerank_defaults(db, emb, rr, defaults, &req)
+                            },
+                        )
                     }),
                 "search",
                 !paged,
@@ -863,8 +868,8 @@ impl CodeSageServer {
                         None => {
                             semantic = true;
                             let query = req.query.as_deref().unwrap_or_default();
-                            s.with_project_query(&params.project, query, |db, emb, rr| {
-                                export_context(db, emb, rr, &req)
+                            s.with_project_query(&params.project, query, |db, emb, rr, defaults| {
+                                export_context_with_rerank_defaults(db, emb, rr, defaults, &req)
                             })
                         }
                     })

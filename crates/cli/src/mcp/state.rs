@@ -1761,7 +1761,12 @@ impl CodeSageServer {
 
     pub(super) fn with_project_query<F, R>(&self, project: &str, query: &str, f: F) -> Result<R>
     where
-        F: FnOnce(&Database, &[f32], Option<codesage_graph::RerankFn<'_>>) -> Result<R>,
+        F: FnOnce(
+            &Database,
+            &[f32],
+            Option<codesage_graph::RerankFn<'_>>,
+            codesage_graph::RerankDefaults,
+        ) -> Result<R>,
     {
         super::overlay::clear();
         let state = self.resolve_project(project)?;
@@ -1772,11 +1777,18 @@ impl CodeSageServer {
                 // The override skips model loads; table compatibility remains checked and the render layer marks it.
                 let dim = query_embedding.len();
                 return self.with_test_override_db(&state, config, dim, |db| {
-                    f(db, &query_embedding, None)
+                    f(
+                        db,
+                        &query_embedding,
+                        None,
+                        codesage_graph::RerankDefaults::default(),
+                    )
                 });
             }
             let db = self.open_db_for(&state)?;
             let (embedder_arc, artifact_digest) = self.get_or_load_embedder_with_digest(config)?;
+            let rerank_defaults =
+                codesage_graph::RerankDefaults::for_model(config.reranker.as_deref());
             let reranker_arc = config
                 .reranker
                 .as_deref()
@@ -1797,7 +1809,7 @@ impl CodeSageServer {
                 &db,
                 &produces,
                 move || guard.embed_one(query),
-                |db, embedding| f(db, embedding, rerank_fn),
+                |db, embedding| f(db, embedding, rerank_fn, rerank_defaults),
             )
         })
     }
@@ -4746,7 +4758,7 @@ mod tests {
 
         let server = CodeSageServer::new();
         let err = server
-            .with_project_query(root.to_str().unwrap(), "query", |_, _, _| Ok(()))
+            .with_project_query(root.to_str().unwrap(), "query", |_, _, _, _| Ok(()))
             .unwrap_err();
 
         assert!(

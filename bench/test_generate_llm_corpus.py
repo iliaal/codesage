@@ -63,6 +63,14 @@ class CorpusQueryTests(unittest.TestCase):
             "class CandidateSelector:\n    pass\n",
         ))
 
+    def test_comment_prose_after_keywords_does_not_ban_stopwords(self):
+        content = "// function for parsing input and type with options\nint parse(void) { return 0; }\n"
+        self.assertIsNone(gen.query_rejection_reason(
+            "how input options are validated for streaming values and flags",
+            "src/parser.c",
+            content,
+        ))
+
 
 if __name__ == "__main__":
     unittest.main()

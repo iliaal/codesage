@@ -74,7 +74,6 @@ enum Backend {
 pub(crate) struct QueryReranker {
     #[cfg(unix)]
     root: PathBuf,
-    #[cfg(unix)]
     model: String,
     #[cfg(unix)]
     device: String,
@@ -112,7 +111,6 @@ impl QueryReranker {
             Ok(Self {
                 #[cfg(unix)]
                 root: root.into(),
-                #[cfg(unix)]
                 model: model.into(),
                 #[cfg(unix)]
                 device: device.into(),
@@ -121,6 +119,10 @@ impl QueryReranker {
                 )?))),
             })
         })
+    }
+
+    pub(crate) fn model(&self) -> &str {
+        &self.model
     }
 
     #[cfg(unix)]

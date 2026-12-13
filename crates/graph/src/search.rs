@@ -620,6 +620,25 @@ fn bm25_candidates_with_fallback_filtered(
 /// callers can keep SQL retrieval outside the reranker lock.
 pub type RerankFn<'a> = Box<dyn FnMut(&str, &[&str]) -> Result<Vec<f32>> + 'a>;
 
+/// Model-derived reranking defaults for a configured cross-encoder.
+/// Explicit `CODESAGE_RERANK_HEADERS` and `CODESAGE_FUSED_RERANK` values override these.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RerankDefaults {
+    pub headers: bool,
+    pub fused: bool,
+}
+
+impl RerankDefaults {
+    pub fn for_model(model: Option<&str>) -> Self {
+        let code_defaults =
+            model.is_some_and(codesage_embed::model::reranker_prefers_code_defaults);
+        Self {
+            headers: code_defaults,
+            fused: code_defaults,
+        }
+    }
+}
+
 fn semantic_knn_candidates(
     db: &Database,
     embedding_bytes: &[u8],
@@ -715,7 +734,19 @@ pub fn search(
     rerank: Option<RerankFn<'_>>,
     req: &SearchRequest,
 ) -> Result<Vec<SearchResult>> {
-    search_page(db, query_embedding, rerank, req).map(|page| page.results)
+    search_with_rerank_defaults(db, query_embedding, rerank, RerankDefaults::default(), req)
+}
+
+/// [`search`] with explicit model-derived reranking defaults.
+pub fn search_with_rerank_defaults(
+    db: &Database,
+    query_embedding: &[f32],
+    rerank: Option<RerankFn<'_>>,
+    rerank_defaults: RerankDefaults,
+    req: &SearchRequest,
+) -> Result<Vec<SearchResult>> {
+    search_page_with_rerank_defaults(db, query_embedding, rerank, rerank_defaults, req)
+        .map(|page| page.results)
 }
 
 /// Run the search pipeline and return the page together with its
@@ -726,6 +757,17 @@ pub fn search_page(
     db: &Database,
     query_embedding: &[f32],
     rerank: Option<RerankFn<'_>>,
+    req: &SearchRequest,
+) -> Result<SearchResults> {
+    search_page_with_rerank_defaults(db, query_embedding, rerank, RerankDefaults::default(), req)
+}
+
+/// [`search_page`] with explicit model-derived reranking defaults.
+pub fn search_page_with_rerank_defaults(
+    db: &Database,
+    query_embedding: &[f32],
+    rerank: Option<RerankFn<'_>>,
+    rerank_defaults: RerankDefaults,
     req: &SearchRequest,
 ) -> Result<SearchResults> {
     let limit = req.limit.unwrap_or(10);
@@ -948,20 +990,28 @@ pub fn search_page(
         "Disabled or no eligible declaration match",
     );
 
-    // Fused reranking is opt-in; its reduced weight preserves more of BM25's signal.
+    let use_fused_rerank = resolve_fused_rerank(rerank_defaults.fused);
+    let include_headers = resolve_rerank_headers(rerank_defaults.headers);
+    // Fused reranking uses a reduced weight so BM25 signal is preserved.
     // A gated query with no BM25 hits still follows the ordinary reranker path.
     if let Some(mut rerank) = rerank
-        && (!fused || fused_rerank_enabled())
+        && (!fused || use_fused_rerank)
     {
         let weight_override = fused.then_some(RERANK_WEIGHT_SHORT_ID);
-        apply_reranking(&mut rerank, &req.query, &mut results, weight_override)?;
+        apply_reranking_with_options(
+            &mut rerank,
+            &req.query,
+            &mut results,
+            weight_override,
+            include_headers,
+        )?;
     }
     finish_trace_stage(
         &mut results,
         "rerank_blend",
         if !has_reranker {
             "No cross-encoder reranker configured"
-        } else if fused && !fused_rerank_enabled() {
+        } else if fused && !use_fused_rerank {
             "Cross-encoder skipped after BM25 fusion"
         } else {
             "Cross-encoder returned no score for this candidate"
@@ -1504,6 +1554,7 @@ mod tuning {
     pub(super) const PLATFORM_DEMOTE: &str = "CODESAGE_PLATFORM_DEMOTE";
     pub(super) const PHP_DECLARATION_DEMOTE: &str = "CODESAGE_PHP_DECLARATION_DEMOTE";
     pub(super) const FUSED_RERANK: &str = "CODESAGE_FUSED_RERANK";
+    pub(super) const RERANK_HEADERS: &str = "CODESAGE_RERANK_HEADERS";
     pub(super) const STEM_MATCH_BOOST: &str = "CODESAGE_STEM_MATCH_BOOST";
     pub(super) const HYBRID: &str = "CODESAGE_HYBRID";
     pub(super) const MENTION_ANCHOR: &str = "CODESAGE_MENTION_ANCHOR";
@@ -1563,12 +1614,32 @@ fn stem_match_boost_enabled() -> bool {
     *STEM_MATCH_BOOST_ENABLED.get_or_init(|| env_default_off(tuning::STEM_MATCH_BOOST))
 }
 
-static FUSED_RERANK_ENABLED: OnceLock<bool> = OnceLock::new();
+fn parse_env_bool_override(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("1") | Some("true") => Some(true),
+        Some("0") | Some("false") => Some(false),
+        _ => None,
+    }
+}
 
-// Default-off: reduced-weight fused reranking measured -0.0012 pooled on semble;
-// C++ improved 0.004, but C lost 0.008 and TypeScript lost 0.002.
-fn fused_rerank_enabled() -> bool {
-    *FUSED_RERANK_ENABLED.get_or_init(|| env_default_off(tuning::FUSED_RERANK))
+fn env_bool_override(var: &str) -> Option<bool> {
+    parse_env_bool_override(std::env::var(var).ok().as_deref())
+}
+
+static FUSED_RERANK_OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+
+// Default-off for ms-marco (measured -0.0012 pooled on semble); enabled by
+// default for the code-distilled header reranker unless overridden via env.
+fn resolve_fused_rerank(default_enabled: bool) -> bool {
+    (*FUSED_RERANK_OVERRIDE.get_or_init(|| env_bool_override(tuning::FUSED_RERANK)))
+        .unwrap_or(default_enabled)
+}
+
+static RERANK_HEADERS_OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+
+fn resolve_rerank_headers(default_enabled: bool) -> bool {
+    (*RERANK_HEADERS_OVERRIDE.get_or_init(|| env_bool_override(tuning::RERANK_HEADERS)))
+        .unwrap_or(default_enabled)
 }
 
 static DEFINITION_BOOST_ENABLED: OnceLock<bool> = OnceLock::new();
@@ -2632,20 +2703,78 @@ fn adaptive_rerank_weight_enabled() -> bool {
     *ADAPTIVE_RERANK_ENABLED.get_or_init(|| env_default_on(tuning::ADAPTIVE_RERANK))
 }
 
+/// Format `# <file_path>` and overlapping symbol lines before `content` for
+/// cross-encoder input, without double-prepending chunks already augmented at
+/// index time (`crates/graph/src/semantic.rs`).
+fn rerank_document_text(result: &SearchResult) -> std::borrow::Cow<'_, str> {
+    let file_header = format!("# {}", result.file_path);
+    if result.content == file_header
+        || result
+            .content
+            .strip_prefix(&file_header)
+            .is_some_and(|rest| rest.starts_with('\n'))
+    {
+        return std::borrow::Cow::Borrowed(result.content.as_str());
+    }
+    let mut header = file_header;
+    for sym in &result.symbols {
+        let display = if !sym.qualified_name.is_empty() && sym.qualified_name != sym.name {
+            sym.qualified_name.as_str()
+        } else {
+            sym.name.as_str()
+        };
+        if !display.is_empty() {
+            header.push_str("\n# ");
+            header.push_str(display);
+            header.push_str(" (");
+            header.push_str(sym.kind.as_str());
+            header.push(')');
+        }
+    }
+    header.push('\n');
+    header.push_str(&result.content);
+    std::borrow::Cow::Owned(header)
+}
+
 /// Return whether reranking succeeded; failures retain scores/order and warn.
 /// A stopped request is an error, not a degraded ranking.
 /// weight_override bypasses query-shape weighting for opt-in fused reranking.
+#[cfg(test)]
 fn apply_reranking(
     rerank: &mut RerankFn<'_>,
     query: &str,
     results: &mut [SearchResult],
     weight_override: Option<f32>,
 ) -> Result<bool> {
+    apply_reranking_with_options(
+        rerank,
+        query,
+        results,
+        weight_override,
+        resolve_rerank_headers(false),
+    )
+}
+
+fn apply_reranking_with_options(
+    rerank: &mut RerankFn<'_>,
+    query: &str,
+    results: &mut [SearchResult],
+    weight_override: Option<f32>,
+    include_headers: bool,
+) -> Result<bool> {
     if results.is_empty() {
         return Ok(false);
     }
 
-    let docs: Vec<&str> = results.iter().map(|r| r.content.as_str()).collect();
+    let owned_docs: Vec<std::borrow::Cow<'_, str>> = if include_headers {
+        results.iter().map(rerank_document_text).collect()
+    } else {
+        results
+            .iter()
+            .map(|r| std::borrow::Cow::Borrowed(r.content.as_str()))
+            .collect()
+    };
+    let docs: Vec<&str> = owned_docs.iter().map(AsRef::as_ref).collect();
     let ce_scores = match rerank(query, &docs) {
         Ok(s) => s,
         Err(e)
@@ -2741,6 +2870,107 @@ pub(crate) fn annotate_with_symbols(db: &Database, results: &mut [SearchResult])
 #[cfg(test)]
 mod hybrid_tests {
     use super::*;
+
+    #[test]
+    fn rerank_document_text_adds_headers_for_unaugmented_chunks_without_duplicating() {
+        use codesage_protocol::SymbolKind;
+        let rust_chunk = SearchResult {
+            file_path: "src/client/pool.rs".into(),
+            language: Language::Rust,
+            content: "pub fn checkout() {}".into(),
+            start_line: 10,
+            end_line: 20,
+            score: 0.7,
+            symbols: vec![
+                SymbolSummary {
+                    name: "checkout".into(),
+                    qualified_name: "Pool::checkout".into(),
+                    kind: SymbolKind::Method,
+                },
+                SymbolSummary {
+                    name: "Pool".into(),
+                    qualified_name: "Pool".into(),
+                    kind: SymbolKind::Struct,
+                },
+            ],
+            trace: None,
+        };
+        assert_eq!(
+            rerank_document_text(&rust_chunk).as_ref(),
+            "# src/client/pool.rs\n# Pool::checkout (method)\n# Pool (struct)\npub fn checkout() {}"
+        );
+
+        let py_chunk = SearchResult {
+            file_path: "pkg/pool.py".into(),
+            language: Language::Python,
+            content: "# pkg/pool.py\n# Pool.checkout (method)\ndef checkout(): pass".into(),
+            start_line: 1,
+            end_line: 5,
+            score: 0.7,
+            symbols: vec![SymbolSummary {
+                name: "checkout".into(),
+                qualified_name: "Pool.checkout".into(),
+                kind: SymbolKind::Method,
+            }],
+            trace: None,
+        };
+        assert_eq!(
+            rerank_document_text(&py_chunk).as_ref(),
+            py_chunk.content.as_str(),
+            "already-augmented chunks must not receive a duplicate header"
+        );
+    }
+
+    #[test]
+    fn apply_reranking_with_options_respects_include_headers_toggle() {
+        use codesage_protocol::SymbolKind;
+        let mut results = vec![SearchResult {
+            file_path: "src/net.c".into(),
+            language: Language::C,
+            content: "int connect_socket(void) { return 0; }".into(),
+            start_line: 1,
+            end_line: 3,
+            score: 0.5,
+            symbols: vec![SymbolSummary {
+                name: "connect_socket".into(),
+                qualified_name: "connect_socket".into(),
+                kind: SymbolKind::Function,
+            }],
+            trace: None,
+        }];
+        let mut seen_raw = Vec::new();
+        {
+            let mut raw_fn: RerankFn<'_> =
+                Box::new(|_q: &str, docs: &[&str]| -> Result<Vec<f32>> {
+                    seen_raw.extend(docs.iter().map(|s| (*s).to_string()));
+                    Ok(vec![1.0])
+                });
+            assert!(
+                apply_reranking_with_options(&mut raw_fn, "socket", &mut results, None, false)
+                    .unwrap()
+            );
+        }
+        assert_eq!(seen_raw, vec!["int connect_socket(void) { return 0; }"]);
+
+        let mut seen_hdr = Vec::new();
+        {
+            let mut hdr_fn: RerankFn<'_> =
+                Box::new(|_q: &str, docs: &[&str]| -> Result<Vec<f32>> {
+                    seen_hdr.extend(docs.iter().map(|s| (*s).to_string()));
+                    Ok(vec![1.0])
+                });
+            assert!(
+                apply_reranking_with_options(&mut hdr_fn, "socket", &mut results, None, true)
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            seen_hdr,
+            vec![
+                "# src/net.c\n# connect_socket (function)\nint connect_socket(void) { return 0; }"
+            ]
+        );
+    }
 
     fn mk_embedding(v: f32) -> Vec<f32> {
         let mut e = vec![0.0; codesage_storage::db::DEFAULT_EMBEDDING_DIM];
@@ -3317,6 +3547,59 @@ mod hybrid_tests {
         });
         search(&db, &emb, Some(rerank), &search_req("ColdFusion::register")).unwrap();
         assert!(!called, "reranking must be skipped when RRF fusion ran");
+    }
+
+    #[test]
+    fn code_reranker_defaults_enable_fused_reranking_with_headers() {
+        let db = Database::open_in_memory().unwrap();
+        seed_chunks(&db);
+        let emb = mk_embedding(0.1);
+        let mut seen_docs: Vec<String> = Vec::new();
+        let rerank: RerankFn = Box::new(|_q, docs| {
+            seen_docs.extend(docs.iter().map(|d| (*d).to_string()));
+            Ok(vec![0.0; docs.len()])
+        });
+        let defaults = RerankDefaults::for_model(Some("IA0x00/codesage-reranker-minilm-l6-header"));
+        assert_eq!(
+            defaults,
+            RerankDefaults {
+                headers: true,
+                fused: true,
+            }
+        );
+        assert_eq!(
+            RerankDefaults::for_model(Some("cross-encoder/ms-marco-MiniLM-L6-v2")),
+            RerankDefaults::default()
+        );
+        assert_eq!(RerankDefaults::for_model(None), RerankDefaults::default());
+
+        search_with_rerank_defaults(
+            &db,
+            &emb,
+            Some(rerank),
+            defaults,
+            &search_req("ColdFusion::register"),
+        )
+        .unwrap();
+        assert!(
+            !seen_docs.is_empty(),
+            "code reranker defaults must rerank BM25-fused queries"
+        );
+        assert!(
+            seen_docs.iter().all(|doc| doc.starts_with("# ")),
+            "code reranker defaults must prepend `# <file_path>` headers: {seen_docs:?}"
+        );
+    }
+
+    #[test]
+    fn env_bool_override_distinguishes_unset_from_explicit_false() {
+        assert_eq!(parse_env_bool_override(None), None);
+        assert_eq!(parse_env_bool_override(Some("")), None);
+        assert_eq!(parse_env_bool_override(Some("maybe")), None);
+        assert_eq!(parse_env_bool_override(Some("0")), Some(false));
+        assert_eq!(parse_env_bool_override(Some("false")), Some(false));
+        assert_eq!(parse_env_bool_override(Some("1")), Some(true));
+        assert_eq!(parse_env_bool_override(Some("true")), Some(true));
     }
 
     #[test]

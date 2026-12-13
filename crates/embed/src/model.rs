@@ -2098,6 +2098,9 @@ pub fn ort_environment() -> Result<Environment> {
     Ok(environment)
 }
 
+/// Distilled MiniLM-L6 code reranker trained on `# <file_path>` and symbol headers.
+pub const CODESAGE_RERANKER_HEADER_MODEL: &str = "IA0x00/codesage-reranker-minilm-l6-header";
+
 /// Repo-local model names are untrusted: require an allowlisted model and
 /// pinned hashes before native ONNX loading. Bypass requires both env eligibility
 /// and a canonical project root in the user-owned allowlist; see
@@ -2105,8 +2108,16 @@ pub fn ort_environment() -> Result<Environment> {
 const ALLOWED_MODELS: &[&str] = &[
     "sentence-transformers/all-MiniLM-L6-v2",
     "cross-encoder/ms-marco-MiniLM-L6-v2",
+    "IA0x00/codesage-reranker-minilm-l6-header",
     "jinaai/jina-embeddings-v2-base-code",
 ];
+
+/// Whether `model` was trained with `# <file_path>` and overlapping symbol
+/// headers prepended to reranker inputs and expects header formatting plus
+/// fused-query reranking by default unless overridden via environment variables.
+pub fn reranker_prefers_code_defaults(model: &str) -> bool {
+    model == CODESAGE_RERANKER_HEADER_MODEL
+}
 
 struct ModelPin {
     model: &'static str,
@@ -2148,6 +2159,12 @@ pub(crate) const JINA_CODE_DERIVED_REVISION: &str = "211266c1a2fdf1191f617611af2
 /// c5ee24cb16019beea0893ab7796b1df96625c6b8.
 const MS_MARCO_DERIVED_REVISION: &str = "3a8dae18b7a92308d7d63b834f3bfa01bab02d32";
 
+/// Commit of the distilled code reranker (opset-14 fp32 graph plus ORT-fused
+/// fp16 CUDA graph), trained on `# <file_path>` and symbol headers from
+/// `cross-encoder/ms-marco-MiniLM-L6-v2` with `Qwen/Qwen3-Reranker-4B` teacher
+/// scores (`bench/reranker_distill/`).
+const CODESAGE_RERANKER_HEADER_REVISION: &str = "082d5bf9f19f85d182433d94b8cd469a40a12dfb";
+
 const MODEL_PINS: &[ModelPin] = &[
     ModelPin {
         model: "sentence-transformers/all-MiniLM-L6-v2",
@@ -2172,6 +2189,19 @@ const MODEL_PINS: &[ModelPin] = &[
         cuda_onnx: Some(GraphPin {
             file: "onnx/model_cuda_fp16.onnx",
             sha256: "32eef6d63e978aba96b6c4134b93b252eab2eb6ae3f8b1b5d15c96b4473f7eb2",
+        }),
+        max_seq_length: MAX_SEQ_LENGTH,
+    },
+    ModelPin {
+        model: "IA0x00/codesage-reranker-minilm-l6-header",
+        repo: "IA0x00/codesage-reranker-minilm-l6-header",
+        revision: CODESAGE_RERANKER_HEADER_REVISION,
+        tokenizer_sha256: "91f1def9b9391fdabe028cd3f3fcc4efd34e5d1f08c3bf2de513ebb5911a1854",
+        onnx_sha256: "13b6403998204c2f13fb46355bd9facca2fbb2ca35fd8ce17f746dc341089189",
+        onnx_data_sha256: None,
+        cuda_onnx: Some(GraphPin {
+            file: "onnx/model_cuda_fp16.onnx",
+            sha256: "587a07d4b941234930eb1eabaeae6ab12cbd8d294df1d459fb29ee2f84f4a059",
         }),
         max_seq_length: MAX_SEQ_LENGTH,
     },
@@ -6433,6 +6463,7 @@ pub(crate) mod tests {
             "jinaai/jina-embeddings-v2-base-code",
             "sentence-transformers/all-MiniLM-L6-v2",
             "cross-encoder/ms-marco-MiniLM-L6-v2",
+            "IA0x00/codesage-reranker-minilm-l6-header",
         ] {
             for device in ["gpu", "cuda", "GPU"] {
                 assert_eq!(
@@ -6454,6 +6485,17 @@ pub(crate) mod tests {
                 "the unpinned bypass knows no derived graphs ({model})"
             );
         }
+    }
+
+    #[test]
+    fn code_reranker_defaults_apply_only_to_header_trained_model() {
+        assert!(reranker_prefers_code_defaults(
+            "IA0x00/codesage-reranker-minilm-l6-header"
+        ));
+        assert!(!reranker_prefers_code_defaults(
+            "cross-encoder/ms-marco-MiniLM-L6-v2"
+        ));
+        assert!(!reranker_prefers_code_defaults("other/custom-reranker"));
     }
 
     #[test]

@@ -309,7 +309,7 @@ fn check_models(project: Option<&Path>) -> Check {
         .unwrap_or_else(|| {
             (
                 "sentence-transformers/all-MiniLM-L6-v2".to_string(),
-                Some("cross-encoder/ms-marco-MiniLM-L6-v2".to_string()),
+                Some(codesage_embed::model::CODESAGE_RERANKER_HEADER_MODEL.to_string()),
             )
         });
 
