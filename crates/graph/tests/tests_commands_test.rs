@@ -692,6 +692,87 @@ fn node_test_import_outranks_the_package_runner() {
 }
 
 #[test]
+fn javascript_module_and_jsx_sibling_tests_keep_their_runners() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sources = [
+        "src/esm.mjs",
+        "src/cjs.cjs",
+        "src/component.jsx",
+        "src/legacy.js",
+        "src/typed.tsx",
+    ];
+    for path in sources {
+        write(root, path, "function source() { return 1; }\n");
+    }
+    let node_paths = [
+        "src/cjs.spec.cjs",
+        "src/cjs.test.cjs",
+        "src/esm.spec.mjs",
+        "src/esm.test.mjs",
+        "src/legacy.test.js",
+    ];
+    let vitest_paths = [
+        "src/component.spec.jsx",
+        "src/component.test.jsx",
+        "src/typed.spec.tsx",
+    ];
+    for path in node_paths {
+        let runner = if path.ends_with(".mjs") {
+            "import check from 'node:test';"
+        } else {
+            "const check = require('node:test');"
+        };
+        write(
+            root,
+            path,
+            &format!("{runner}\ncheck('works', () => {{}});\n"),
+        );
+    }
+    for path in vitest_paths {
+        write(
+            root,
+            path,
+            "import { test as check } from 'vitest';\ncheck('works', () => {});\n",
+        );
+    }
+    write(root, "src/esm.py", "def source(): pass\n");
+    write(root, "src/test_esm.py", "def test_source(): pass\n");
+
+    let db = indexed(root);
+    let recommendations = recs(root, &db, &sources);
+    let mut expected = [node_paths.as_slice(), vitest_paths.as_slice()].concat();
+    expected.sort_unstable();
+    assert_eq!(recommendations.primary, expected);
+    let node = find(
+        &recommendations,
+        &format!("node --test {}", node_paths.join(" ")),
+    );
+    assert_eq!(node.framework, "node:test");
+    assert_eq!(node.covers, node_paths);
+    let vitest = find(
+        &recommendations,
+        &format!("npx vitest run {}", vitest_paths.join(" ")),
+    );
+    assert_eq!(vitest.framework, "vitest");
+    assert_eq!(vitest.covers, vitest_paths);
+
+    let flags = db.file_test_flags(&recommendations.primary).unwrap();
+    assert!(recommendations.primary.iter().all(|path| flags[path].0));
+    let ordinary_paths = sources.map(str::to_string);
+    let flags = db.file_test_flags(&ordinary_paths).unwrap();
+    assert!(sources.iter().all(|path| !flags[*path].0));
+    assert_eq!(
+        recs(root, &db, &["src/esm.py"]).primary,
+        ["src/test_esm.py"]
+    );
+    assert_eq!(
+        recs(root, &db, &["src/cjs.spec.cjs"]).primary,
+        ["src/cjs.spec.cjs"],
+    );
+}
+
+#[test]
 fn nested_packages_resolve_their_own_runner_or_defer_to_the_root() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

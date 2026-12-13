@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use codesage_parser::detect::detect_language;
 use codesage_protocol::{
-    CoupledTestEntry, FileCategory, Handle, ImpactRequest, ImpactTarget, ReachableTestEntry,
-    TestRecommendations,
+    CoupledTestEntry, FileCategory, Handle, ImpactRequest, ImpactTarget, Language,
+    ReachableTestEntry, TestRecommendations,
 };
 use codesage_storage::Database;
 
@@ -91,22 +91,44 @@ fn test_sibling_paths(
     }
     let dir = file_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
 
-    let candidates: Vec<String> = vec![
-        format!("{dir}/{stem}Test.php"),
-        format!("tests/Unit/{stem}Test.php"),
-        format!("tests/Feature/{stem}Test.php"),
-        format!("{dir}/test_{stem}.py"),
-        format!("{dir}/{stem}_test.py"),
-        format!("tests/test_{stem}.py"),
-        format!("{dir}/{stem}_test.go"),
-        format!("{dir}/{stem}.test.ts"),
-        format!("{dir}/{stem}.test.tsx"),
-        format!("{dir}/{stem}.test.js"),
-        format!("{dir}/{stem}.spec.ts"),
-        format!("{dir}/{stem}.spec.tsx"),
-        format!("{dir}/{stem}.spec.js"),
-        format!("{dir}/{stem}Test.java"),
-    ];
+    let mut candidates = Vec::from(
+        [
+            ".test.ts",
+            ".test.tsx",
+            ".test.js",
+            ".spec.ts",
+            ".spec.tsx",
+            ".spec.js",
+        ]
+        .map(|suffix| format!("{dir}/{stem}{suffix}")),
+    );
+    if matches!(
+        detect_language(Path::new(basename)),
+        Some(Language::JavaScript | Language::TypeScript)
+    ) {
+        candidates.extend(
+            [
+                ".test.jsx",
+                ".test.mjs",
+                ".test.cjs",
+                ".spec.jsx",
+                ".spec.mjs",
+                ".spec.cjs",
+            ]
+            .map(|suffix| format!("{dir}/{stem}{suffix}")),
+        );
+    } else {
+        candidates.extend([
+            format!("{dir}/{stem}Test.php"),
+            format!("tests/Unit/{stem}Test.php"),
+            format!("tests/Feature/{stem}Test.php"),
+            format!("{dir}/test_{stem}.py"),
+            format!("{dir}/{stem}_test.py"),
+            format!("tests/test_{stem}.py"),
+            format!("{dir}/{stem}_test.go"),
+            format!("{dir}/{stem}Test.java"),
+        ]);
+    }
 
     let mut found = Vec::new();
     for c in &candidates {
