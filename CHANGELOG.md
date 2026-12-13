@@ -21,6 +21,7 @@
 
 - `codesage watch` starts when a directory below a top-level project directory is unreadable instead of exiting with `Permission denied`, no longer re-registers watches in a loop when such a directory appears while it runs, and watches the directory after a permission change makes it readable.
 - C reference queries attribute calls to PHP methods declared through a same-file, unconditional uppercase two-argument `PHP_METHOD` or `ZEND_METHOD` wrapper, including wrappers that prepend a fixed class-name token as PHP Excel does. The wrapper must precede its uses without an intervening include or redefinition. The next index reparses every file.
+- Rust turbofish calls such as `parse::<T>()` appear in reference and impact results after reindexing.
 
 ### Security
 

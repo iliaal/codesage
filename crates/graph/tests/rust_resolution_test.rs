@@ -511,6 +511,61 @@ fn qualified_module_calls_resolve_without_importing_the_function() {
 }
 
 #[test]
+fn rust_turbofish_call_resolves_like_its_inferred_form() {
+    let (_dir, db) = indexed(&[
+        (
+            "src/lib.rs",
+            concat!(
+                "mod api;\n",
+                "pub fn inferred() { api::convert(1u8); }\n",
+                "pub fn explicit() { api::convert::<u8>(1); }\n",
+                "pub fn function_item() { let _convert = api::convert::<u8>; }\n"
+            ),
+        ),
+        ("src/api.rs", "pub fn convert<T>(_: T) {}\n"),
+    ]);
+    let target = "sym:src/api.rs#convert";
+    let refs = find_references(
+        &db,
+        &FindReferencesRequest {
+            symbol_name: "convert".into(),
+            kind: Some(ReferenceKind::Call),
+        },
+    )
+    .unwrap();
+    let mut callers: Vec<_> = refs
+        .results
+        .iter()
+        .map(|row| (row.from_symbol.as_deref(), row.to.as_deref()))
+        .collect();
+    callers.sort_unstable();
+    assert_eq!(
+        callers,
+        [
+            (Some("explicit"), Some(target)),
+            (Some("inferred"), Some(target))
+        ]
+    );
+
+    let impact = impact_analysis(
+        &db,
+        &ImpactRequest {
+            target: ImpactTarget::Symbol {
+                name: target.into(),
+            },
+            depth: 1,
+            source_only: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(impact.len(), 1, "{impact:?}");
+    assert_eq!(impact[0].file_path, "src/lib.rs");
+    let mut lines: Vec<_> = impact[0].reasons.iter().map(|reason| reason.line).collect();
+    lines.sort_unstable();
+    assert_eq!(lines, [2, 3]);
+}
+
+#[test]
 fn qualified_module_calls_start_in_the_callers_module() {
     let (_dir, db) = indexed(&[
         ("src/lib.rs", "mod outer; mod a;"),

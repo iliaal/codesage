@@ -238,6 +238,7 @@ fn rust_ref_kind(pattern_index: usize) -> Option<ReferenceKind> {
         8 => Some(ReferenceKind::TypeHint),      // type of an impl block
         9..=12 => Some(ReferenceKind::Import),   // renamed / glob / grouped / braced use
         13 => Some(ReferenceKind::Import),       // external module declaration
+        14 => Some(ReferenceKind::Call),         // explicit-generic call
         _ => None,
     }
 }
@@ -2035,6 +2036,26 @@ function later() { (function* () { require('./nested'); })().next(); }
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn rust_turbofish_calls_keep_their_names_and_positions() {
+        let rows = rust_call_rows(
+            "fn run(obj: Runner) {\n    plain(0);\n    plain::<u8, u16>(0);\n    api::convert::<u8>(1);\n    Runner::build::<u8>();\n    obj.step::<u8>();\n    obj.step();\n    let _item = plain::<u8, u16>;\n    let _value: Option<u8> = None;\n    assert!(verify::<u8>());\n}\n",
+        );
+        let call = ReferenceKind::Call;
+        let expected = [
+            ("plain", call, 2, 4),
+            ("plain", call, 3, 4),
+            ("api::convert", call, 4, 4),
+            ("Runner::build", call, 5, 4),
+            ("step", call, 6, 8),
+            ("step", call, 7, 8),
+            ("assert", ReferenceKind::MacroCall, 10, 4),
+            ("verify", call, 10, 12),
+        ]
+        .map(|(name, kind, line, col)| (name.to_string(), kind, line, col));
+        assert_eq!(rows, expected);
     }
 
     #[test]

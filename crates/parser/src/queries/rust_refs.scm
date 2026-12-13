@@ -48,3 +48,10 @@
 
 ; Pattern 13: external module declaration, excluding inline module bodies
 (mod_item name: (identifier) @ref !body)
+
+; Pattern 14: function or method called with explicit type arguments
+(call_expression function: (generic_function function: [
+  (identifier) @ref
+  (scoped_identifier) @ref
+  (field_expression field: (field_identifier) @ref)
+]))
