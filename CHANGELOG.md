@@ -24,6 +24,7 @@
 - `codesage watch` honors the shared Git `info/exclude` rules in linked worktrees, matching initial discovery.
 - C reference queries attribute calls to PHP methods declared through a same-file, unconditional uppercase two-argument `PHP_METHOD` or `ZEND_METHOD` wrapper, including wrappers that prepend a fixed class-name token as PHP Excel does. The wrapper must precede its uses without an intervening include or redefinition. The next index reparses every file.
 - Rust turbofish calls such as `parse::<T>()` appear in reference and impact results after reindexing.
+- `trace`, `impact`, and resolved `find-references` handles bind C/C++ header statics across files only through indexed direct or transitive quoted includes relative to the including file. Reindex to record header linkage.
 
 ### Security
 

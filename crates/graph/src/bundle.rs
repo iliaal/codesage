@@ -1,5 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use anyhow::Result;
 use codesage_protocol::js_paths::lexical_join;
@@ -1175,7 +1176,15 @@ pub(crate) fn resolve_callee_definitions_with_imports(
     } else {
         crate::rust_modules::RustModules::default()
     };
-    resolve_callee_definitions_with_modules(db, caller_file, to_name, load_imports, &modules, None)
+    resolve_callee_definitions_with_modules(
+        db,
+        caller_file,
+        to_name,
+        load_imports,
+        &modules,
+        None,
+        &mut HeaderIncludes::default(),
+    )
 }
 
 pub(crate) fn resolve_callee_definitions_with_modules(
@@ -1185,6 +1194,7 @@ pub(crate) fn resolve_callee_definitions_with_modules(
     load_imports: &mut dyn FnMut() -> Result<Arc<Vec<String>>>,
     modules: &crate::rust_modules::RustModules,
     kind: Option<ReferenceKind>,
+    header_includes: &mut HeaderIncludes,
 ) -> Result<Vec<Symbol>> {
     resolve_callee_definitions_with_lookup(
         db,
@@ -1192,9 +1202,18 @@ pub(crate) fn resolve_callee_definitions_with_modules(
         to_name,
         load_imports,
         &mut |name| Ok(Arc::new(db.find_symbols(name, None)?)),
-        modules,
-        kind,
+        CalleeContext {
+            modules,
+            kind,
+            header_includes,
+        },
     )
+}
+
+pub(crate) struct CalleeContext<'a> {
+    pub modules: &'a crate::rust_modules::RustModules,
+    pub kind: Option<ReferenceKind>,
+    pub header_includes: &'a mut HeaderIncludes,
 }
 
 /// [`resolve_callee_definitions_with_modules`] with the same-name definition
@@ -1207,9 +1226,13 @@ pub(crate) fn resolve_callee_definitions_with_lookup(
     to_name: &str,
     load_imports: &mut dyn FnMut() -> Result<Arc<Vec<String>>>,
     find_named: &mut dyn FnMut(&str) -> Result<Arc<Vec<Symbol>>>,
-    modules: &crate::rust_modules::RustModules,
-    kind: Option<ReferenceKind>,
+    context: CalleeContext<'_>,
 ) -> Result<Vec<Symbol>> {
+    let CalleeContext {
+        modules,
+        kind,
+        header_includes,
+    } = context;
     if caller_file.ends_with(".rs") && modules.macro_shadowed(db, caller_file, to_name)? {
         return Ok(Vec::new());
     }
@@ -1316,22 +1339,29 @@ pub(crate) fn resolve_callee_definitions_with_lookup(
             return Ok(php_bound);
         }
     }
-    let candidates: Vec<&Symbol> = all_candidates
-        .into_iter()
-        .filter(|s| {
-            if s.visibility == Some(Visibility::Module)
-                && let Some(admits) = modules.module_contains(&s.file_path, caller_file)
-            {
-                return admits;
-            }
-            if s.visibility == Some(Visibility::Crate)
-                && let Some(admits) = modules.same_crate(caller_file, &s.file_path)
-            {
-                return admits;
-            }
-            visibility_admits(s, caller_file)
-        })
-        .collect();
+    let mut candidates = Vec::new();
+    for symbol in all_candidates {
+        let admitted = if is_header_static(symbol) && symbol.file_path != caller_file {
+            let Some(admitted) = header_includes.contains(db, caller_file, &symbol.file_path)?
+            else {
+                return Ok(Vec::new());
+            };
+            admitted
+        } else if symbol.visibility == Some(Visibility::Module)
+            && let Some(admits) = modules.module_contains(&symbol.file_path, caller_file)
+        {
+            admits
+        } else if symbol.visibility == Some(Visibility::Crate)
+            && let Some(admits) = modules.same_crate(caller_file, &symbol.file_path)
+        {
+            admits
+        } else {
+            visibility_admits(symbol, caller_file)
+        };
+        if admitted {
+            candidates.push(symbol);
+        }
+    }
     let owned = |symbols: Vec<&Symbol>| symbols.into_iter().cloned().collect();
     if module_qualified {
         return Ok(owned(candidates));
@@ -1375,6 +1405,7 @@ pub(crate) fn resolve_callee_definitions_with_lookup(
         .into_iter()
         .filter(|s| {
             is_local(s)
+                || is_header_static(s)
                 || prepared
                     .iter()
                     .any(|imp| prepared_import_targets_symbol(imp, importer, to_name, s, modules))
@@ -1625,6 +1656,14 @@ fn language_admits(caller_file: &str, caller: Option<Language>, symbol: &Symbol)
                     Language::JavaScript | Language::TypeScript
                 )
         )
+}
+
+pub(crate) fn is_header_static(symbol: &Symbol) -> bool {
+    symbol.visibility == Some(Visibility::File)
+        && symbol
+            .file_path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| codesage_parser::detect::is_c_header_extension(ext))
 }
 
 /// Whether a reference in `caller_file` may name `sym` under its recorded
@@ -2105,6 +2144,150 @@ pub(crate) fn resolved_path_import_candidates(
         Vec::new()
     } else {
         candidates
+    }
+}
+
+const MAX_HEADER_INCLUDE_WORK: u32 = 1024;
+const MAX_HEADER_INCLUDE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct HeaderIncludeDeadline;
+
+impl std::fmt::Display for HeaderIncludeDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("C/C++ header include walk reached its deadline")
+    }
+}
+
+impl std::error::Error for HeaderIncludeDeadline {}
+
+struct IncludedHeaders {
+    paths: HashSet<String>,
+    complete: bool,
+}
+
+impl IncludedHeaders {
+    fn contains(&self, path: &str) -> Option<bool> {
+        if self.paths.contains(path) {
+            Some(true)
+        } else {
+            self.complete.then_some(false)
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HeaderIncludes {
+    reached: HashMap<String, IncludedHeaders>,
+    cached_bytes: usize,
+    deadline: Option<Instant>,
+    capped: bool,
+}
+
+impl HeaderIncludes {
+    pub(crate) fn with_deadline(deadline: Instant) -> Self {
+        Self {
+            deadline: Some(deadline),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn capped(&self) -> bool {
+        self.capped
+    }
+
+    pub(crate) fn replace_deadline(&mut self, deadline: Option<Instant>) -> Option<Instant> {
+        std::mem::replace(&mut self.deadline, deadline)
+    }
+
+    /// None means the caller's include walk left this candidate unexamined.
+    fn contains(&mut self, db: &Database, caller: &str, header: &str) -> Result<Option<bool>> {
+        if let Some(reached) = self.reached.get(caller) {
+            return Ok(reached.contains(header));
+        }
+        let reached = self.walk(db, caller)?;
+        self.capped |= !reached.complete;
+        let found = reached.contains(header);
+        let bytes = caller
+            .len()
+            .saturating_add(std::mem::size_of::<(String, IncludedHeaders)>())
+            .saturating_add(
+                reached
+                    .paths
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>() + 1),
+            );
+        let bytes = reached
+            .paths
+            .iter()
+            .fold(bytes, |total, path| total.saturating_add(path.capacity()));
+        if bytes <= MAX_HEADER_INCLUDE_CACHE_BYTES.saturating_sub(self.cached_bytes) {
+            self.cached_bytes += bytes;
+            self.reached.insert(caller.to_string(), reached);
+        }
+        Ok(found)
+    }
+
+    fn walk(&self, db: &Database, caller: &str) -> Result<IncludedHeaders> {
+        let mut paths = HashSet::new();
+        if importer_dialect(caller) != ImporterDialect::CFamily {
+            return Ok(IncludedHeaders {
+                paths,
+                complete: true,
+            });
+        }
+        let mut remaining = MAX_HEADER_INCLUDE_WORK;
+        let mut frontier = VecDeque::from([caller.to_string()]);
+        let complete = 'walk: loop {
+            let Some(file) = frontier.pop_front() else {
+                break true;
+            };
+            self.check_deadline()?;
+            let directory = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+            for spec in db.include_refs_for_file(&file, remaining + 1)? {
+                if !self.take_step(&mut remaining)? {
+                    break 'walk false;
+                }
+                // An unindexed local header may shadow every compiler search root.
+                if spec.starts_with(['<', '/']) {
+                    continue;
+                }
+                let Some(target) = lexical_join(directory, &spec) else {
+                    continue;
+                };
+                if !self.take_step(&mut remaining)? {
+                    break 'walk false;
+                }
+                if target != caller
+                    && !paths.contains(&target)
+                    && db.file_id_for_path(&target)?.is_some()
+                {
+                    paths.insert(target.clone());
+                    frontier.push_back(target);
+                }
+            }
+        };
+        Ok(IncludedHeaders { paths, complete })
+    }
+
+    fn check_deadline(&self) -> Result<()> {
+        codesage_protocol::work::checkpoint()?;
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(HeaderIncludeDeadline.into());
+        }
+        Ok(())
+    }
+
+    fn take_step(&self, remaining: &mut u32) -> Result<bool> {
+        self.check_deadline()?;
+        if *remaining == 0 {
+            return Ok(false);
+        }
+        *remaining -= 1;
+        Ok(true)
     }
 }
 
