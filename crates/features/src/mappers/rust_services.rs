@@ -1236,7 +1236,7 @@ mod tests {
             .into_iter()
             .filter(|seed| seed.kind == FeatureKind::Service)
             .collect();
-        assert_eq!(services.len(), 2);
+        assert_eq!(services.len(), 1, "{services:?}");
         assert!(
             services
                 .iter()

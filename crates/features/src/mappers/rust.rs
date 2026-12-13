@@ -31,16 +31,22 @@ impl FeatureMapper for RustMapper {
         }
         let mut seeds = Vec::new();
         seed_for_package(ctx, root, &mut seeds, "cargo-root")?;
+        let mut seeded_members = HashSet::new();
         for member_dir in cargo_workspace_members(ctx, &manifest)? {
             let full = root.join(&member_dir);
             if !ctx.is_eligible_dir(&full) {
                 continue;
             }
             seed_for_package(ctx, &full, &mut seeds, "cargo-workspace-member")?;
+            seeded_members.insert(member_dir);
         }
-        // Conventional `crates/*` even when not declared in workspace.
+        // Conventional `crates/*` even when not declared in workspace. A member
+        // seeded above would only yield duplicates that collect_seeds drops.
         let crates_dir = root.join("crates");
         for sub_rel in ctx.list_dir_subdirs(&crates_dir) {
+            if seeded_members.contains(&sub_rel) {
+                continue;
+            }
             let p = root.join(&sub_rel);
             if !is_safe_file(root, &p.join("Cargo.toml")) {
                 continue;
@@ -565,6 +571,43 @@ mod tests {
         let binary_b = seeds.iter().any(|s| s.title == "Rust binary `b`");
         assert!(library_a, "member `a` library seed missing: {seeds:?}");
         assert!(binary_b, "member `b` binary seed missing: {seeds:?}");
+    }
+
+    #[test]
+    fn declared_crates_member_is_seeded_once() {
+        let dir = tempdir().unwrap();
+        write(
+            dir.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/a\"]\n",
+        );
+        write(
+            dir.path(),
+            "crates/a/Cargo.toml",
+            "[package]\nname = \"a\"\n",
+        );
+        write(dir.path(), "crates/a/src/main.rs", "mod cmd; fn main() {}");
+        write(dir.path(), "crates/a/src/cmd.rs", "pub fn run() {}");
+        write(dir.path(), "crates/a/src/lib.rs", "pub fn x() {}");
+        write(
+            dir.path(),
+            "crates/c/Cargo.toml",
+            "[package]\nname = \"c\"\n",
+        );
+        write(dir.path(), "crates/c/src/lib.rs", "pub fn y() {}");
+        let seeds = RustMapper
+            .map(&MapperContext::for_root(dir.path()))
+            .unwrap();
+        let entries: Vec<_> = seeds.iter().map(|s| s.entry_path.as_str()).collect();
+        assert_eq!(
+            entries,
+            [
+                "crates/a/src/main.rs",
+                "crates/a/src/lib.rs",
+                "crates/c/src/lib.rs"
+            ],
+            "{seeds:?}"
+        );
     }
 
     #[test]
