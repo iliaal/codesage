@@ -665,11 +665,7 @@ impl WalkCache {
         ))
     }
 
-    pub(crate) fn caller_imports(
-        &mut self,
-        db: &Database,
-        caller_file: &str,
-    ) -> Result<Arc<Vec<String>>> {
+    fn caller_imports(&mut self, db: &Database, caller_file: &str) -> Result<Arc<Vec<String>>> {
         codesage_protocol::work::checkpoint()?;
         if let Some(imports) = self.caller_imports.get(caller_file) {
             return Ok(Arc::clone(imports));

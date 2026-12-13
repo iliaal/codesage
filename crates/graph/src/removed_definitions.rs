@@ -470,37 +470,24 @@ fn broken_caller(
     if let Some(sources) = caches.js_glob_sources.get(&symbol.file_path)
         && crate::bundle::is_js_importer(&row.from_file)
         && survivors.iter().any(|s| sources.contains(&s.file_path))
-    {
-        // For the remaining removals, these glob sources were checked and
-        // do not re-export the name. Name-based binding alone cannot keep it.
-        let imports = after.1.caller_imports(after.0, &row.from_file)?;
-        let binding_from_removed_file = match caches.sources[&row.from_file]
+        && let Some(specifier) = caches.sources[&row.from_file]
             .as_deref()
-            .and_then(|source| js_import_binding_source(row, source))
-        {
-            Some(specifier) => {
-                let aliases = crate::bundle::JsAliases::load(before.0)?;
-                let specifier =
-                    aliases.effective(ReferenceKind::Import, specifier, &row.from_file)?;
-                let mut from_removed_file = false;
-                for path in crate::bundle::path_import_candidates(&specifier, &row.from_file) {
-                    if before.0.file_id_for_path(&path)?.is_some() {
-                        from_removed_file = path == symbol.file_path;
-                        break;
-                    }
+            .and_then(|source| js_named_import_source(row, source))
+    {
+        let aliases = crate::bundle::JsAliases::load(before.0)?;
+        let specifier = aliases.effective(ReferenceKind::Import, specifier, &row.from_file)?;
+        for path in crate::bundle::path_import_candidates(&specifier, &row.from_file) {
+            if before.0.file_id_for_path(&path)?.is_some() {
+                if path == symbol.file_path {
+                    // This named binding cannot resolve through a glob source
+                    // already checked for the missing export.
+                    survivors.retain(|s| {
+                        s.file_path == row.from_file || !sources.contains(&s.file_path)
+                    });
                 }
-                from_removed_file
+                break;
             }
-            None => false,
-        };
-        survivors.retain(|s| {
-            s.file_path == row.from_file
-                || !sources.contains(&s.file_path)
-                || !binding_from_removed_file
-                    && imports.iter().any(|import| {
-                        crate::bundle::import_ref_targets_file(import, &row.from_file, &s.file_path)
-                    })
-        });
+        }
     }
     if survivors.is_empty() {
         return Ok(Some(evidenced));
@@ -1194,8 +1181,11 @@ fn js_export_names(statement: tree_sitter::Node<'_>, bytes: &[u8], out: &mut Ree
             .iter()
             .any(|child| child.kind() == "namespace_export")
     {
-        let specifier = node_text(source, bytes).trim_matches(|c| matches!(c, '\'' | '"' | '`'));
-        out.globs.push(specifier.to_string());
+        if let Some(specifier) = unescaped_js_string(node_text(source, bytes)) {
+            out.globs.push(specifier.to_string());
+        } else {
+            out.unverified_js_exports = true;
+        }
         return;
     }
     if let Some(namespace) = children
@@ -1244,14 +1234,25 @@ fn js_export_names(statement: tree_sitter::Node<'_>, bytes: &[u8], out: &mut Ree
 
 fn add_js_export_name(node: tree_sitter::Node<'_>, bytes: &[u8], out: &mut Reexports) {
     let text = node_text(node, bytes);
-    if text.is_empty() || text.contains('\\') {
-        out.unverified_js_exports = true;
+    let name = if node.kind() == "string" {
+        unescaped_js_string(text)
     } else {
-        out.names.insert(text.trim_matches(['\'', '"']).to_string());
+        (!text.is_empty() && !text.contains('\\')).then_some(text)
+    };
+    if let Some(name) = name {
+        out.names.insert(name.to_string());
+    } else {
+        out.unverified_js_exports = true;
     }
 }
 
-fn js_import_binding_source<'a>(row: &Reference, source: &'a str) -> Option<&'a str> {
+fn unescaped_js_string(text: &str) -> Option<&str> {
+    let quote = text.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let value = text.strip_prefix(quote)?.strip_suffix(quote)?;
+    (!value.contains('\\')).then_some(value)
+}
+
+fn js_named_import_source<'a>(row: &Reference, source: &'a str) -> Option<&'a str> {
     if row.kind != ReferenceKind::ImportBinding {
         return None;
     }
@@ -1269,18 +1270,19 @@ fn js_import_binding_source<'a>(row: &Reference, source: &'a str) -> Option<&'a 
     if parsed.degraded {
         return None;
     }
-    let mut node = parsed
+    let node = parsed
         .tree
         .root_node()
         .descendant_for_point_range(start, end)?;
     if node.start_position() != start || node_text(node, bytes) != row.to_name {
         return None;
     }
+    let mut node = node.parent().filter(|parent| {
+        parent.kind() == "import_specifier" && parent.child_by_field_name("name") == Some(node)
+    })?;
     while let Some(parent) = node.parent() {
         if node.kind() == "import_clause" && parent.kind() == "import_statement" {
-            let specifier =
-                node_text(parent.child_by_field_name("source")?, bytes).trim_matches(['\'', '"']);
-            return (!specifier.contains('\\')).then_some(specifier);
+            return unescaped_js_string(node_text(parent.child_by_field_name("source")?, bytes));
         }
         node = parent;
     }
@@ -2227,6 +2229,19 @@ mod tests {
     }
 
     #[test]
+    fn surviving_default_export_does_not_borrow_the_local_import_name() {
+        let after = "export * from './b.js';\nexport default function separate() {}\n";
+        let (root, path) = repo(&[
+            ("lib.js", &format!("{after}export function used() {{}}\n")),
+            ("b.js", "function used() {}\n"),
+            ("user.js", "import used from './lib.js';\nused();\n"),
+        ]);
+        let db = Database::open_read_only(&path).unwrap();
+        write(root.path(), "lib.js", after);
+        assert!(removed(&db, root.path(), &["lib.js"]).is_none());
+    }
+
+    #[test]
     fn indexed_private_glob_homonym_does_not_keep_javascript_callers() {
         for (source_path, source, breaks, direct_caller) in [
             ("b.js", "function used() {}\n", true, ""),
@@ -2248,6 +2263,12 @@ mod tests {
                 "b.js",
                 "function used() {}\nexport { used as \"used\" };\n",
                 false,
+                "",
+            ),
+            (
+                "b.js",
+                "function used() {}\nexport { used as '\"used\"' };\n",
+                true,
                 "",
             ),
             (
