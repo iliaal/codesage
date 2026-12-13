@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-13
+
 ### Added
 
 - Pin `IA0x00/codesage-reranker-minilm-l6-header` (fp32 plus fused fp16 CUDA graph) on the allowlist; configuring it enables document headers and fused-query reranking by default (`+0.0320` MRR, `+0.0115` recall@10 on an 8-language 160-query holdout; `8.50 ms` vs `9.29 ms` GPU latency).
@@ -12,9 +14,8 @@
 - `session-start`, `overview`, `risk-batch`, and `review-inputs` walk a reference list shared by same-named definitions once per impact depth instead of once per definition: on express, `session-start --json` went from 2,095 ms to 394 ms median (-81.2% time). Output is unchanged.
 - `codesage index` checks each file's text as UTF-8 once during symbol extraction instead of once per symbol: extracting symbols from php-src's 2.3 MB `Zend/zend_vm_execute.h` (1,117 symbols) took 142 ms instead of 270 ms (-47% time, median of 11 runs, Linux x86-64, Intel Xeon @ 2.30GHz). Output is unchanged.
 - Model downloads through an HTTP proxy percent-decode the user name and password from `HTTPS_PROXY`/`HTTP_PROXY`; write a literal `%` in proxy credentials as `%25`.
-- `codesage index` of Python projects stores each `python_bindings` import site as a `[file, to_name, line, col]` array instead of an object: a full structural index of Django (2,980 files) went from 18.2 s to 16.2 s median (-11.2% time) and the index from 1.54 GB to 1.15 GB. Query output is unchanged; existing indexes and older versions read both forms.
-- `codesage index` stores each distinct Python import-site list once per file, not in every `python_bindings` row: a full structural index of Django (2,980 files) went from 19.5 s to 10.9 s median (-43.9% time) and from 1.15 GB to 213 MB. Output is unchanged; the next `codesage index` reparses every file.
-- On an index this version has written, older versions stop `index`, `find-symbol` and `dependencies` with an "upgrade codesage or rebuild the index" error, while read-only paths such as `describe` run without its Python import edges.
+- `codesage index` is faster and uses less disk on Python projects. On Django (2,980 files), compact import sites cut median structural indexing from 18.2 s to 16.2 s (-11.2%) and disk use from 1.54 GB to 1.15 GB. Separately, per-file deduplication cut indexing from 19.5 s to 10.9 s (-43.9%) and disk use from 1.15 GB to 213 MB. Query output is unchanged. The next index reparses every file.
+- Older CodeSage versions reject `index`, `find-symbol`, and `dependencies` on indexes written by this release with an “upgrade codesage or rebuild the index” error. Read-only commands such as `describe` still run and omit Python import edges.
 - PHP parsing uses tree-sitter-php 0.25.2, which parses `match` expressions as cast and `clone` operands, such as `(int) match ($x) {...}`; the next `codesage index` reparses every file.
 - Python reverse-dependency queries answer each import-site load once per request instead of once per reference: on Django (2,980 files), `overview --json` went from 36.1 s to 18.8 s median (-47.8% time) and `session-start --json` from 38.3 s to 21.7 s (-43.4%). Output is unchanged.
 - Structural indexing commits every 200 files instead of 50: `codesage index --full --no-semantic` on outline (2,498 files) went from 2,129 ms to 1,826 ms median (-14.2% time); on Django (2,980 files) from 16,740 ms to 14,806 ms (-11.6% time) with peak RSS from 960 MB to 1,131 MB (+17.8%). Small projects slow down: hono (454 files) from 697 ms to 736 ms (+5.6% time). Indexed rows are unchanged.
@@ -1644,5 +1645,7 @@ Initial public release.
 
 [0.57.0]: https://github.com/iliaal/codesage/releases/tag/v0.57.0
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.57.1...HEAD
 [0.57.1]: https://github.com/iliaal/codesage/releases/tag/v0.57.1
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.58.0...HEAD
+[0.58.0]: https://github.com/iliaal/codesage/releases/tag/v0.58.0
