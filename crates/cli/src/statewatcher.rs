@@ -3793,6 +3793,97 @@ mod tests {
     }
 
     #[test]
+    fn live_common_git_excludes_apply_in_main_and_linked_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("main");
+        let linked = tmp.path().join("linked");
+        std::fs::create_dir(&main).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&main)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .args([
+                    "-c",
+                    "user.name=CodeSage Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(main.join("main.rs"), "fn original() {}\n").unwrap();
+        git(&["add", "-f", "main.rs"]);
+        git(&["commit", "-qm", "initial"]);
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            linked.to_str().unwrap(),
+        ]);
+        std::fs::create_dir_all(main.join(".git/info")).unwrap();
+        std::fs::write(
+            main.join(".git/info/exclude"),
+            "/excluded.rs\n/blocked/\n/restored.rs\n",
+        )
+        .unwrap();
+
+        for root in [&main, &linked] {
+            for dir in [".codesage", "blocked", "src"] {
+                std::fs::create_dir(root.join(dir)).unwrap();
+            }
+            std::fs::write(root.join("excluded.rs"), "fn excluded_before() {}\n").unwrap();
+            std::fs::write(root.join("blocked/old.rs"), "fn blocked_before() {}\n").unwrap();
+            let config = test_config(root);
+            let db = Database::open(&config.db_path).unwrap();
+            codesage_graph::full_index(root, &db, &[], false).unwrap();
+            assert!(db.symbol_exists("original").unwrap());
+            assert!(!db.symbol_exists("excluded_before").unwrap(), "{root:?}");
+            assert!(!db.symbol_exists("blocked_before").unwrap(), "{root:?}");
+
+            let _watcher = RunningWatcher::start(config);
+            await_watcher_condition(|| {
+                read_status(root).is_some_and(|status| status.startup_reconciled)
+            });
+            std::fs::write(root.join("excluded.rs"), "fn excluded_edit() {}\n").unwrap();
+            std::fs::write(root.join("blocked/old.rs"), "fn blocked_edit() {}\n").unwrap();
+            std::fs::write(root.join("src/excluded.rs"), "fn nested_edit() {}\n").unwrap();
+            std::fs::write(root.join("main.rs"), "fn indexed_edit() {}\n").unwrap();
+            await_watcher_condition(|| {
+                db.symbol_exists("indexed_edit").unwrap()
+                    && db.symbol_exists("nested_edit").unwrap()
+            });
+            assert!(!db.symbol_exists("original").unwrap(), "{root:?}");
+            assert!(
+                !db.symbol_exists("excluded_edit").unwrap(),
+                "indexed excluded.rs in {root:?}"
+            );
+            assert!(
+                !db.symbol_exists("blocked_edit").unwrap(),
+                "indexed blocked/old.rs in {root:?}"
+            );
+
+            std::fs::write(root.join("restored.rs"), "fn before_whitelist() {}\n").unwrap();
+            std::fs::write(root.join(".gitignore"), "!/restored.rs\n").unwrap();
+            await_watcher_condition(|| db.symbol_exists("before_whitelist").unwrap());
+            std::fs::write(root.join("restored.rs"), "fn whitelisted_edit() {}\n").unwrap();
+            std::fs::write(root.join("excluded.rs"), "fn still_excluded() {}\n").unwrap();
+            await_watcher_condition(|| db.symbol_exists("whitelisted_edit").unwrap());
+            assert!(!db.symbol_exists("still_excluded").unwrap(), "{root:?}");
+        }
+    }
+
+    #[test]
     fn live_nested_gitignore_replacement_waits_for_reconciliation_lock() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();

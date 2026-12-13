@@ -7,6 +7,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Result;
+use codesage_parser::discover::git_info_exclude_path;
 use codesage_protocol::Handle;
 use globset::GlobSet;
 use ignore::gitignore::GitignoreBuilder;
@@ -283,61 +284,6 @@ fn check_ancestor_ignore_files_readable(start: &Path, errors: &mut Vec<String>) 
     for ancestor in base.parent().into_iter().flat_map(Path::ancestors) {
         check_ignore_files_readable(ancestor, errors);
     }
-}
-
-fn read_first_line(path: &Path) -> std::result::Result<Option<String>, std::io::Error> {
-    use std::io::BufRead;
-    let file = fs::File::open(path)?;
-    let reader = std::io::BufReader::new(file);
-    match reader.lines().next() {
-        Some(Ok(line)) => Ok(Some(line)),
-        Some(Err(err)) => Err(err),
-        None => Ok(None),
-    }
-}
-
-/// Mirror `ignore::dir::resolve_git_commondir` (0.4.35): read `.git/info/exclude`
-/// for normal repositories and ONLY `<commondir>/info/exclude` for linked
-/// worktrees, preserving exact first-line contents identically to `ignore`.
-fn git_info_exclude_path(dir: &Path) -> std::result::Result<Option<PathBuf>, String> {
-    let dot_git = dir.join(".git");
-    let meta = match fs::metadata(&dot_git) {
-        Ok(m) => m,
-        Err(err) if is_missing_path_error(&err) => return Ok(None),
-        Err(err) => return Err(format!("cannot inspect `{}`: {err}", dot_git.display())),
-    };
-    if meta.is_dir() {
-        return Ok(Some(dot_git.join("info/exclude")));
-    }
-    if !meta.is_file() {
-        return Ok(None);
-    }
-    let Some(first_line) = read_first_line(&dot_git)
-        .map_err(|err| format!("cannot read `{}`: {err}", dot_git.display()))?
-    else {
-        return Ok(None);
-    };
-    let Some(gitdir_raw) = first_line.strip_prefix("gitdir: ") else {
-        return Ok(None);
-    };
-    // Match `ignore 0.4.35` verbatim: `PathBuf::from(gitdir_raw)` without rebasing onto `dir`.
-    let real_git_dir = PathBuf::from(gitdir_raw);
-    let commondir_path = real_git_dir.join("commondir");
-    let Some(common_line) = (match read_first_line(&commondir_path) {
-        Ok(line) => line,
-        Err(err) if is_missing_path_error(&err) => return Ok(None),
-        Err(err) => {
-            return Err(format!("cannot read `{}`: {err}", commondir_path.display()));
-        }
-    }) else {
-        return Ok(None);
-    };
-    let commondir = if common_line.starts_with('.') {
-        real_git_dir.join(&common_line)
-    } else {
-        PathBuf::from(&common_line)
-    };
-    Ok(Some(commondir.join("info/exclude")))
 }
 
 /// Perform pure lexical + root-directory + exclude/skip validation for `start`

@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fs;
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc;
@@ -352,6 +354,60 @@ pub(crate) fn exclude_matches_path(excludes: &GlobSet, rel_path: &str, is_dir: b
     excludes.is_match(format!("{rel_path}/_"))
 }
 
+fn read_first_line(path: &Path) -> io::Result<Option<String>> {
+    io::BufReader::new(fs::File::open(path)?)
+        .lines()
+        .next()
+        .transpose()
+}
+
+/// Match `ignore 0.4.35` discovery's path and first-line semantics for Git excludes.
+pub fn git_info_exclude_path(dir: &Path) -> Result<Option<PathBuf>, String> {
+    let is_missing = |err: &io::Error| {
+        matches!(
+            err.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    };
+    let dot_git = dir.join(".git");
+    let meta = match fs::metadata(&dot_git) {
+        Ok(meta) => meta,
+        Err(err) if is_missing(&err) => return Ok(None),
+        Err(err) => return Err(format!("cannot inspect `{}`: {err}", dot_git.display())),
+    };
+    if meta.is_dir() {
+        return Ok(Some(dot_git.join("info/exclude")));
+    }
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let first_line = read_first_line(&dot_git)
+        .map_err(|err| format!("cannot read `{}`: {err}", dot_git.display()))?;
+    let Some(gitdir_raw) = first_line
+        .as_deref()
+        .and_then(|line| line.strip_prefix("gitdir: "))
+    else {
+        return Ok(None);
+    };
+    // The discovery walk resolves a relative gitdir from the process working directory.
+    let gitdir = PathBuf::from(gitdir_raw);
+    let commondir_path = gitdir.join("commondir");
+    let commondir_line = match read_first_line(&commondir_path) {
+        Ok(Some(line)) => line,
+        Ok(None) => return Ok(None),
+        Err(err) if is_missing(&err) => return Ok(None),
+        Err(err) => {
+            return Err(format!("cannot read `{}`: {err}", commondir_path.display()));
+        }
+    };
+    let commondir = if commondir_line.starts_with('.') {
+        gitdir.join(commondir_line)
+    } else {
+        PathBuf::from(commondir_line)
+    };
+    Ok(Some(commondir.join("info/exclude")))
+}
+
 /// Discovery's hidden, gitignore, and configured exclusions as a path predicate
 /// for watcher registration and events.
 pub struct WatchFilter {
@@ -378,7 +434,12 @@ impl WatchIgnoreDirectory {
         Ok(Self {
             ignore: load(dir.join(".ignore"))?,
             gitignore: load(dir.join(".gitignore"))?,
-            exclude: load(dir.join(".git/info/exclude"))?,
+            exclude: git_info_exclude_path(dir)
+                .ok()
+                .flatten()
+                .map(load)
+                .transpose()?
+                .unwrap_or_else(ignore::gitignore::Gitignore::empty),
             repository: dir.join(".git").exists() || dir.join(".jj").exists(),
         })
     }
