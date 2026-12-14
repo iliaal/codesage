@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use codesage_protocol::work::{CancelRegistration, WorkControl, WorkStopped};
 use hf_hub::{Cache, Repo};
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::{ALL_VERSIONS, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use rustls_pki_types::ServerName;
 use sha2::{Digest, Sha256};
@@ -317,7 +318,7 @@ struct ResumeValidation<'a> {
 }
 
 fn default_rustls_client_config() -> Result<Arc<ClientConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(default_provider());
     let root_store = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -378,7 +379,7 @@ impl HfClient {
 
     #[cfg(test)]
     pub(crate) fn with_test_root_cert(mut self, cert_der: &[u8]) -> Result<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(default_provider());
         let mut root_store = RootCertStore::empty();
         root_store
             .add(rustls_pki_types::CertificateDer::from(cert_der.to_vec()))
@@ -5164,7 +5165,7 @@ mod tests {
         let origin_listener = TcpListener::bind("[::1]:0").unwrap();
         let origin_addr = origin_listener.local_addr().unwrap();
         let server_cfg = Arc::new(
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            ServerConfig::builder_with_provider(Arc::new(default_provider()))
                 .with_protocol_versions(ALL_VERSIONS)
                 .unwrap()
                 .with_no_client_auth()
