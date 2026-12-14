@@ -914,9 +914,12 @@ fn migrate_0036_refs_macro_mask(conn: &Connection) -> rusqlite::Result<()> {
 /// One row per distinct non-empty import-site list of a file; Python binding
 /// targets name the row id instead of repeating the list. Older binaries read
 /// `import_sites` as an array and would fail on the id, so this is a breaking
-/// migration: their migrating opens refuse the index, while their read-only
-/// opens, which predate that check, fail on the first Python binding they
-/// read. Existing rows keep their inline arrays, which still decode, until
+/// migration. On an index this migration wrote, 0.57.1 stops `index`,
+/// `find-symbol`, `find-references`, `dependencies`, `impact` and `status`
+/// with "upgrade codesage or rebuild the index"; its `describe` runs without
+/// an error and drops Python import edges (`imported_by` 1 -> 0, internal
+/// imports counted as external). See the 0.58.0 CHANGELOG entry for older
+/// versions. Existing rows keep their inline arrays, which still decode, until
 /// the bumped `BINDING_INTERPRETATION` reparses their files. AUTOINCREMENT
 /// never reuses the id of a list a reindex deleted, so a stale id fails as a
 /// missing row instead of naming another list.
