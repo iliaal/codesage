@@ -2960,6 +2960,7 @@ pub(crate) mod import_path_tests {
             "a.js/index",
             "src/logo.svg",
             "src/a.css",
+            "src/logo.png",
             "a",
         ];
         let importers = ["main.ts", "main.js", "main.c", "main.py"];
@@ -2977,6 +2978,7 @@ pub(crate) mod import_path_tests {
             "src/logo.ts",
             "src/a.css.ts",
             "src/a.css.js",
+            "src/logo.png.ts",
         ]
         .map(String::from)
         .to_vec();
@@ -3012,17 +3014,34 @@ pub(crate) mod import_path_tests {
 
     #[test]
     fn complete_extension_dot_accepts_only_module_extensions() {
-        for ext in TS_EXTENSION_ORDER
+        let complete: Vec<&str> = TS_EXTENSION_ORDER
             .iter()
             .chain(&JS_EXTENSION_ORDER)
             .chain(&["json"])
-        {
+            .copied()
+            .collect();
+        for ext in &complete {
             let path = format!("src/a.{ext}");
             assert_eq!(complete_extension_dot(&path), path.rfind('.'), "{path}");
         }
-        for ext in ["svg", "css", "config", "d", "jsonc", "mdx", ""] {
-            let path = format!("src/a.{ext}");
-            assert_eq!(complete_extension_dot(&path), None, "{path}");
+        // Every extension of up to four lowercase letters, so adding one
+        // outside the probe orders and JSON (`png`) fails here.
+        let mut exts = vec![String::new()];
+        let mut last = exts.clone();
+        for _ in 0..4 {
+            last = last
+                .iter()
+                .flat_map(|ext| ('a'..='z').map(move |c| format!("{ext}{c}")))
+                .collect();
+            exts.extend(last.iter().cloned());
+        }
+        let mut path = String::new();
+        for ext in &exts {
+            path.clear();
+            path.push_str("src/a.");
+            path.push_str(ext);
+            let expected = complete.contains(&ext.as_str()).then_some("src/a".len());
+            assert_eq!(complete_extension_dot(&path), expected, "{path}");
         }
     }
 
