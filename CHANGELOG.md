@@ -3,6 +3,7 @@
 ### Changed
 
 - Use AWS-LC for TLS on model downloads, matching the provider in `ureq` 3.6.0. Rustls 0.23.48 deprecated `ring::default_provider()`.
+- `codesage map` and `codesage index` reuse their validity check of each `.gitignore`, `.ignore` and `info/exclude` file while its bytes are unchanged instead of recompiling it for every walk: on php-src (2,514 files) `codesage map` took 3,494 ms instead of 3,948 ms (-11.5%, median of 40 runs), Linux x86-64 (Intel Xeon @ 2.30GHz). Mapped features are unchanged.
 
 ## [0.58.0] - 2026-12-13
 

@@ -1,10 +1,11 @@
 //! Shared helpers for per-language mappers: safe directory walks (realpath
 //! + escape detection), normalized path strings, and glob-style listing.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::Result;
 use codesage_parser::discover::git_info_exclude_path;
@@ -226,37 +227,68 @@ fn is_missing_path_error(err: &std::io::Error) -> bool {
     matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
-fn validate_ignore_file_readable_utf8(file: &Path) -> std::result::Result<bool, String> {
+/// Return the file's bytes when it is a readable UTF-8 regular file, `None`
+/// when it is absent or not a file.
+fn read_ignore_file_utf8(file: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
     // Follow symlinks with `fs::metadata` to match `ignore 0.4.35`'s `gipath.exists()`.
     match fs::metadata(file) {
         Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Ok(false),
-        Err(err) if is_missing_path_error(&err) => return Ok(false),
+        Ok(_) => return Ok(None),
+        Err(err) if is_missing_path_error(&err) => return Ok(None),
         Err(err) => return Err(format!("cannot inspect `{}`: {err}", file.display())),
     }
     let bytes = match fs::read(file) {
         Ok(b) => b,
-        Err(err) if is_missing_path_error(&err) => return Ok(false),
+        Err(err) if is_missing_path_error(&err) => return Ok(None),
         Err(err) => return Err(format!("cannot read `{}`: {err}", file.display())),
     };
     if let Err(err) = std::str::from_utf8(&bytes) {
         return Err(format!("invalid UTF-8 in `{}`: {err}", file.display()));
     }
-    Ok(true)
+    Ok(Some(bytes))
 }
+
+type IgnoreValidationKey = (PathBuf, PathBuf);
+type IgnoreValidation = (Vec<u8>, std::result::Result<(), String>);
+
+/// Validation results for ignore files, keyed by matcher root and file path
+/// and reused only while the file's bytes are equal. Walks and listings
+/// revalidate the same ignore files many times per mapping run, and compiling
+/// a large `.gitignore` is most of that cost.
+static IGNORE_VALIDATIONS: Mutex<Option<HashMap<IgnoreValidationKey, IgnoreValidation>>> =
+    Mutex::new(None);
+const IGNORE_VALIDATIONS_CAP: usize = 1024;
 
 fn validate_ignore_file_readable_and_valid(
     dir: &Path,
     file: &Path,
 ) -> std::result::Result<(), String> {
-    if !validate_ignore_file_readable_utf8(file)? {
+    let Some(bytes) = read_ignore_file_utf8(file)? else {
         return Ok(());
+    };
+    let key = (dir.to_path_buf(), file.to_path_buf());
+    let cached = IGNORE_VALIDATIONS
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref()?.get(&key).cloned());
+    if let Some((cached_bytes, result)) = cached
+        && cached_bytes == bytes
+    {
+        return result;
     }
     let mut builder = GitignoreBuilder::new(dir);
-    if let Some(err) = builder.add(file) {
-        return Err(err.to_string());
+    let result = match builder.add(file) {
+        Some(err) => Err(err.to_string()),
+        None => builder.build().map(|_| ()).map_err(|err| err.to_string()),
+    };
+    if let Ok(mut guard) = IGNORE_VALIDATIONS.lock() {
+        let cache = guard.get_or_insert_with(HashMap::new);
+        if cache.len() >= IGNORE_VALIDATIONS_CAP && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, (bytes, result.clone()));
     }
-    builder.build().map(|_| ()).map_err(|err| err.to_string())
+    result
 }
 
 fn check_ignore_files_readable(dir: &Path, errors: &mut Vec<String>) {
@@ -1534,6 +1566,42 @@ mod tests {
             !perm_walk.errors.is_empty(),
             "unreadable .gitignore must surface as a walk error"
         );
+    }
+
+    #[test]
+    fn ignore_file_validation_reuses_a_result_only_while_the_bytes_match() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let gi = root.join(".gitignore");
+
+        fs::write(&gi, "[z-a]\n").unwrap();
+        let malformed = validate_ignore_file_readable_and_valid(root, &gi);
+        assert!(malformed.is_err(), "malformed glob must fail validation");
+
+        fs::write(&gi, "target/\n").unwrap();
+        assert_eq!(
+            validate_ignore_file_readable_and_valid(root, &gi),
+            Ok(()),
+            "a fixed file must not reuse the malformed result"
+        );
+        assert_eq!(validate_ignore_file_readable_and_valid(root, &gi), Ok(()));
+
+        fs::write(&gi, b"target/\n\xff\n").unwrap();
+        let not_utf8 = validate_ignore_file_readable_and_valid(root, &gi).unwrap_err();
+        assert!(
+            not_utf8.contains("invalid UTF-8"),
+            "bytes are read before any cached result is reused: {not_utf8}"
+        );
+
+        fs::write(&gi, "[z-a]\n").unwrap();
+        assert_eq!(
+            validate_ignore_file_readable_and_valid(root, &gi),
+            malformed,
+            "returning to the malformed bytes must report the same error"
+        );
+
+        fs::remove_file(&gi).unwrap();
+        assert_eq!(validate_ignore_file_readable_and_valid(root, &gi), Ok(()));
     }
 
     #[test]
