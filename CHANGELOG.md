@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Use AWS-LC for TLS on model downloads, matching the provider in `ureq` 3.6.0. Rustls 0.23.48 deprecated `ring::default_provider()`.
+
 ## [0.58.0] - 2026-12-13
 
 ### Added
