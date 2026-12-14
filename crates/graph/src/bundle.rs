@@ -2773,8 +2773,9 @@ pub(crate) fn js_joined_paths_loading(target: &str) -> Vec<String> {
 }
 
 /// Whether `sym_file` is one of [`relative_file_candidates`] for `resolved`,
-/// decided without building the list: this runs once per import row per
-/// target file.
+/// reading the extension dot itself. Outside tests only
+/// [`js_joined_path_loads`] calls it; call resolution keeps the dot in
+/// [`ResolvedRelative`] and calls [`relative_file_matches_at`].
 fn relative_file_matches(resolved: &str, sym_file: &str, dialect: ImporterDialect) -> bool {
     relative_file_matches_at(
         resolved,
@@ -2808,7 +2809,9 @@ mod module_extension {
     }
 }
 
-/// [`relative_file_matches`] with `dot` from [`complete_extension_dot`].
+/// [`relative_file_matches`] with `dot` from [`complete_extension_dot`],
+/// decided without building the list: call resolution runs this once per
+/// import ref per candidate definition, through [`PathTarget::matches`].
 fn relative_file_matches_at(
     resolved: &str,
     dot: Option<usize>,
@@ -2955,15 +2958,27 @@ pub(crate) mod import_path_tests {
             "src/lib.ts/a.js",
             "src/.js",
             "a.js/index",
+            "src/logo.svg",
+            "src/a.css",
+            "src/logo.png",
             "a",
         ];
         let importers = ["main.ts", "main.js", "main.c", "main.py"];
+        // Near misses fixed here, so a candidate list that drops a file
+        // still has that file compared.
         let mut files: Vec<String> = [
             "src/ab.ts",
             "src/a.foo.ts",
             "src/a.js.ts",
             "src/a.d.ts.ts",
             "src/dir.ts",
+            "src/logo.svg.ts",
+            "src/logo.svg.js",
+            "src/logo.svg/index.ts",
+            "src/logo.ts",
+            "src/a.css.ts",
+            "src/a.css.js",
+            "src/logo.png.ts",
         ]
         .map(String::from)
         .to_vec();
@@ -2994,6 +3009,39 @@ pub(crate) mod import_path_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn complete_extension_dot_accepts_only_module_extensions() {
+        let complete: Vec<&str> = TS_EXTENSION_ORDER
+            .iter()
+            .chain(&JS_EXTENSION_ORDER)
+            .chain(&["json"])
+            .copied()
+            .collect();
+        for ext in &complete {
+            let path = format!("src/a.{ext}");
+            assert_eq!(complete_extension_dot(&path), path.rfind('.'), "{path}");
+        }
+        // Every extension of up to four lowercase letters, so adding one
+        // outside the probe orders and JSON (`png`) fails here.
+        let mut exts = vec![String::new()];
+        let mut last = exts.clone();
+        for _ in 0..4 {
+            last = last
+                .iter()
+                .flat_map(|ext| ('a'..='z').map(move |c| format!("{ext}{c}")))
+                .collect();
+            exts.extend(last.iter().cloned());
+        }
+        let mut path = String::new();
+        for ext in &exts {
+            path.clear();
+            path.push_str("src/a.");
+            path.push_str(ext);
+            let expected = complete.contains(&ext.as_str()).then_some("src/a".len());
+            assert_eq!(complete_extension_dot(&path), expected, "{path}");
         }
     }
 
