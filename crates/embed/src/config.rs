@@ -141,7 +141,7 @@ impl EmbeddingConfig {
         if model.contains("bge-") {
             PoolingStrategy::Cls
         } else {
-            if !model.contains("minilm") {
+            if !is_known_mean_pooling_model(&model) {
                 static WARNED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
                 if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -155,6 +155,12 @@ impl EmbeddingConfig {
             PoolingStrategy::Mean
         }
     }
+}
+
+fn is_known_mean_pooling_model(model_lower: &str) -> bool {
+    model_lower.contains("minilm")
+        || model_lower == "jinaai/jina-embeddings-v2-base-code"
+        || model_lower.eq_ignore_ascii_case(crate::model::CODESAGE_EMBED_JINA_V2_12L_MODEL)
 }
 
 pub fn default_batch_size() -> NonZeroUsize {
@@ -332,6 +338,30 @@ mod pooling_tests {
         let mut cfg = config_for("BAAI/bge-m3");
         cfg.pooling = Some(PoolingStrategy::Mean);
         assert_eq!(cfg.pooling_strategy(), PoolingStrategy::Mean);
+    }
+
+    #[test]
+    fn pinned_jina_models_are_known_mean_pooling_without_warning() {
+        for model in [
+            "jinaai/jina-embeddings-v2-base-code",
+            "JinaAI/Jina-Embeddings-v2-Base-Code",
+            crate::model::CODESAGE_EMBED_JINA_V2_12L_MODEL,
+            "IA0X00/CODESAGE-EMBED-JINA-V2-12L",
+            "sentence-transformers/all-MiniLM-L6-v2",
+        ] {
+            let lower = model.to_lowercase();
+            assert!(
+                super::is_known_mean_pooling_model(&lower),
+                "{model} should be recognized as known mean pooling"
+            );
+            assert_eq!(config_for(model).pooling_strategy(), PoolingStrategy::Mean);
+        }
+        for custom in ["nomic-ai/nomic-embed-text-v1.5", "org/custom-encoder"] {
+            assert!(
+                !super::is_known_mean_pooling_model(&custom.to_lowercase()),
+                "{custom} should remain unrecognized so the default-pooling warning still fires"
+            );
+        }
     }
 }
 
