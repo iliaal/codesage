@@ -257,7 +257,7 @@ pub(crate) fn cmd_init(force: bool) -> Result<()> {
         project_dir.join("config.toml"),
         format!(
             "[project]\nname = {}\n\n\
-             [embedding]\nmodel = \"jinaai/jina-embeddings-v2-base-code\"\ndevice = \"gpu\"\nreranker = \"{}\"\n\
+             [embedding]\nmodel = \"{}\"\ndevice = \"gpu\"\nreranker = \"{}\"\n\
              # Optional. Defaults to 64 on non-Apple targets and 10 on Apple targets.\n\
              # batch_size = 64\n\n\
              [index]\n\
@@ -267,6 +267,7 @@ pub(crate) fn cmd_init(force: bool) -> Result<()> {
              # crates/parser/src/discover.rs. Patterns listed here ADD to the defaults.\n\
              exclude_patterns = []\n",
             toml_basic_string(&dir_name),
+            codesage_embed::model::CODESAGE_EMBED_JINA_V2_12L_MODEL,
             codesage_embed::model::CODESAGE_RERANKER_HEADER_MODEL,
         ),
     )?;

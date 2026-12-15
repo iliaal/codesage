@@ -1,7 +1,12 @@
 ## [Unreleased]
 
+### Added
+
+- Pin `IA0x00/codesage-embed-jina-v2-12l` (distilled 12-layer JinaBERT code embedder, fp32 plus fused fp16 CUDA ONNX graph) on the allowlist (`+0.0229` recall@10, `+0.0127` MRR, `-0.0312` miss rate on an 8-language 160-query sealed holdout paired with `IA0x00/codesage-reranker-minilm-l6-header`).
+
 ### Changed
 
+- `codesage init` defaults `[embedding].model` to `IA0x00/codesage-embed-jina-v2-12l`; existing projects using `jinaai/jina-embeddings-v2-base-code` remain supported.
 - Use AWS-LC for TLS on model downloads, matching the provider in `ureq` 3.6.0. Rustls 0.23.48 deprecated `ring::default_provider()`.
 
 ## [0.58.0] - 2026-12-13

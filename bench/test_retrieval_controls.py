@@ -231,10 +231,11 @@ class RetrievalControlsTest(unittest.TestCase):
     def test_reranker_pins_parse_canonical_loader_and_refuse_uncertain_syntax(self):
         source = (Path(__file__).resolve().parents[1] / "crates/embed/src/model.rs").read_text()
         pins = reranker_artifacts.model_pins(source)
-        self.assertEqual(len(pins), 4)
+        self.assertEqual(len(pins), 5)
         for model in (
             "cross-encoder/ms-marco-MiniLM-L6-v2",
             "IA0x00/codesage-reranker-minilm-l6-header",
+            "IA0x00/codesage-embed-jina-v2-12l",
         ):
             pin = next(p for p in pins if p["model"] == model)
             self.assertEqual(pin["cuda_file"], "onnx/model_cuda_fp16.onnx")

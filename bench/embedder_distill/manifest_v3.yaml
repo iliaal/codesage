@@ -1,0 +1,307 @@
+# Pinned 56-repository, 8-language public manifest for Step 3 embedder
+# distillation and repo-disjoint evaluation:
+#   - 32 train (4/lang: 16 Step 2 repos + 16 larger multi-module repos)
+#   -  8 dev   (1/lang: standing Step 2 dev split)
+#   -  8 holdout    (1/lang: Step 2 holdout, consumed; retained to enforce disjointness)
+#   -  8 holdout_v2 (1/lang: brand-new sealed holdout for Step 3)
+# Java is excluded by preference. Every repository is permissively licensed
+# and disjoint from all 63 Semble repositories and all standing CodeSage corpora.
+version: 4
+created_at: "2026-12-13"
+
+repositories:
+  # --- C ---
+  - slug: libevent/libevent
+    language: c
+    split: holdout
+    commit: d7e23b675629eab2fa8d3caa330c088209fee6f9
+    license: BSD-3-Clause
+  - slug: h2o/h2o
+    language: c
+    split: holdout_v2
+    commit: 52a347613224200d184b8272815bc5fa8cdd5878
+    license: MIT
+  - slug: jqlang/jq
+    language: c
+    split: dev
+    commit: 0ae0618cff9e563f53e8f8da7e8a0faddd82e2bf
+    license: MIT
+  - slug: meta/zstd
+    language: c
+    split: train
+    commit: 2a704a1c0f13a427081651d3e0e1380adbab3999
+    license: BSD-3-Clause
+  - slug: phpredis/phpredis
+    language: c
+    split: train
+    commit: 4b2f460a81916fcca2323c10296f73eaff7e90e3
+    license: PHP-3.01
+  - slug: nginx/nginx
+    language: c
+    split: train
+    commit: 8da8aff9182886683c47e312b8c90670508cf4a7
+    license: BSD-2-Clause
+  - slug: valkey-io/valkey
+    language: c
+    split: train
+    commit: b72ba78bf2a949655531e973d587b07e94a77969
+    license: BSD-3-Clause
+
+  # --- C++ ---
+  - slug: google/re2
+    language: cpp
+    split: holdout
+    commit: f8d59480c652c6ced3de7de5a54f43769c6feb1a
+    license: BSD-3-Clause
+  - slug: simdjson/simdjson
+    language: cpp
+    split: holdout_v2
+    commit: 0fd234a586ab04fd64b4e3e275503268df5dd194
+    license: Apache-2.0
+  - slug: google/leveldb
+    language: cpp
+    split: dev
+    commit: 29465588d3dfdc80fba5e198037582b8fdb5dd60
+    license: BSD-3-Clause
+  - slug: swoole/swoole-src
+    language: cpp
+    split: train
+    commit: ef7fa2eee38864a538384cc57f87b745e1c2d088
+    license: Apache-2.0
+  - slug: google/flatbuffers
+    language: cpp
+    split: train
+    commit: 89d2520b01ba87053b4bf37a76bcc8b4f4c132a9
+    license: Apache-2.0
+  - slug: facebook/folly
+    language: cpp
+    split: train
+    commit: 9f460f456a7854bf36542845a63448ddd470b64c
+    license: Apache-2.0
+  - slug: apache/brpc
+    language: cpp
+    split: train
+    commit: eb8265988d6cdac0946af64732d59ae22a9d10ea
+    license: Apache-2.0
+
+  # --- Go ---
+  - slug: labstack/echo
+    language: go
+    split: holdout
+    commit: fc23d5b14141bdf68406a824651139ef8875cecb
+    license: MIT
+  - slug: traefik/traefik
+    language: go
+    split: holdout_v2
+    commit: 6b49c6ccf77487cdbf05b3ff225d0b0721797d50
+    license: MIT
+  - slug: spf13/viper
+    language: go
+    split: dev
+    commit: 528f7416c4b56a4948673984b190bf8713f0c3c4
+    license: MIT
+  - slug: gofiber/fiber
+    language: go
+    split: train
+    commit: 937950a26cdf05669fee8eb4e87d7d8c40de4728
+    license: MIT
+  - slug: caddyserver/caddy
+    language: go
+    split: train
+    commit: 23ef0d17ecbf79da414e48e2918886d4d1356d34
+    license: Apache-2.0
+  - slug: etcd-io/etcd
+    language: go
+    split: train
+    commit: 175b34a94ac1af47ca00c2bdac1f81a7bc120b98
+    license: Apache-2.0
+  - slug: nats-io/nats-server
+    language: go
+    split: train
+    commit: 1d46c4915de5fbed38993454baa9f0d9e9cca09d
+    license: Apache-2.0
+
+  # --- JavaScript ---
+  - slug: fastify/fastify
+    language: javascript
+    split: holdout
+    commit: 979444f67fc5fc206d9c738e2ab6a3c65c36d56a
+    license: MIT
+  - slug: Automattic/mongoose
+    language: javascript
+    split: holdout_v2
+    commit: 3d0896e3710e343f8abcf7642ceb2195a2d97d04
+    license: MIT
+  - slug: mochajs/mocha
+    language: javascript
+    split: dev
+    commit: 7ba3304e7cacc9e34ee28e820fc3c9184c630d4f
+    license: MIT
+  - slug: nodejs/undici
+    language: javascript
+    split: train
+    commit: 64f00d62816b1a5fa4c831d62317124b3a1da982
+    license: MIT
+  - slug: eslint/eslint
+    language: javascript
+    split: train
+    commit: 85e7286c7d20d2d0f04ea675ee69414259d70c90
+    license: MIT
+  - slug: prettier/prettier
+    language: javascript
+    split: train
+    commit: 7af1bf8f94b0de912faa3c0962f9e3d29f78f409
+    license: MIT
+  - slug: babel/babel
+    language: javascript
+    split: train
+    commit: 0a7b664f08609c46e75481d01907acc10a2b4cb3
+    license: MIT
+
+  # --- PHP ---
+  - slug: nikic/PHP-Parser
+    language: php
+    split: holdout
+    commit: 377f3b96a04cfd9fc0a787daf34be7eddda0fdc0
+    license: BSD-3-Clause
+  - slug: codeigniter4/CodeIgniter4
+    language: php
+    split: holdout_v2
+    commit: 4760f7762cecce1b66d9d9a30389291a91f3f47f
+    license: MIT
+  - slug: ramsey/uuid
+    language: php
+    split: dev
+    commit: 7a16331da5bbcade32198a18b25f937f2cf3c4b1
+    license: MIT
+  - slug: doctrine/dbal
+    language: php
+    split: train
+    commit: 4d4b832fb6ce8afb18c90dc83aa36072e5570611
+    license: MIT
+  - slug: symfony/http-foundation
+    language: php
+    split: train
+    commit: 9cc430be66ffc75b8adea82c5bc4f83ce3e34b45
+    license: MIT
+  - slug: filamentphp/filament
+    language: php
+    split: train
+    commit: 519b34745be3e013f4a78b2c5d15bd432300eb96
+    license: MIT
+  - slug: cakephp/cakephp
+    language: php
+    split: train
+    commit: c4acc72473f6725feab5bdafe2d6175c9065d8e7
+    license: MIT
+
+  # --- Python ---
+  - slug: urllib3/urllib3
+    language: python
+    split: holdout
+    commit: 90afd7d87cb348c16094cc24493971324be928a0
+    license: MIT
+  - slug: sanic-org/sanic
+    language: python
+    split: holdout_v2
+    commit: 5ffc7b3710838eaf016d2f9612a86a08626915e5
+    license: MIT
+  - slug: tornadoweb/tornado
+    language: python
+    split: dev
+    commit: 3e051be75c64f2cb4610d9cb20a06f10609a3446
+    license: Apache-2.0
+  - slug: Textualize/rich
+    language: python
+    split: train
+    commit: 3a109ccdffe5b2d0e30684a304fbd388e99ce57b
+    license: MIT
+  - slug: pytest-dev/pytest
+    language: python
+    split: train
+    commit: 31c93e405dc606df16555c12e75f86052e58a2ec
+    license: MIT
+  - slug: sqlalchemy/sqlalchemy
+    language: python
+    split: train
+    commit: 9a038afe71595aa9904de946baec8d10ff50a0a6
+    license: MIT
+  - slug: scrapy/scrapy
+    language: python
+    split: train
+    commit: d890731bd74d2da560df5d1e77e7004400fc1e82
+    license: BSD-3-Clause
+
+  # --- Rust ---
+  - slug: seanmonstar/reqwest
+    language: rust
+    split: holdout
+    commit: 2d987b7920fd2b1bb8bc2e03888a8d5614e476e8
+    license: Apache-2.0
+  - slug: nushell/nushell
+    language: rust
+    split: holdout_v2
+    commit: 12e9c225bbba03a9f0f98db72a029bc50b610afd
+    license: MIT
+  - slug: hyperium/hyper
+    language: rust
+    split: dev
+    commit: fca57ce2fd06196bdae7d9911ac058cd9f9f3599
+    license: MIT
+  - slug: clap-rs/clap
+    language: rust
+    split: train
+    commit: 275db34ea9ac56b0f07bba784ab77a535bb492cc
+    license: Apache-2.0
+  - slug: tokio-rs/tracing
+    language: rust
+    split: train
+    commit: 501518429e224776e5b1d93f00f857d2ffd581a4
+    license: MIT
+  - slug: astral-sh/ruff
+    language: rust
+    split: train
+    commit: 4d7145bf00500f7bdb8349464d2b60976dfeadbc
+    license: MIT
+  - slug: qdrant/qdrant
+    language: rust
+    split: train
+    commit: 9195906acdca6701c8cff9e348e3779ba7be4a9e
+    license: Apache-2.0
+
+  # --- TypeScript ---
+  - slug: honojs/hono
+    language: typescript
+    split: holdout
+    commit: f6e5ce1473781ffa1fa245c78c4767a78988515c
+    license: MIT
+  - slug: remix-run/react-router
+    language: typescript
+    split: holdout_v2
+    commit: 954972db6b9c329b705e49d0f178470383a45cdf
+    license: MIT
+  - slug: elysiajs/elysia
+    language: typescript
+    split: dev
+    commit: e212071ad4197cadcb9d95027ba8b9d1dea9dd20
+    license: MIT
+  - slug: kysely-org/kysely
+    language: typescript
+    split: train
+    commit: 5ebdf0558cbbb94466d3362c72e2d2e38678b186
+    license: MIT
+  - slug: vitejs/vite
+    language: typescript
+    split: train
+    commit: b021d811b97b565993924d8711a1162926ad4d52
+    license: MIT
+  - slug: prisma/prisma
+    language: typescript
+    split: train
+    commit: b157b8791eaa4e47522a6b47451fbdd5284cfe61
+    license: Apache-2.0
+  - slug: sveltejs/svelte
+    language: typescript
+    split: train
+    commit: 1850784b291ccca1dd7b45c17c3fb433477e5ed8
+    license: MIT

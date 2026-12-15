@@ -1,7 +1,7 @@
 # Code Embedder Optimization & Distillation Plan (Step 3)
 
 Date: 2026-12-13
-Status: Proposed (ready for Phase 0 zero-shot bakeoff)
+Status: Completed (2026-12-15, shipped `IA0x00/codesage-embed-jina-v2-12l`)
 
 ## Objective
 
@@ -60,3 +60,12 @@ Evaluated with `bench/compare-runs.py --cluster-key repo --gate` on a **brand-ne
 - Uploading new training datasets or candidate embedder checkpoints to Hugging Face.
 - Running Colab GPU jobs (estimated 300-700 CU total out of 7,475 remaining monthly CU).
 - Publishing a new public embedder repository and changing CodeSage's default `[embedding].model` or `should_augment` behavior (note: changing the default embedder triggers a one-time semantic re-embed on projects that opt in, while model-specific `chunks_{model}_{dim}` tables keep old indexes intact).
+
+## Outcome (2026-12-15)
+
+- Selected `jinaai/jina-embeddings-v2-base-code` after Phase 0 zero-shot bakeoff and trained both 12-layer and strided 6-layer students with joint Matryoshka (`[768, 512, 384, 256]`) dual-teacher distillation (`Qwen/Qwen3-Embedding-8B` + `Qwen/Qwen3-Reranker-4B`) over 15,205 query groups (243,265 candidates) across 32 public repositories in 8 languages (`bench/embedder_distill/`).
+- Published `IA0x00/codesage-embed-jina-v2-12l` (Apache-2.0, revision `80ac3e6b38fa61adf9114154839e358295f995d3`, fp32 + fused CUDA fp16 ONNX, FP32 parity `1.71e-07`, FP16 min cosine `0.999998`) and switched `codesage init` to it while keeping `jinaai/jina-embeddings-v2-base-code` allowlisted and pinned.
+- Public end-to-end results paired with `IA0x00/codesage-reranker-minilm-l6-header` (existing search defaults unchanged):
+  - Dev (8 repos, 160 queries): `recall@10` `0.8115 -> 0.8208` (`+0.0093`), `MRR` `0.6220 -> 0.6078` (`-0.0142`), standalone dense `pool@50` `0.8552 -> 0.9104` (`+0.0552`).
+  - Sealed Holdout v2 (8 brand-new repos with zero org overlap, 160 queries): `recall@10` `0.7510 -> 0.7740` (`+0.0229`, 95% repo-cluster CI `[-0.0219, +0.0688]`), `MRR` `0.5334 -> 0.5461` (`+0.0127`), `NDCG@10` `0.5651 -> 0.5790` (`+0.0139`), `miss rate` `0.2062 -> 0.1750` (`-0.0312`), RTX 4080 indexing `60,854` chunks in `161.9 s` (`375.9 chunks/s`).
+- Secondary variants (`12l-384d` and `6l-768d`) were not shipped: `12l-384d` trailed `12l-768d` on quality, and `6l-768d` ran ~1.9x faster but regressed Dev (`-0.0115` recall@10, `-0.0373` MRR) and large C retrieval.
