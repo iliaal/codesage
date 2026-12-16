@@ -7,6 +7,7 @@
 ### Changed
 
 - `codesage init` defaults `[embedding].model` to `IA0x00/codesage-embed-jina-v2-12l`; existing projects using `jinaai/jina-embeddings-v2-base-code` remain supported.
+- `codesage map` and the feature pass of `codesage index` compile the Go feature mapper's regexes once instead of on each call: on hugo (966 `.go` files) the feature map took 421 ms instead of 1,239 ms (-66% time, median of 41 runs), Linux x86-64 (Intel Xeon @ 2.30GHz). Mapped features are unchanged.
 - Use AWS-LC for TLS on model downloads, matching the provider in `ureq` 3.6.0. Rustls 0.23.48 deprecated `ring::default_provider()`.
 
 ## [0.58.0] - 2026-12-13
