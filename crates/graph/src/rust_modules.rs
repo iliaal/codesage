@@ -1089,6 +1089,27 @@ pub(crate) mod tests {
         let mut files: Vec<_> = kept.files.keys().map(|(_, file)| file.as_str()).collect();
         files.sort();
         assert_eq!((files, kept.bytes), (vec!["x.rs", "y.rs"], 20));
+        // alias_references passes this limit: up to 16 MiB of sources kept.
+        assert_eq!(ALIAS_SOURCE_BYTES, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn alias_sources_keep_each_root_apart() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("x.rs"), "fn first() {}\n").unwrap();
+        std::fs::write(second.path().join("x.rs"), "fn second() {}\n").unwrap();
+        let modules = RustModules::default();
+        let read = |root: &std::path::Path| {
+            modules
+                .alias_source(root, "x.rs", ALIAS_SOURCE_BYTES)
+                .map(|bytes| bytes.to_vec())
+        };
+        for _ in 0..2 {
+            assert_eq!(read(first.path()), Some(b"fn first() {}\n".to_vec()));
+            assert_eq!(read(second.path()), Some(b"fn second() {}\n".to_vec()));
+        }
+        assert_eq!(modules.alias_sources.lock().unwrap().files.len(), 2);
     }
 
     #[test]
