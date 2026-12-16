@@ -11,6 +11,7 @@
 - Lookups that follow Rust `use … as` renames read each importing file once per request (up to 16 MiB kept) instead of once per name. `overview` went from 697 to 596 ms median on serde (-14.4% time) and from 1,240 to 1,080 ms on clap (-12.9% time); peak RSS +2.6 MB at most. Output is unchanged unless a Rust file is edited during the request.
 - Use AWS-LC for TLS on model downloads, matching the provider in `ureq` 3.6.0. Rustls 0.23.48 deprecated `ring::default_provider()`.
 - `codesage map` and `codesage index` reuse their validity check of each `.gitignore`, `.ignore` and `info/exclude` file while its bytes are unchanged instead of recompiling it for every walk: on php-src (2,514 files) `codesage map` took 3,494 ms instead of 3,948 ms (-11.5%, median of 40 runs), Linux x86-64 (Intel Xeon @ 2.30GHz). Mapped features are unchanged.
+- `overview` and `session-start` read each caller file's symbols once per risk ranking (up to 32 MiB kept) instead of in every impact walk that reaches it: `overview` took 855 ms instead of 1,305 ms on caddy (-34.5% time) and 303 instead of 410 ms on express (-26.2%), medians of 11 runs, Linux x86-64; peak RSS +8.7 MB at most. Output is unchanged unless the index is rewritten mid-request.
 
 ## [0.58.0] - 2026-12-13
 
