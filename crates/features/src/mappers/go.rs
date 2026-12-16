@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::LazyLock;
 
 use anyhow::Result;
 use codesage_protocol::{FeatureKind, Language};
@@ -76,13 +77,34 @@ impl FeatureMapper for GoMapper {
     }
 }
 
+// Compiled once rather than on each call.
+static MODULE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*module\s+(\S+)").expect("static regex"));
+static PACKAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)").expect("static regex")
+});
+static GENERATED_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\.pb\.go$|_gen\.go$|_generated\.go$|\.sql\.go$|_sqlc\.go$").expect("static regex")
+});
+static GENERATED_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)Code generated .* DO NOT EDIT\.|DO NOT EDIT: generated").expect("static regex")
+});
+static IMPORT_SINGLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^\s*import\s+(?:[._A-Za-z][A-Za-z0-9_.]*\s+)?"([^"]+)""#)
+        .expect("static regex")
+});
+static IMPORT_BLOCK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)import\s*\(([^)]*)\)").expect("static regex"));
+static QUOTED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""([^"]+)""#).expect("static regex"));
+
 fn read_module_path(ctx: &MapperContext, go_mod: &Path) -> Option<String> {
     if !ctx.allowed("go.mod") {
         return None;
     }
     let raw = ctx.read_source_file(go_mod)?;
-    let re = Regex::new(r"(?m)^\s*module\s+(\S+)").ok()?;
-    re.captures(&raw)
+    MODULE_RE
+        .captures(&raw)
         .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
 }
 
@@ -144,7 +166,6 @@ fn is_skipped_go_dir(root: &Path, dir_rel: &str) -> bool {
 }
 
 fn read_go_package_name(ctx: &MapperContext, dir_rel: &str) -> Option<String> {
-    let pkg_re = Regex::new(r"(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)").ok()?;
     // Mixed-package directories use the first visible file's clause.
     for rel in ctx.list_dir_files(&ctx.root.join(dir_rel), |name| {
         name.ends_with(".go") && !name.ends_with("_test.go")
@@ -160,7 +181,7 @@ fn read_go_package_name(ctx: &MapperContext, dir_rel: &str) -> Option<String> {
         let Some(raw) = ctx.read_source_file(&path) else {
             continue;
         };
-        if let Some(cap) = pkg_re.captures(&raw)
+        if let Some(cap) = PACKAGE_RE.captures(&raw)
             && let Some(m) = cap.get(1)
         {
             return Some(m.as_str().to_string());
@@ -194,9 +215,7 @@ fn collect_package_files(ctx: &MapperContext, dir_rel: &str) -> Result<GoPackage
 }
 
 fn is_generated_go_file(ctx: &MapperContext, abs: &Path, file_name: &str) -> bool {
-    let suffix_re = Regex::new(r"\.pb\.go$|_gen\.go$|_generated\.go$|\.sql\.go$|_sqlc\.go$")
-        .expect("static regex");
-    if suffix_re.is_match(file_name) {
+    if GENERATED_SUFFIX_RE.is_match(file_name) {
         return true;
     }
     // Generated files can be huge; read only the header and discard an incomplete
@@ -230,9 +249,7 @@ fn is_generated_go_file(ctx: &MapperContext, abs: &Path, file_name: &str) -> boo
             }
         }
     };
-    let header_re = Regex::new(r"(?i)Code generated .* DO NOT EDIT\.|DO NOT EDIT: generated")
-        .expect("static regex");
-    header_re.is_match(head)
+    GENERATED_HEADER_RE.is_match(head)
 }
 
 const IMPORT_CONTEXT_CAP_DEFAULT: usize = 24;
@@ -292,22 +309,18 @@ fn collect_import_context(
 fn extract_go_imports(source: &str) -> Vec<String> {
     let mut imports: BTreeSet<String> = BTreeSet::new();
     // Single-line: `import "<path>"` and `import _ "<path>"`.
-    let single = Regex::new(r#"(?m)^\s*import\s+(?:[._A-Za-z][A-Za-z0-9_.]*\s+)?"([^"]+)""#)
-        .expect("static regex");
-    for cap in single.captures_iter(source) {
+    for cap in IMPORT_SINGLE_RE.captures_iter(source) {
         if let Some(m) = cap.get(1) {
             imports.insert(m.as_str().to_string());
         }
     }
     // Block form: `import ( "<path>"; "<other>" )`. Capture the block body
     // then extract every quoted path inside.
-    let block = Regex::new(r"(?s)import\s*\(([^)]*)\)").expect("static regex");
-    let inner = Regex::new(r#""([^"]+)""#).expect("static regex");
-    for cap in block.captures_iter(source) {
+    for cap in IMPORT_BLOCK_RE.captures_iter(source) {
         let Some(body) = cap.get(1) else {
             continue;
         };
-        for inner_cap in inner.captures_iter(body.as_str()) {
+        for inner_cap in QUOTED_RE.captures_iter(body.as_str()) {
             if let Some(m) = inner_cap.get(1) {
                 imports.insert(m.as_str().to_string());
             }
@@ -771,6 +784,35 @@ mod tests {
         assert!(
             imported.contains(&"internal/auth/auth.go"),
             "expected auth.go in import context, got {imported:?}"
+        );
+    }
+
+    #[test]
+    fn single_line_imports_attach_context_files() {
+        let dir = tempdir().unwrap();
+        write(dir.path(), "go.mod", "module example.com/acme\n");
+        write(dir.path(), "internal/auth/auth.go", "package auth\n");
+        write(dir.path(), "internal/db/db.go", "package db\n");
+        write(
+            dir.path(),
+            "cmd/server/main.go",
+            "package main\n\nimport \"example.com/acme/internal/auth\"\nimport _ \"example.com/acme/internal/db\"\n\nfunc main() {}\n",
+        );
+        let seeds = GoMapper.map(&MapperContext::for_root(dir.path())).unwrap();
+        let server = seeds
+            .iter()
+            .find(|s| s.source == "go-cmd")
+            .expect("server seed");
+        let imported: Vec<&str> = server
+            .context_files
+            .iter()
+            .filter(|f| f.reason.starts_with("imported package "))
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            imported,
+            ["internal/auth/auth.go", "internal/db/db.go"],
+            "single-line imports must attach context"
         );
     }
 
