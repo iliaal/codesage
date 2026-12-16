@@ -7,6 +7,7 @@
 ### Changed
 
 - `codesage init` defaults `[embedding].model` to `IA0x00/codesage-embed-jina-v2-12l`; existing projects using `jinaai/jina-embeddings-v2-base-code` remain supported.
+- Lookups that follow Rust `use … as` renames read each importing file once per request (up to 16 MiB kept) instead of once per name. `overview` went from 697 to 596 ms median on serde (-14.4% time) and from 1,240 to 1,080 ms on clap (-12.9% time); peak RSS +2.6 MB at most. Output is unchanged unless a Rust file is edited during the request.
 - Use AWS-LC for TLS on model downloads, matching the provider in `ureq` 3.6.0. Rustls 0.23.48 deprecated `ring::default_provider()`.
 
 ## [0.58.0] - 2026-12-13
