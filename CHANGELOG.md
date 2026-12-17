@@ -1,17 +1,18 @@
 ## [Unreleased]
 
+## [0.59.0] - 2026-12-17
+
 ### Added
 
-- Pin `IA0x00/codesage-embed-jina-v2-12l` (distilled 12-layer JinaBERT code embedder, fp32 plus fused fp16 CUDA ONNX graph) on the allowlist (`+0.0229` recall@10, `+0.0127` MRR, `-0.0312` miss rate on an 8-language 160-query sealed holdout paired with `IA0x00/codesage-reranker-minilm-l6-header`).
+- CodeSage supports `IA0x00/codesage-embed-jina-v2-12l`, a distilled 12-layer JinaBERT code embedder with fp32 and fused fp16 CUDA ONNX graphs. Paired with `IA0x00/codesage-reranker-minilm-l6-header` on a sealed holdout of 160 queries across 8 languages, it improved recall@10 by 0.0229 and MRR by 0.0127 and reduced the miss rate by 0.0312.
 
 ### Changed
 
-- `codesage map` and the feature pass of `codesage index` compile the Go feature mapper's regexes once instead of on each call: on hugo (966 `.go` files) the feature map took 421 ms instead of 1,239 ms (-66% time, median of 41 runs), Linux x86-64 (Intel Xeon @ 2.30GHz). Mapped features are unchanged.
-- `codesage init` defaults `[embedding].model` to `IA0x00/codesage-embed-jina-v2-12l`; existing projects using `jinaai/jina-embeddings-v2-base-code` remain supported.
-- Lookups that follow Rust `use … as` renames read each importing file once per request instead of once per name, while the file fits the remaining 16 MiB budget. `overview` went from 697 to 596 ms median on serde (-14.4% time) and from 1,240 to 1,080 ms on clap (-12.9% time); peak RSS +2.6 MB at most. Output is unchanged unless a Rust file is edited during the request.
-- Use AWS-LC for TLS on model downloads, matching the provider in `ureq` 3.6.0. Rustls 0.23.48 deprecated `ring::default_provider()`.
-- `codesage map` and `codesage index` reuse their validity check of each `.gitignore`, `.ignore` and `info/exclude` file while its bytes are unchanged instead of recompiling it for every walk: on php-src (2,514 files) `codesage map` took 3,494 ms instead of 3,948 ms (-11.5%, median of 40 runs), Linux x86-64 (Intel Xeon @ 2.30GHz). Mapped features are unchanged.
-- `overview` and `session-start` read each caller file's symbols once per risk ranking instead of in each impact walk, while its rows fit the remaining 32 MiB budget: `overview` took 855 ms instead of 1,305 ms on caddy (-34.5% time) and 303 instead of 410 ms on express (-26.2%), medians of 11 runs, Linux x86-64; peak RSS +8.7 MB at most. Output is unchanged unless the index is rewritten mid-request.
+- `codesage init` now sets `[embedding].model` to `IA0x00/codesage-embed-jina-v2-12l`. Existing projects can keep using `jinaai/jina-embeddings-v2-base-code`.
+- `codesage map` and the feature pass of `codesage index` run faster with unchanged results. Mapping Hugo (966 Go files) fell from 1,239 to 421 ms (66%, median of 41 runs). On php-src (2,514 files), `codesage map` fell from 3,948 to 3,494 ms (11.5%, median of 40 runs). Both benchmarks ran on Linux x86-64 with an Intel Xeon at 2.30 GHz.
+- For Rust projects with `use … as` aliases, `overview` took less time on serde (697 to 596 ms median, 14.4%) and clap (1,240 to 1,080 ms, 12.9%). Peak RSS rose by at most 2.6 MB. Each importing file is read once per request while it fits the remaining 16 MiB budget. Results are unchanged unless a Rust file changes during the request.
+- `overview` took 855 instead of 1,305 ms on caddy (34.5% less time) and 303 instead of 410 ms on express (26.2% less time), medians of 11 runs on Linux x86-64. Peak RSS rose by at most 8.7 MB. `overview` and `session-start` read each caller file’s symbols once per risk ranking while its rows fit the remaining 32 MiB budget. Results are unchanged unless the index changes during the request.
+- Model downloads now use AWS-LC for TLS.
 
 ## [0.58.0] - 2026-12-13
 
@@ -1660,5 +1661,7 @@ Initial public release.
 
 [0.57.1]: https://github.com/iliaal/codesage/releases/tag/v0.57.1
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.58.0...HEAD
 [0.58.0]: https://github.com/iliaal/codesage/releases/tag/v0.58.0
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.59.0...HEAD
+[0.59.0]: https://github.com/iliaal/codesage/releases/tag/v0.59.0
