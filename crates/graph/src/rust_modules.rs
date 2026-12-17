@@ -38,6 +38,17 @@ const MAX_ALIAS_DEPTH: usize = 3;
 /// Distinct alias names one lookup follows across files.
 const MAX_ALIAS_NAMES: usize = 32;
 
+/// Source bytes [`RustModules::alias_references`] keeps for later lookups.
+const ALIAS_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Files [`RustModules::alias_references`] has read, keyed by project root
+/// and path. One request looks up many names whose importers overlap.
+#[derive(Default)]
+struct AliasSources {
+    files: HashMap<(std::path::PathBuf, String), Arc<Vec<u8>>>,
+    bytes: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct RustModules {
     modules: HashMap<String, Vec<Module>>,
@@ -48,6 +59,7 @@ pub(crate) struct RustModules {
     external: Mutex<Option<external::ExternalCrates>>,
     candidates: Mutex<CandidateCache>,
     reexports: Mutex<HashMap<String, Arc<HashSet<String>>>>,
+    alias_sources: Mutex<AliasSources>,
 }
 
 /// [`RustModules::shadowed_reference_files`] for a request that holds no
@@ -663,7 +675,7 @@ impl RustModules {
         let mut seen: HashSet<_> = rows.iter().map(key).collect();
         let mut names = HashSet::from([name.to_string()]);
         let mut aliases = HashSet::new();
-        let mut sources: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+        let mut sources: HashMap<String, Option<Arc<Vec<u8>>>> = HashMap::new();
         let mut found = Vec::new();
         let mut level = vec![(name.to_string(), rows.to_vec())];
         for _ in 0..MAX_ALIAS_DEPTH {
@@ -676,13 +688,7 @@ impl RustModules {
                 }) {
                     codesage_protocol::work::checkpoint()?;
                     let source = sources.entry(row.from_file.clone()).or_insert_with(|| {
-                        codesage_parser::source::read_indexable_file(
-                            &root,
-                            std::path::Path::new(&row.from_file),
-                        )
-                        .ok()
-                        .flatten()
-                        .map(|source| source.bytes)
+                        self.alias_source(&root, &row.from_file, ALIAS_SOURCE_BYTES)
                     });
                     let Some((alias, public)) = source
                         .as_deref()
@@ -725,6 +731,42 @@ impl RustModules {
             level = next;
         }
         Ok(found)
+    }
+
+    /// `file`'s bytes under `root`, read once per request while the kept
+    /// bytes fit `limit`. A failed read is not kept, so a later lookup reads
+    /// again.
+    fn alias_source(
+        &self,
+        root: &std::path::Path,
+        file: &str,
+        limit: usize,
+    ) -> Option<Arc<Vec<u8>>> {
+        let key = (root.to_path_buf(), file.to_string());
+        if let Some(bytes) = self
+            .alias_sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .files
+            .get(&key)
+        {
+            return Some(Arc::clone(bytes));
+        }
+        let bytes = Arc::new(
+            codesage_parser::source::read_indexable_file(root, std::path::Path::new(file))
+                .ok()
+                .flatten()?
+                .bytes,
+        );
+        let mut kept = self
+            .alias_sources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.bytes + bytes.len() <= limit {
+            kept.bytes += bytes.len();
+            kept.files.insert(key, Arc::clone(&bytes));
+        }
+        Some(bytes)
     }
 }
 
@@ -965,6 +1007,109 @@ pub(crate) mod tests {
             assert_eq!(modules.candidates.lock().unwrap().entries, retained);
             assert!(!modules.capped());
         }
+    }
+
+    #[test]
+    fn alias_lookups_reuse_source_reads_and_match_fresh_lookups() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub mod a; pub mod b; pub mod c;",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/a.rs"),
+            "pub fn target() {}\npub fn other() {}\n",
+        )
+        .unwrap();
+        let caller = "use crate::a::target as renamed;\nuse crate::a::other as moved;\n\
+                      pub fn f() { renamed(); moved(); }\n";
+        std::fs::write(dir.path().join("src/b.rs"), caller).unwrap();
+        std::fs::write(
+            dir.path().join("src/c.rs"),
+            "use crate::a::target as again;\npub fn g() { again(); }\n",
+        )
+        .unwrap();
+        // Alias lookups read sources under the root of an on-disk index.
+        std::fs::create_dir(dir.path().join(".codesage")).unwrap();
+        let db = Database::open(&dir.path().join(".codesage/index.db")).unwrap();
+        crate::full_index(dir.path(), &db, &[], false).unwrap();
+        let lookup = |modules: &RustModules, name: &str| {
+            let rows = db.find_references(name, None).unwrap();
+            let mut found: Vec<_> = modules
+                .alias_references(&db, name, &rows)
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.from_file, row.line, row.to_name))
+                .collect();
+            found.sort();
+            found
+        };
+        let shared = RustModules::load(&db).unwrap();
+        for name in ["target", "other"] {
+            let fresh = lookup(&RustModules::load(&db).unwrap(), name);
+            assert!(!fresh.is_empty(), "{name}");
+            assert_eq!(lookup(&shared, name), fresh, "{name}");
+        }
+        let kept = shared.alias_sources.lock().unwrap();
+        let mut files: Vec<_> = kept.files.keys().map(|(_, file)| file.as_str()).collect();
+        files.sort();
+        assert_eq!(files, ["src/b.rs", "src/c.rs"]);
+        drop(kept);
+        // A later lookup in the same request reads the kept bytes, not the
+        // file as it now stands on disk.
+        let before = lookup(&shared, "target");
+        std::fs::write(
+            dir.path().join("src/b.rs"),
+            caller.replace(" as renamed", " as gone__"),
+        )
+        .unwrap();
+        assert_eq!(lookup(&shared, "target"), before);
+        assert_ne!(lookup(&RustModules::load(&db).unwrap(), "target"), before);
+    }
+
+    #[test]
+    fn alias_sources_keep_reads_only_within_the_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.rs"), "fn x() {}\n").unwrap();
+        std::fs::write(dir.path().join("y.rs"), "fn y() {}\n").unwrap();
+        std::fs::write(dir.path().join("z.rs"), "\n").unwrap();
+        let modules = RustModules::default();
+        let read = |file: &str| {
+            modules
+                .alias_source(dir.path(), file, 20)
+                .map(|bytes| bytes.len())
+        };
+        assert_eq!(read("x.rs"), Some(10));
+        assert_eq!(read("y.rs"), Some(10));
+        assert_eq!(read("z.rs"), Some(1));
+        assert_eq!(read("missing.rs"), None);
+        let kept = modules.alias_sources.lock().unwrap();
+        let mut files: Vec<_> = kept.files.keys().map(|(_, file)| file.as_str()).collect();
+        files.sort();
+        assert_eq!((files, kept.bytes), (vec!["x.rs", "y.rs"], 20));
+        // alias_references passes this limit: up to 16 MiB of sources kept.
+        assert_eq!(ALIAS_SOURCE_BYTES, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn alias_sources_keep_each_root_apart() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("x.rs"), "fn first() {}\n").unwrap();
+        std::fs::write(second.path().join("x.rs"), "fn second() {}\n").unwrap();
+        let modules = RustModules::default();
+        let read = |root: &std::path::Path| {
+            modules
+                .alias_source(root, "x.rs", ALIAS_SOURCE_BYTES)
+                .map(|bytes| bytes.to_vec())
+        };
+        for _ in 0..2 {
+            assert_eq!(read(first.path()), Some(b"fn first() {}\n".to_vec()));
+            assert_eq!(read(second.path()), Some(b"fn second() {}\n".to_vec()));
+        }
+        assert_eq!(modules.alias_sources.lock().unwrap().files.len(), 2);
     }
 
     #[test]

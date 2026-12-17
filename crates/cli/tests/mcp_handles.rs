@@ -196,7 +196,7 @@ fn fixture(root: &Path) {
     // Only the debug-only search test queries these synthetic vectors.
     let db = Database::open_for_model(
         &root.join(".codesage/index.db"),
-        "jinaai/jina-embeddings-v2-base-code",
+        codesage_embed::model::CODESAGE_EMBED_JINA_V2_12L_MODEL,
         4,
     )
     .unwrap();
@@ -454,7 +454,7 @@ fn semantic_search_detail_preserves_rows_and_full_source_recovery() {
     {
         let db = Database::open_for_model(
             &root.join(".codesage/index.db"),
-            "jinaai/jina-embeddings-v2-base-code",
+            codesage_embed::model::CODESAGE_EMBED_JINA_V2_12L_MODEL,
             4,
         )
         .unwrap();

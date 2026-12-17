@@ -1,10 +1,11 @@
 //! Shared helpers for per-language mappers: safe directory walks (realpath
 //! + escape detection), normalized path strings, and glob-style listing.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::Result;
 use codesage_parser::discover::git_info_exclude_path;
@@ -226,37 +227,109 @@ fn is_missing_path_error(err: &std::io::Error) -> bool {
     matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
-fn validate_ignore_file_readable_utf8(file: &Path) -> std::result::Result<bool, String> {
+/// Return the file's bytes when it is a readable UTF-8 regular file, `None`
+/// when it is absent or not a file.
+fn read_ignore_file_utf8(file: &Path) -> std::result::Result<Option<Vec<u8>>, String> {
     // Follow symlinks with `fs::metadata` to match `ignore 0.4.35`'s `gipath.exists()`.
     match fs::metadata(file) {
         Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Ok(false),
-        Err(err) if is_missing_path_error(&err) => return Ok(false),
+        Ok(_) => return Ok(None),
+        Err(err) if is_missing_path_error(&err) => return Ok(None),
         Err(err) => return Err(format!("cannot inspect `{}`: {err}", file.display())),
     }
     let bytes = match fs::read(file) {
         Ok(b) => b,
-        Err(err) if is_missing_path_error(&err) => return Ok(false),
+        Err(err) if is_missing_path_error(&err) => return Ok(None),
         Err(err) => return Err(format!("cannot read `{}`: {err}", file.display())),
     };
     if let Err(err) = std::str::from_utf8(&bytes) {
         return Err(format!("invalid UTF-8 in `{}`: {err}", file.display()));
     }
-    Ok(true)
+    Ok(Some(bytes))
 }
+
+type IgnoreValidationKey = (PathBuf, PathBuf);
+type IgnoreValidation = (Vec<u8>, std::result::Result<(), String>);
+
+/// Validation results for ignore files, keyed by matcher root and file path
+/// and reused only while the file's bytes are equal. Walks and listings
+/// revalidate the same ignore files many times per mapping run, and compiling
+/// a large `.gitignore` is most of that cost.
+static IGNORE_VALIDATIONS: Mutex<Option<HashMap<IgnoreValidationKey, IgnoreValidation>>> =
+    Mutex::new(None);
+const IGNORE_VALIDATIONS_CAP: usize = 1024;
 
 fn validate_ignore_file_readable_and_valid(
     dir: &Path,
     file: &Path,
 ) -> std::result::Result<(), String> {
-    if !validate_ignore_file_readable_utf8(file)? {
+    let Some(bytes) = read_ignore_file_utf8(file)? else {
         return Ok(());
-    }
+    };
+    validate_ignore_bytes(dir, file, bytes)
+}
+
+/// Compile `bytes`, the contents of `file`, line by line as
+/// `GitignoreBuilder::add` (ignore 0.4.35) does, without reading `file` again.
+/// The cached result must describe the bytes it is stored with, so a file
+/// replaced or removed after the read can't attach its error to them.
+fn compile_ignore_bytes(dir: &Path, file: &Path, bytes: &[u8]) -> std::result::Result<(), String> {
+    // `read_ignore_file_utf8` has already rejected invalid UTF-8.
+    let text = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
     let mut builder = GitignoreBuilder::new(dir);
-    if let Some(err) = builder.add(file) {
-        return Err(err.to_string());
+    let mut errs = Vec::new();
+    // `BufRead::lines` splits on `\n` and drops one `\r` before it.
+    for (i, raw) in text.split_inclusive('\n').enumerate() {
+        let line = raw
+            .strip_suffix('\n')
+            .map_or(raw, |l| l.strip_suffix('\r').unwrap_or(l));
+        // Match Git's handling of .gitignore files that begin with the Unicode BOM.
+        let line = if i == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
+        if let Err(err) = builder.add_line(Some(file.to_path_buf()), line) {
+            errs.push(ignore::Error::WithPath {
+                path: file.to_path_buf(),
+                err: Box::new(ignore::Error::WithLineNumber {
+                    line: (i + 1) as u64,
+                    err: Box::new(err),
+                }),
+            });
+        }
     }
-    builder.build().map(|_| ()).map_err(|err| err.to_string())
+    match errs.len() {
+        0 => builder.build().map(|_| ()).map_err(|err| err.to_string()),
+        1 => Err(errs.pop().unwrap().to_string()),
+        _ => Err(ignore::Error::Partial(errs).to_string()),
+    }
+}
+
+fn validate_ignore_bytes(
+    dir: &Path,
+    file: &Path,
+    bytes: Vec<u8>,
+) -> std::result::Result<(), String> {
+    let key = (dir.to_path_buf(), file.to_path_buf());
+    let cached = IGNORE_VALIDATIONS
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref()?.get(&key).cloned());
+    if let Some((cached_bytes, result)) = cached
+        && cached_bytes == bytes
+    {
+        return result;
+    }
+    let result = compile_ignore_bytes(dir, file, &bytes);
+    if let Ok(mut guard) = IGNORE_VALIDATIONS.lock() {
+        let cache = guard.get_or_insert_with(HashMap::new);
+        if cache.len() >= IGNORE_VALIDATIONS_CAP && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, (bytes, result.clone()));
+    }
+    result
 }
 
 fn check_ignore_files_readable(dir: &Path, errors: &mut Vec<String>) {
@@ -1534,6 +1607,104 @@ mod tests {
             !perm_walk.errors.is_empty(),
             "unreadable .gitignore must surface as a walk error"
         );
+    }
+
+    #[test]
+    fn ignore_file_validation_reuses_a_result_only_while_the_bytes_match() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let gi = root.join(".gitignore");
+
+        fs::write(&gi, "[z-a]\n").unwrap();
+        let malformed = validate_ignore_file_readable_and_valid(root, &gi);
+        assert!(malformed.is_err(), "malformed glob must fail validation");
+
+        fs::write(&gi, "target/\n").unwrap();
+        assert_eq!(
+            validate_ignore_file_readable_and_valid(root, &gi),
+            Ok(()),
+            "a fixed file must not reuse the malformed result"
+        );
+        assert_eq!(validate_ignore_file_readable_and_valid(root, &gi), Ok(()));
+
+        fs::write(&gi, b"target/\n\xff\n").unwrap();
+        let not_utf8 = validate_ignore_file_readable_and_valid(root, &gi).unwrap_err();
+        assert!(
+            not_utf8.contains("invalid UTF-8"),
+            "bytes are read before any cached result is reused: {not_utf8}"
+        );
+
+        fs::write(&gi, "[z-a]\n").unwrap();
+        assert_eq!(
+            validate_ignore_file_readable_and_valid(root, &gi),
+            malformed,
+            "returning to the malformed bytes must report the same error"
+        );
+
+        fs::remove_file(&gi).unwrap();
+        assert_eq!(validate_ignore_file_readable_and_valid(root, &gi), Ok(()));
+    }
+
+    #[test]
+    fn ignore_file_validation_parses_the_bytes_it_caches() {
+        let fresh_dir = tempdir().unwrap();
+        let fresh_gi = fresh_dir.path().join(".gitignore");
+        fs::write(&fresh_gi, "target/\n").unwrap();
+        let fresh = validate_ignore_file_readable_and_valid(fresh_dir.path(), &fresh_gi);
+        assert_eq!(fresh, Ok(()));
+
+        // A root with no cached entry: the file goes away after its bytes were
+        // read but before they are parsed.
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let gi = root.join(".gitignore");
+        fs::write(&gi, "target/\n").unwrap();
+        let bytes = read_ignore_file_utf8(&gi).unwrap().unwrap();
+        fs::remove_file(&gi).unwrap();
+        assert_eq!(
+            validate_ignore_bytes(root, &gi, bytes),
+            fresh,
+            "the result stored with these bytes must come from these bytes"
+        );
+
+        fs::write(&gi, "target/\n").unwrap();
+        assert_eq!(
+            validate_ignore_file_readable_and_valid(root, &gi),
+            fresh,
+            "restoring identical bytes must match a fresh validation"
+        );
+    }
+
+    #[test]
+    fn compiling_ignore_bytes_matches_gitignore_builder_add() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let gi = root.join(".gitignore");
+        let cases: [&[u8]; 9] = [
+            b"",
+            b"target/\n*.o\n",
+            b"\xef\xbb\xbf[z-a]\n",
+            b"ok\r\n[z-a]\r\nalso\r",
+            b"# [z-a]\n\n  \n[z-a]\nx\n{a,b\n",
+            b"[z-a]",
+            b"a\rb\n[\n",
+            b"!keep\n/abs\\ \n",
+            b"\n\xef\xbb\xbf[z-a]\n",
+        ];
+        for case in cases {
+            fs::write(&gi, case).unwrap();
+            let mut builder = GitignoreBuilder::new(root);
+            let expected = match builder.add(&gi) {
+                Some(err) => Err(err.to_string()),
+                None => builder.build().map(|_| ()).map_err(|err| err.to_string()),
+            };
+            assert_eq!(
+                compile_ignore_bytes(root, &gi, case),
+                expected,
+                "{:?}",
+                String::from_utf8_lossy(case)
+            );
+        }
     }
 
     #[test]

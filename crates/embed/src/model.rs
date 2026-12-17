@@ -2101,6 +2101,9 @@ pub fn ort_environment() -> Result<Environment> {
 /// Distilled MiniLM-L6 code reranker trained on `# <file_path>` and symbol headers.
 pub const CODESAGE_RERANKER_HEADER_MODEL: &str = "IA0x00/codesage-reranker-minilm-l6-header";
 
+/// Distilled 12-layer JinaBERT (ALiBi) code embedder trained with Qwen3 teachers.
+pub const CODESAGE_EMBED_JINA_V2_12L_MODEL: &str = "IA0x00/codesage-embed-jina-v2-12l";
+
 /// Repo-local model names are untrusted: require an allowlisted model and
 /// pinned hashes before native ONNX loading. Bypass requires both env eligibility
 /// and a canonical project root in the user-owned allowlist; see
@@ -2110,6 +2113,7 @@ const ALLOWED_MODELS: &[&str] = &[
     "cross-encoder/ms-marco-MiniLM-L6-v2",
     "IA0x00/codesage-reranker-minilm-l6-header",
     "jinaai/jina-embeddings-v2-base-code",
+    "IA0x00/codesage-embed-jina-v2-12l",
 ];
 
 /// Whether `model` was trained with `# <file_path>` and overlapping symbol
@@ -2165,6 +2169,12 @@ const MS_MARCO_DERIVED_REVISION: &str = "3a8dae18b7a92308d7d63b834f3bfa01bab02d3
 /// scores (`bench/reranker_distill/`).
 const CODESAGE_RERANKER_HEADER_REVISION: &str = "082d5bf9f19f85d182433d94b8cd469a40a12dfb";
 
+/// Commit of the distilled 12-layer JinaBERT code embedder (portable fp32
+/// pooled graph plus fused fp16 CUDA graph), trained from
+/// `jinaai/jina-embeddings-v2-base-code` with `Qwen/Qwen3-Embedding-8B` and
+/// `Qwen/Qwen3-Reranker-4B` teachers (`bench/embedder_distill/`).
+const CODESAGE_EMBED_JINA_V2_12L_REVISION: &str = "80ac3e6b38fa61adf9114154839e358295f995d3";
+
 const MODEL_PINS: &[ModelPin] = &[
     ModelPin {
         model: "sentence-transformers/all-MiniLM-L6-v2",
@@ -2219,6 +2229,19 @@ const MODEL_PINS: &[ModelPin] = &[
         // ALiBi has no learned positions. Real C code in php-src runs a median
         // of 611 tokens per 1500-byte chunk; data tables are dropped by the
         // chunker before they reach the cap.
+        max_seq_length: 1024,
+    },
+    ModelPin {
+        model: "IA0x00/codesage-embed-jina-v2-12l",
+        repo: "IA0x00/codesage-embed-jina-v2-12l",
+        revision: CODESAGE_EMBED_JINA_V2_12L_REVISION,
+        tokenizer_sha256: "b01c78a902aa4facb2f47f95449f48e2f7bbfea5d2472ee2f6ce92323c6f86e5",
+        onnx_sha256: "1848cc92c9c6391aa91ecc66a3fdd4661ce73305dbc92b50175fb95e6d9c2366",
+        onnx_data_sha256: None,
+        cuda_onnx: Some(GraphPin {
+            file: "onnx/model_cuda_fp16.onnx",
+            sha256: "93bc25c7a3584576e6f4e0b8d8d7e8d7400158dafe7a657b957979ad1a979535",
+        }),
         max_seq_length: 1024,
     },
 ];
@@ -6455,12 +6478,16 @@ pub(crate) mod tests {
         let minilm = "sentence-transformers/all-MiniLM-L6-v2";
         assert_eq!(load_repo(minilm, false), "IA0x00/all-MiniLM-L6-v2-codesage");
         assert_eq!(load_repo(minilm, true), minilm);
+        let jina_12l = CODESAGE_EMBED_JINA_V2_12L_MODEL;
+        assert_eq!(load_repo(jina_12l, false), jina_12l);
+        assert_eq!(load_repo(jina_12l, true), jina_12l);
     }
 
     #[test]
     fn cuda_devices_load_the_pinned_cuda_graph_and_others_the_portable_one() {
         for model in [
             "jinaai/jina-embeddings-v2-base-code",
+            "IA0x00/codesage-embed-jina-v2-12l",
             "sentence-transformers/all-MiniLM-L6-v2",
             "cross-encoder/ms-marco-MiniLM-L6-v2",
             "IA0x00/codesage-reranker-minilm-l6-header",
@@ -6500,11 +6527,14 @@ pub(crate) mod tests {
 
     #[test]
     fn only_alibi_jina_raises_the_sequence_cap() {
-        assert_eq!(max_seq_length("jinaai/jina-embeddings-v2-base-code"), 1024);
-        for model in ALLOWED_MODELS
-            .iter()
-            .filter(|m| **m != "jinaai/jina-embeddings-v2-base-code")
-        {
+        let jina_models = [
+            "jinaai/jina-embeddings-v2-base-code",
+            CODESAGE_EMBED_JINA_V2_12L_MODEL,
+        ];
+        for model in jina_models {
+            assert_eq!(max_seq_length(model), 1024, "{model}");
+        }
+        for model in ALLOWED_MODELS.iter().filter(|m| !jina_models.contains(m)) {
             assert_eq!(max_seq_length(model), MAX_SEQ_LENGTH, "{model}");
         }
         assert_eq!(max_seq_length("test/unpinned"), MAX_SEQ_LENGTH);

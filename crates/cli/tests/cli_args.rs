@@ -40,6 +40,32 @@ fn non_utf8_project_arg_does_not_panic_at_startup() {
 }
 
 #[test]
+fn init_writes_default_distilled_models() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_codesage"))
+        .arg("init")
+        .current_dir(dir.path())
+        .output()
+        .expect("spawn codesage init");
+
+    assert!(
+        out.status.success(),
+        "codesage init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let config = fs::read_to_string(dir.path().join(".codesage/config.toml")).unwrap();
+    assert!(
+        config.contains("model = \"IA0x00/codesage-embed-jina-v2-12l\""),
+        "expected distilled embedder default in config:\n{config}"
+    );
+    assert!(
+        config.contains("reranker = \"IA0x00/codesage-reranker-minilm-l6-header\""),
+        "expected distilled header reranker default in config:\n{config}"
+    );
+}
+
+#[test]
 fn init_rejects_file_named_codesage_dir() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(".codesage"), "not a directory\n").unwrap();

@@ -1,8 +1,17 @@
 ## [Unreleased]
 
+### Added
+
+- Pin `IA0x00/codesage-embed-jina-v2-12l` (distilled 12-layer JinaBERT code embedder, fp32 plus fused fp16 CUDA ONNX graph) on the allowlist (`+0.0229` recall@10, `+0.0127` MRR, `-0.0312` miss rate on an 8-language 160-query sealed holdout paired with `IA0x00/codesage-reranker-minilm-l6-header`).
+
 ### Changed
 
+- `codesage map` and the feature pass of `codesage index` compile the Go feature mapper's regexes once instead of on each call: on hugo (966 `.go` files) the feature map took 421 ms instead of 1,239 ms (-66% time, median of 41 runs), Linux x86-64 (Intel Xeon @ 2.30GHz). Mapped features are unchanged.
+- `codesage init` defaults `[embedding].model` to `IA0x00/codesage-embed-jina-v2-12l`; existing projects using `jinaai/jina-embeddings-v2-base-code` remain supported.
+- Lookups that follow Rust `use … as` renames read each importing file once per request instead of once per name, while the file fits the remaining 16 MiB budget. `overview` went from 697 to 596 ms median on serde (-14.4% time) and from 1,240 to 1,080 ms on clap (-12.9% time); peak RSS +2.6 MB at most. Output is unchanged unless a Rust file is edited during the request.
 - Use AWS-LC for TLS on model downloads, matching the provider in `ureq` 3.6.0. Rustls 0.23.48 deprecated `ring::default_provider()`.
+- `codesage map` and `codesage index` reuse their validity check of each `.gitignore`, `.ignore` and `info/exclude` file while its bytes are unchanged instead of recompiling it for every walk: on php-src (2,514 files) `codesage map` took 3,494 ms instead of 3,948 ms (-11.5%, median of 40 runs), Linux x86-64 (Intel Xeon @ 2.30GHz). Mapped features are unchanged.
+- `overview` and `session-start` read each caller file's symbols once per risk ranking instead of in each impact walk, while its rows fit the remaining 32 MiB budget: `overview` took 855 ms instead of 1,305 ms on caddy (-34.5% time) and 303 instead of 410 ms on express (-26.2%), medians of 11 runs, Linux x86-64; peak RSS +8.7 MB at most. Output is unchanged unless the index is rewritten mid-request.
 
 ## [0.58.0] - 2026-12-13
 
