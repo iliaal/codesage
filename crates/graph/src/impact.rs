@@ -149,6 +149,7 @@ pub(crate) struct WalkCache {
     /// resolve once.
     last_reference_candidates: Option<((String, String, ReferenceKind), Vec<Symbol>)>,
     symbols_named: SymbolsNamed,
+    caller_symbols: CallerSymbols,
     #[cfg(test)]
     hits: usize,
     /// Reference rows the walk's level loop examined.
@@ -988,6 +989,50 @@ impl SymbolsNamed {
     }
 }
 
+/// Request-local `symbols_for_files` rows per caller file. Each walk of a
+/// batch hydrates the symbols of the files its callers sit in, and walks from
+/// neighbouring targets reach the same caller files, so each file's rows are
+/// read once. A file whose rows do not fit is read again on each lookup.
+#[derive(Default)]
+struct CallerSymbols {
+    memo: BudgetedMemo<String, Vec<Symbol>, CALLER_SYMBOL_BYTES>,
+    /// Files read from the database.
+    #[cfg(test)]
+    loads: usize,
+}
+
+const CALLER_SYMBOL_BYTES: usize = 32 * 1024 * 1024;
+
+impl CallerSymbols {
+    fn get(
+        &mut self,
+        db: &Database,
+        files: &[String],
+    ) -> Result<HashMap<String, Arc<Vec<Symbol>>>> {
+        let mut out = HashMap::with_capacity(files.len());
+        let mut missing = Vec::new();
+        for file in files {
+            match self.memo.rows.get(file) {
+                Some(rows) => {
+                    out.insert(file.clone(), Arc::clone(rows));
+                }
+                None => missing.push(file.clone()),
+            }
+        }
+        #[cfg(test)]
+        {
+            self.loads += missing.len();
+        }
+        for (file, rows) in db.symbols_for_files(&missing)? {
+            let rows = Arc::new(rows);
+            let bytes = codesage_protocol::symbols_heap_bytes(&rows).saturating_add(file.len());
+            self.memo.admit(file.clone(), &rows, bytes);
+            out.insert(file, rows);
+        }
+        Ok(out)
+    }
+}
+
 /// Python reference row `(file, kind, spelling, line, col)` to the definitions
 /// its recorded binding resolves to. Raw reference rows are read by tail
 /// name, so every same-named definition re-resolves the same rows.
@@ -1464,7 +1509,11 @@ pub(crate) fn impact_analysis_walk_shared(
             frontier_capped = true;
             break;
         }
-        let syms_by_file = db.symbols_for_files(&distinct_files)?;
+        let syms_by_file = cache
+            .as_deref_mut()
+            .expect("walk cache initialized")
+            .caller_symbols
+            .get(db, &distinct_files)?;
 
         let mut next_frontier: Vec<Symbol> = Vec::new();
         for (from_file, from_symbol, line, col) in &pending_callers {
@@ -1484,7 +1533,7 @@ pub(crate) fn impact_analysis_walk_shared(
             // Fallback for references with no recorded enclosing symbol: the
             // innermost symbol whose range contains the reference position.
             let mut best: Option<&Symbol> = None;
-            for s in syms {
+            for s in syms.iter() {
                 codesage_protocol::work::checkpoint()?;
                 if symbol_contains_position(s, *line, *col) {
                     let start = (s.line_start, s.col_start);
@@ -3031,6 +3080,74 @@ mod tests {
                 .unwrap();
         assert_same_walk(&plain, &uncached);
         assert!(full_cache.references.is_empty());
+    }
+
+    #[test]
+    fn caller_symbols_are_read_once_per_file_across_walks() {
+        let (_dir, db) = setup_project_with_uneven_costs();
+        let request = ImpactRequest {
+            target: ImpactTarget::File {
+                path: "Repository.php".into(),
+            },
+            depth: 2,
+            source_only: false,
+        };
+        let mut cache = WalkCache::default();
+        let first =
+            impact_analysis_walk_shared(&db, &request, MAX_FRONTIER, None, Some(&mut cache), false)
+                .unwrap();
+        let loads = cache.caller_symbols.loads;
+        assert!(loads > 0, "the walk must hydrate caller files");
+        assert_eq!(cache.caller_symbols.memo.rows.len(), loads);
+        for (file, rows) in &cache.caller_symbols.memo.rows {
+            let fresh = db.symbols_for_files(std::slice::from_ref(file)).unwrap();
+            assert_eq!(rows.as_slice(), fresh[file].as_slice());
+        }
+        let second =
+            impact_analysis_walk_shared(&db, &request, MAX_FRONTIER, None, Some(&mut cache), false)
+                .unwrap();
+        assert_same_walk(&first, &second);
+        assert_same_walk(
+            &first,
+            &impact_analysis_walk_budgeted(&db, &request, MAX_FRONTIER, None).unwrap(),
+        );
+        assert_eq!(cache.caller_symbols.loads, loads);
+    }
+
+    #[test]
+    fn caller_symbols_keep_only_rows_that_fit_their_byte_budget() {
+        assert_eq!(CALLER_SYMBOL_BYTES, 32 * 1024 * 1024);
+        let (db, _) = setup_resolution_project();
+        let files = ["base.ts".to_string()];
+        let fresh = db.symbols_for_files(&files).unwrap();
+        assert_eq!(fresh["base.ts"].len(), 1);
+        let need = codesage_protocol::symbols_heap_bytes(&fresh["base.ts"]) + "base.ts".len();
+        for (spare, kept) in [(need, true), (need - 1, false)] {
+            let mut symbols = CallerSymbols::default();
+            symbols.memo.bytes = CALLER_SYMBOL_BYTES - spare;
+            for round in 1..=2 {
+                let rows = symbols.get(&db, &files).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows["base.ts"].as_slice(), fresh["base.ts"].as_slice());
+                let loads = if kept { 1 } else { round };
+                assert_eq!(symbols.loads, loads, "kept={kept} round={round}");
+            }
+            let used = CALLER_SYMBOL_BYTES - if kept { 0 } else { spare };
+            assert_eq!(symbols.memo.bytes, used);
+            assert_eq!(symbols.memo.rows.contains_key("base.ts"), kept);
+        }
+        // Kept rows outlive an index rewrite within the same request.
+        let mut symbols = CallerSymbols::default();
+        symbols.get(&db, &files).unwrap();
+        db.execute_raw_for_tests("DELETE FROM symbols WHERE file_id = 1;")
+            .unwrap();
+        assert!(db.symbols_for_files(&files).unwrap()["base.ts"].is_empty());
+        let rows = symbols.get(&db, &files).unwrap();
+        assert_eq!(rows["base.ts"].as_slice(), fresh["base.ts"].as_slice());
+        let mut symbols = CallerSymbols::default();
+        let rows = symbols.get(&db, &["orphan.ts".to_string()]).unwrap();
+        assert!(rows["orphan.ts"].is_empty());
+        assert_eq!(symbols.memo.bytes, "orphan.ts".len());
     }
 
     #[test]
