@@ -1133,11 +1133,7 @@ fn scan_route_region(
 /// Map PHP import short names and aliases to FQCNs for controller matching.
 fn parse_php_use_imports(source: &str) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
-    let re = Regex::new(
-        r"(?m)^\s*use\s+([A-Za-z_\\][A-Za-z0-9_\\]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*;",
-    )
-    .expect("use regex must compile");
-    for cap in re.captures_iter(source) {
+    for cap in php_use_import_re().captures_iter(source) {
         let Some(fqcn) = cap
             .get(1)
             .map(|m| m.as_str().trim_start_matches('\\').to_string())
@@ -1179,10 +1175,44 @@ fn resolve_imported_class(
     )
 }
 
+// These run once per route file, route or group registration, or controller
+// file, so each regex is compiled once rather than on every call.
+fn fluent_prefix_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"\bprefix\s*\(\s*['"]([^'"]*)['"]\s*\)"#).expect("prefix regex must compile")
+    })
+}
+
+fn php_use_import_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^\s*use\s+([A-Za-z_\\][A-Za-z0-9_\\]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*;",
+        )
+        .expect("use regex must compile")
+    })
+}
+
+fn php_namespace_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*namespace\s+([A-Za-z_\\][A-Za-z0-9_\\]*)\s*;")
+            .expect("namespace regex must compile")
+    })
+}
+
+fn php_class_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*(?:abstract\s+|final\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)")
+            .expect("class regex must compile")
+    })
+}
+
 fn fluent_route_prefixes(chain: &str) -> Vec<String> {
-    let re =
-        Regex::new(r#"\bprefix\s*\(\s*['"]([^'"]*)['"]\s*\)"#).expect("prefix regex must compile");
-    re.captures_iter(chain)
+    fluent_prefix_re()
+        .captures_iter(chain)
         .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
         .filter(|p| !p.is_empty())
         .collect()
@@ -1840,11 +1870,16 @@ fn laravel_test_suites(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
 }
 
 fn php_declared_class_fqcn(source: &str) -> Option<String> {
-    let namespace_re = Regex::new(r"(?m)^\s*namespace\s+([A-Za-z_\\][A-Za-z0-9_\\]*)\s*;").ok()?;
-    let class_re =
-        Regex::new(r"(?m)^\s*(?:abstract\s+|final\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)").ok()?;
-    let ns = namespace_re.captures(source)?.get(1)?.as_str().to_string();
-    let class = class_re.captures(source)?.get(1)?.as_str().to_string();
+    let ns = php_namespace_re()
+        .captures(source)?
+        .get(1)?
+        .as_str()
+        .to_string();
+    let class = php_class_re()
+        .captures(source)?
+        .get(1)?
+        .as_str()
+        .to_string();
     Some(format!("{ns}\\{class}"))
 }
 
@@ -1891,6 +1926,32 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(p, content).unwrap();
+    }
+
+    #[test]
+    fn laravel_route_regexes_compile_once() {
+        // Each accessor must hand back the same compiled regex on every
+        // call; compiling on each call is the cost these statics remove.
+        for re in [
+            fluent_prefix_re as fn() -> &'static Regex,
+            php_use_import_re,
+            php_namespace_re,
+            php_class_re,
+        ] {
+            assert!(std::ptr::eq(re(), re()), "{} recompiled", re().as_str());
+        }
+        assert_eq!(
+            fluent_route_prefixes("prefix('a')->prefix(\"b\")->prefix('')->"),
+            ["a", "b"]
+        );
+        let imports = parse_php_use_imports("<?php\nuse App\\A;\nuse \\App\\B as C;\n");
+        assert_eq!(imports.get("A").map(String::as_str), Some("App\\A"));
+        assert_eq!(imports.get("C").map(String::as_str), Some("App\\B"));
+        assert_eq!(
+            php_declared_class_fqcn("<?php\nnamespace App\\X;\nfinal class Y {}\n").as_deref(),
+            Some("App\\X\\Y")
+        );
+        assert_eq!(php_declared_class_fqcn("<?php\nclass Y {}\n"), None);
     }
 
     #[test]
