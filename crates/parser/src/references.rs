@@ -1354,6 +1354,18 @@ fn tree_references(
         });
     }
 
+    // Avoid walking the namespace's imports for every bare name in a PHP file.
+    let mut php_aliases = Vec::new();
+    if language == Language::Php {
+        for p in &pending {
+            if matches!(p.pattern, 0 | 14 | 33)
+                && let Some(alias) = p.node.parent().and_then(|n| n.child_by_field_name("alias"))
+            {
+                php_aliases.push(crate::parse::node_text_lossy(&alias, source));
+            }
+        }
+    }
+
     // Only imported receivers identify module exports; arbitrary object keys do not.
     let imports_js_ts = matches!(language, Language::JavaScript | Language::TypeScript);
     let mut import_aliases: std::collections::HashMap<String, String> = if imports_js_ts {
@@ -1477,12 +1489,22 @@ fn tree_references(
             Language::Rust => rust_grouped_use_prefix(&ref_node, source)
                 .map_or_else(|| stripped.to_string(), |p| format!("{p}::{stripped}")),
             Language::Php if p.pattern == 33 => format!("\\{stripped}"),
-            Language::Php if kind != ReferenceKind::Import => {
-                crate::php_names::resolve_class_name(&ref_node, &root, source)
-                    .unwrap_or_else(|| stripped.to_string())
+            Language::Php if kind == ReferenceKind::Import => {
+                php_group_use_prefix(&ref_node, source)
+                    .map_or_else(|| stripped.to_string(), |p| format!("{p}\\{stripped}"))
             }
-            Language::Php => php_group_use_prefix(&ref_node, source)
-                .map_or_else(|| stripped.to_string(), |p| format!("{p}\\{stripped}")),
+            Language::Php => {
+                let class_alias = (kind != ReferenceKind::Call || p.pattern == 3)
+                    && php_aliases
+                        .iter()
+                        .any(|alias| alias.eq_ignore_ascii_case(stripped));
+                if ref_node.kind() != "name" || class_alias {
+                    crate::php_names::resolve_class_name(&ref_node, &root, source)
+                        .unwrap_or_else(|| stripped.to_string())
+                } else {
+                    stripped.to_string()
+                }
+            }
             Language::Python if matches!(p.pattern, 1 | 6) => {
                 let glob = ref_node.parent().is_some_and(|statement| {
                     let mut cursor = statement.walk();

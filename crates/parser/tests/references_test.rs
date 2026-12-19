@@ -66,6 +66,32 @@ use Lib\\{Grouped};
 }
 
 #[test]
+fn php_renamed_imports_expand_only_in_class_positions_in_their_namespace() {
+    let src = "<?php
+namespace App;
+use Lib\\{Factory as Maker};
+use Stringable as Text;
+function build(Text $arg) {
+    Maker();
+    $arg->Maker();
+    maker::build();
+}
+namespace Other;
+new Maker();
+";
+    let refs = refs_from_source(src, Language::Php);
+    assert!(has_ref(&refs, "\\Stringable", ReferenceKind::TypeHint));
+    assert!(has_ref(&refs, "Lib\\Factory", ReferenceKind::Call));
+    assert_eq!(
+        refs.iter()
+            .filter(|r| r.kind == ReferenceKind::Call && r.to_name == "Maker")
+            .count(),
+        2
+    );
+    assert!(has_ref(&refs, "Maker", ReferenceKind::Instantiation));
+}
+
+#[test]
 fn php_qualified_class_references_resolve_to_fully_qualified_names() {
     let src = "<?php
 namespace App;

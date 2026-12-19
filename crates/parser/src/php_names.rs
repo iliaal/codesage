@@ -1,17 +1,17 @@
-//! PHP class-name resolution for qualified spellings.
+//! PHP class-name resolution for qualified spellings and renamed imports.
 //!
 //! PHP resolves a qualified class name at compile time from the file alone:
 //! `\A\B` is exactly `A\B`; `namespace\B` is the current namespace plus `B`;
 //! any other `A\B` expands its first segment through a class `use` alias
 //! when one names it, otherwise it is relative to the current namespace.
-//! Bare names stay as written; their binding is the resolver's job.
+//! Bare names stay as written unless a class import renames them.
 
 use codesage_protocol::php::{PhpName, PhpNameKind};
 use tree_sitter::Node;
 
 use crate::parse::node_text_lossy;
 
-/// The fully qualified class name a `qualified_name` or `relative_name` node
+/// The fully qualified class name a qualified or explicitly aliased node
 /// spells, without a leading `\`. A name that resolves into the global
 /// namespace as a single segment keeps its leading `\` (`\Exception`), so it
 /// stays distinguishable from a bare name that PHP resolves against the
@@ -22,6 +22,13 @@ pub(crate) fn resolve_class_name(node: &Node, root: &Node, source: &[u8]) -> Opt
         .filter(|c| !c.is_whitespace())
         .collect();
     let resolved = match node.kind() {
+        "name" => {
+            let target = alias_target(node, root, source, &text)?;
+            if target.rsplit('\\').next() == Some(text.as_str()) {
+                return None;
+            }
+            target
+        }
         "relative_name" => {
             let rest = text
                 .get(..10)

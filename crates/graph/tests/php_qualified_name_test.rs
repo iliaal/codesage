@@ -307,6 +307,41 @@ fn a_renamed_use_leaves_its_last_segment_to_the_caller_namespace() {
 }
 
 #[test]
+fn renamed_class_uses_reach_the_imported_definition() {
+    let (_root, db) = project(&[
+        FOO,
+        (
+            "Web/Child.php",
+            "<?php\nnamespace Web;\nuse App\\A\\Foo as Base;\nclass Child extends Base {\n\
+             public function make() { return new Base(); }\n}\n",
+        ),
+        ("Web/Base.php", "<?php\nnamespace Web;\nclass Base {}\n"),
+    ]);
+    let rows = find_references(
+        &db,
+        &FindReferencesRequest {
+            symbol_name: "Foo".into(),
+            kind: None,
+        },
+    )
+    .unwrap()
+    .results;
+    for kind in [
+        codesage_protocol::ReferenceKind::Inheritance,
+        codesage_protocol::ReferenceKind::Instantiation,
+    ] {
+        assert!(
+            rows.iter()
+                .any(|row| row.kind == kind
+                    && row.to.as_deref() == Some("sym:A/Foo.php#App\\A\\Foo")),
+            "{rows:?}"
+        );
+    }
+    assert_eq!(instantiated_from(&db, "App\\A\\Foo"), ["Web/Child.php"]);
+    assert!(impacted(&db, "Web\\Base").is_empty());
+}
+
+#[test]
 fn a_renaming_use_overrides_a_same_namespace_class() {
     let (_root, db) = project(&[
         (

@@ -6,6 +6,10 @@
 - Four concurrent MCP `review_rehearsal` calls across php-src worktrees completed in 6.46 s instead of 9.39 s (31% faster, median of eight alternating runs under load) with identical reports. Branches that share a parent can now share a Git history walk.
 - `codesage map` and the feature pass of `codesage index` take less time on projects with Laravel route files, with unchanged results: `codesage map` on pixelfed took 475 instead of 697 ms (32%) and on monica 587 instead of 787 ms (25%), medians of 21 runs on Linux x86-64 (Intel Xeon @ 2.10GHz).
 
+### Fixed
+
+- After reindexing, `find-references` and `impact` include PHP class uses through renamed imports such as `use App\Factory as Maker`.
+
 ## [0.59.0] - 2026-12-17
 
 ### Added
