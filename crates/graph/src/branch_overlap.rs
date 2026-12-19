@@ -1,8 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -12,7 +13,7 @@ const MAX_REFS: usize = 50;
 const MAX_ROWS: usize = 3;
 const MAX_FILES: usize = 5;
 const MAX_GIT_BYTES: usize = 4 * 1024 * 1024;
-/// Refs probed concurrently. Each probe is one `merge-base` history walk, and
+/// Refs probed concurrently. Each independent probe is a `merge-base` history walk, and
 /// without a commit-graph a walk over a long history costs hundreds of
 /// milliseconds, so a serial scan of [`MAX_REFS`] refs runs for many seconds.
 /// The walks are independent; a few workers cut the scan without letting one
@@ -136,13 +137,88 @@ struct RefProbe {
     diff: Option<Vec<u8>>,
 }
 
-fn probe_ref(root: &Path, head: &str, sha: &str, deadline: Instant) -> Result<RefProbe> {
-    ensure!(Instant::now() < deadline, "time budget exhausted");
-    let bases = git(root, &["merge-base", "--all", head, sha], deadline)?;
-    let bases: Vec<String> = std::str::from_utf8(&bases)?
+fn merge_bases(root: &Path, head: &str, tips: &[&str], deadline: Instant) -> Result<Vec<String>> {
+    let mut args = vec!["merge-base", "--all", head];
+    args.extend_from_slice(tips);
+    let bases = git(root, &args, deadline)?;
+    Ok(std::str::from_utf8(&bases)?
         .lines()
         .map(str::to_string)
-        .collect();
+        .collect())
+}
+
+struct Siblings {
+    tips: Vec<String>,
+    bases: OnceLock<Option<Vec<String>>>,
+}
+
+impl Siblings {
+    fn common_bases(&self, root: &Path, head: &str, deadline: Instant) -> Option<Vec<String>> {
+        self.bases
+            .get_or_init(|| {
+                let tips: Vec<_> = self.tips.iter().map(String::as_str).collect();
+                // Git compares HEAD with a hypothetical merge of the tips. Single-parent
+                // siblings have identical ancestors except for the tips themselves.
+                // A tip already merged into HEAD masks the bases of its siblings.
+                let bases = merge_bases(root, head, &tips, deadline).ok()?;
+                (!bases.iter().any(|base| self.tips.contains(base))).then_some(bases)
+            })
+            .clone()
+    }
+}
+
+fn sibling_groups(
+    root: &Path,
+    shas: &[&str],
+    deadline: Instant,
+) -> BTreeMap<String, Arc<Siblings>> {
+    let mut groups = BTreeMap::new();
+    // Preserve the short budget of brief for its first individual probes.
+    if shas.len() <= GIT_JOBS
+        || deadline.saturating_duration_since(Instant::now()) <= Duration::from_millis(100)
+    {
+        return groups;
+    }
+    let mut args = vec!["rev-list", "--no-walk", "--parents"];
+    args.extend_from_slice(shas);
+    let Ok(output) = git(root, &args, deadline) else {
+        return groups;
+    };
+    let mut by_parent = BTreeMap::<_, Vec<String>>::new();
+    for line in String::from_utf8_lossy(&output).lines() {
+        if let Some((tip, parent)) = line.split_once(' ')
+            && !parent.contains(' ')
+        {
+            by_parent
+                .entry(parent.to_owned())
+                .or_default()
+                .push(tip.to_owned());
+        }
+    }
+    for tips in by_parent.into_values().filter(|tips| tips.len() > GIT_JOBS) {
+        let siblings = Arc::new(Siblings {
+            tips,
+            bases: OnceLock::new(),
+        });
+        for tip in &siblings.tips {
+            groups.insert(tip.clone(), Arc::clone(&siblings));
+        }
+    }
+    groups
+}
+
+fn probe_ref(
+    root: &Path,
+    head: &str,
+    sha: &str,
+    deadline: Instant,
+    siblings: Option<&Siblings>,
+) -> Result<RefProbe> {
+    ensure!(Instant::now() < deadline, "time budget exhausted");
+    let bases = match siblings.and_then(|s| s.common_bases(root, head, deadline)) {
+        Some(bases) => bases,
+        None => merge_bases(root, head, &[sha], deadline)?,
+    };
     // With exactly one merge base, `HEAD...tip` is `base..tip`; diffing from
     // the base already in hand skips the second history walk the three-dot
     // form would repeat.
@@ -173,6 +249,7 @@ fn probe_ref(root: &Path, head: &str, sha: &str, deadline: Instant) -> Result<Re
 /// failure, so every probe before the first failed one has a result and the
 /// caller, consuming in order, stops at the same ref a serial scan would.
 fn probe_refs(root: &Path, head: &str, shas: &[&str], deadline: Instant) -> Vec<Result<RefProbe>> {
+    let groups = sibling_groups(root, shas, deadline);
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let mut slots: Vec<Option<Result<RefProbe>>> = shas.iter().map(|_| None).collect();
@@ -186,7 +263,8 @@ fn probe_refs(root: &Path, head: &str, shas: &[&str], deadline: Instant) -> Vec<
                         let Some(sha) = shas.get(index) else {
                             break;
                         };
-                        let probe = probe_ref(root, head, sha, deadline);
+                        let probe =
+                            probe_ref(root, head, sha, deadline, groups.get(*sha).map(Arc::as_ref));
                         if probe.is_err() {
                             failed.store(true, Ordering::Relaxed);
                         }
@@ -504,6 +582,45 @@ mod tests {
         let sha = command(root, &["rev-parse", "HEAD"]);
         command(root, &["checkout", "current"]);
         sha
+    }
+
+    #[test]
+    fn sibling_tips_share_history_but_keep_individual_diffs_and_merged_status() {
+        let (dir, base, head) = fixture();
+        let root = dir.path();
+        let tips: Vec<_> = (0..=GIT_JOBS)
+            .map(|i| {
+                side(
+                    root,
+                    &base,
+                    &format!("topic-{i}"),
+                    &[&format!("file-{i}.rs")],
+                )
+            })
+            .collect();
+        let mut shas: Vec<_> = tips.iter().map(String::as_str).collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let groups = sibling_groups(root, &shas, deadline);
+        assert_eq!(groups.len(), shas.len());
+        assert!(Arc::ptr_eq(&groups[shas[0]], &groups[shas[1]]));
+        assert_eq!(
+            groups[shas[0]].common_bases(root, &head, deadline),
+            Some(vec![base.clone()])
+        );
+        let report = branch_overlap(root, &["file-2.rs".into()], Duration::from_secs(5));
+        assert!(report.complete);
+        assert_eq!(report.matching_branches, 1);
+        assert_eq!(report.branches[0].commit, tips[2]);
+        assert_eq!(report.branches[0].merge_base, base);
+
+        command(root, &["commit", "--allow-empty", "-m", "advance"]);
+        let advanced = command(root, &["rev-parse", "HEAD"]);
+        shas.push(&head);
+        let probes = probe_refs(root, &advanced, &shas, deadline);
+        let merged = probes.last().unwrap().as_ref().unwrap();
+        assert_eq!(merged.bases, [head]);
+        assert!(merged.diff.is_none());
+        assert_eq!(probes[0].as_ref().unwrap().bases, [base]);
     }
 
     #[test]
