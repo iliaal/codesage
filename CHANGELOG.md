@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- `codesage map` and the feature pass of `codesage index` take less time on projects with Laravel route files, with unchanged results: `codesage map` on pixelfed took 475 instead of 697 ms (32%) and on monica 587 instead of 787 ms (25%), medians of 21 runs on Linux x86-64 (Intel Xeon @ 2.10GHz).
+
 ## [0.59.0] - 2026-12-17
 
 ### Added
