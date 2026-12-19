@@ -1743,6 +1743,13 @@ fn git_index_lock_present(root: &Path) -> bool {
 /// One-minute load average from `/proc/loadavg`; `None` off Linux or when
 /// unreadable.
 fn load_average_1m() -> Option<f64> {
+    // Real-binary watcher tests run outside cfg(test) and share the host's load average.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("CODESAGE_TEST_IGNORE_HOST_LOAD").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        return None;
+    }
     let raw = std::fs::read_to_string("/proc/loadavg").ok()?;
     raw.split_whitespace().next()?.parse().ok()
 }

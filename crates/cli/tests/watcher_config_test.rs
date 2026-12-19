@@ -26,6 +26,7 @@ impl Session {
             .args(["mcp", "--direct"])
             .current_dir(root)
             .env("CODESAGE_WATCH", "1")
+            .env("CODESAGE_TEST_IGNORE_HOST_LOAD", "1")
             .env("REINDEX_DEBOUNCE", "1000")
             .env("CODESAGE_WATCH_IDLE_SECS", "0")
             .env("RUST_LOG", "info")
@@ -89,7 +90,7 @@ impl Session {
         while !condition() {
             assert!(
                 Instant::now() < deadline,
-                "watcher did not converge; enabled control and host backpressure must be checked:\n{}",
+                "watcher did not converge:\n{}",
                 fs::read_to_string(&self.log).unwrap()
             );
             thread::sleep(Duration::from_millis(100));
