@@ -1289,6 +1289,12 @@ fn java_visibility(node: &Node<'_>) -> Option<Visibility> {
         })
 }
 
+pub(crate) fn has_static_storage(node: Node<'_>, source: &[u8]) -> bool {
+    node.children(&mut node.walk()).any(|child| {
+        child.kind() == "storage_class_specifier" && child.utf8_text(source).ok() == Some("static")
+    })
+}
+
 /// A C/C++ file-scope `static` has internal linkage, including in a
 /// textually included header. Class-member `static` does not set linkage.
 fn c_visibility(
@@ -1303,11 +1309,7 @@ fn c_visibility(
     if language == Language::Cpp && is_inside_impl_or_class(def_node, language) {
         return None;
     }
-    let mut cursor = def_node.walk();
-    let is_static = def_node.children(&mut cursor).any(|c| {
-        c.kind() == "storage_class_specifier" && c.utf8_text(source).ok() == Some("static")
-    });
-    if is_static {
+    if has_static_storage(*def_node, source) {
         Some(Visibility::File)
     } else if language == Language::C
         && def_node.kind() == "function_definition"

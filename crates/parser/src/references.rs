@@ -201,8 +201,75 @@ fn c_ref_kind(pattern_index: usize) -> Option<ReferenceKind> {
     match pattern_index {
         0 | 1 => Some(ReferenceKind::Include), // preproc_include (system_lib_string, string_literal)
         2 => Some(ReferenceKind::Call),        // call_expression
+        3..=7 => Some(ReferenceKind::FunctionValue),
         _ => None,
     }
+}
+
+fn c_static_functions<'a>(
+    root: Node<'_>,
+    source: &'a [u8],
+    dead: &crate::preproc::DeadRegions,
+) -> std::collections::HashSet<&'a [u8]> {
+    let mut names = std::collections::HashSet::new();
+    let mut scopes = vec![root];
+    while let Some(scope) = scopes.pop() {
+        for node in scope.named_children(&mut scope.walk()) {
+            match node.kind() {
+                "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif" => {
+                    scopes.push(node)
+                }
+                "function_definition" if !dead.covers(&node) => {
+                    let decl = crate::signature::declarator(node);
+                    if decl.kind() == "function_declarator"
+                        && let Some(name) = decl.child_by_field_name("declarator")
+                        && name.kind() == "identifier"
+                        && crate::extract::has_static_storage(node, source)
+                    {
+                        names.insert(&source[name.byte_range()]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    names
+}
+
+fn c_value_shadowed(value: Node<'_>, source: &[u8]) -> bool {
+    let shadows = |decl| {
+        crate::signature::parameter_name_node(decl).is_some_and(|name| {
+            name.start_byte() < value.start_byte()
+                && source[name.byte_range()] == source[value.byte_range()]
+        })
+    };
+    let mut parent = value.parent();
+    while let Some(scope) = parent {
+        match scope.kind() {
+            "function_definition" => {
+                return crate::signature::declarator(scope)
+                    .child_by_field_name("parameters")
+                    .is_some_and(|params| params.named_children(&mut params.walk()).any(shadows));
+            }
+            "compound_statement" | "for_statement" => {
+                for item in scope.named_children(&mut scope.walk()) {
+                    if item.start_byte() >= value.start_byte() {
+                        break;
+                    }
+                    if item.kind() == "declaration"
+                        && item
+                            .children_by_field_name("declarator", &mut item.walk())
+                            .any(shadows)
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        parent = scope.parent();
+    }
+    false
 }
 
 fn cpp_ref_kind(pattern_index: usize) -> Option<ReferenceKind> {
@@ -1312,11 +1379,19 @@ fn tree_references(
         rhs: Option<tree_sitter::Node<'a>>,
     }
     let mut pending = Vec::new();
+    let c_functions = (language == Language::C).then(|| c_static_functions(root, source, dead));
     while let Some(m) = matches.next() {
         codesage_protocol::work::checkpoint()?;
         let Some(ref_cap) = m.captures().iter().find(|c| c.index == name_idx) else {
             continue;
         };
+        if let Some(functions) = &c_functions
+            && m.pattern_index >= 3
+            && (!functions.contains(&source[ref_cap.node.byte_range()])
+                || c_value_shadowed(ref_cap.node, source))
+        {
+            continue;
+        }
         // A reference parked in a dead `#if 0` arm exists in no build, so the
         // row must not exist at all; see `crate::preproc`.
         if dead.covers(&ref_cap.node) {

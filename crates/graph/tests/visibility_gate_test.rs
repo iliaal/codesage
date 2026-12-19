@@ -61,6 +61,58 @@ fn visibility_of(db: &Database, file: &str, name: &str) -> Option<Visibility> {
 }
 
 #[test]
+fn c_static_callbacks_are_local_value_uses_without_call_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("a.c"),
+        r#"
+static int cb(int x);
+struct ops { int (*fn)(int); };
+static struct ops one = { .fn = cb };
+static struct ops two = { cb };
+static int cb(int x) { return x; }
+void install(int (*fn)(int));
+void setup(void) {
+    int (*f)(int) = cb;
+    one.fn = cb;
+    install(cb);
+}
+void shadow(int (*cb)(int)) { install(cb); }
+void local(void) { int (*cb)(int) = 0; install(cb); }
+int direct(void) { return cb(1); }
+"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("b.c"), "static int cb(int x) { return x + 1; }").unwrap();
+    let db = Database::open_in_memory().unwrap();
+    full_index(root, &db, &[], false).unwrap();
+    let refs = find_references(
+        &db,
+        &FindReferencesRequest {
+            symbol_name: "cb".to_string(),
+            kind: Some(ReferenceKind::FunctionValue),
+        },
+    )
+    .unwrap();
+    let rows = refs
+        .results
+        .iter()
+        .map(|r| (r.line, r.to.as_deref()))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        rows,
+        [4, 5, 9, 10, 11]
+            .map(|line| (line, Some("sym:a.c#cb")))
+            .into()
+    );
+    assert_eq!(refs.results.len(), 5);
+    assert!(!path_found(&db, "setup", "sym:a.c#cb"));
+    assert!(path_found(&db, "direct", "sym:a.c#cb"));
+    assert!(dependents(&db, "sym:b.c#cb").is_empty());
+}
+
+#[test]
 fn c_static_helper_is_not_a_cross_file_callee() {
     let db = fixture_db("c");
     assert_eq!(

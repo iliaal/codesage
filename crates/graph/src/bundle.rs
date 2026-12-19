@@ -1600,6 +1600,11 @@ pub(crate) fn reference_kind_admits(
     kind: Option<ReferenceKind>,
     symbol: &Symbol,
 ) -> bool {
+    if kind == Some(ReferenceKind::FunctionValue) {
+        return symbol.file_path == caller_file
+            && symbol.kind == SymbolKind::Function
+            && symbol.visibility == Some(Visibility::File);
+    }
     if !caller_file.ends_with(".rs") {
         return true;
     }

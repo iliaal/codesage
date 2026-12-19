@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- After reindexing, `find-references` and MCP `find_references` report same-file static C callbacks in initializers, assignments, and arguments as `function_value` references. Older versions cannot read those rows until you reindex with the older binary.
+
 ### Changed
 
 - `codesage map` and the feature pass of `codesage index` skip reparsing Rust binary modules that declare no external modules. On CodeSage's 436 indexed files, `codesage index --no-semantic` after a one-file edit took 2,082 instead of 3,248 ms (36% less time, medians of seven interleaved runs under concurrent build load on Linux x86-64, Intel Core i9-13950HX).

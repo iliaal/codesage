@@ -160,7 +160,7 @@ fn callable<'a>(node: Node<'a>, source: &str, name: &str) -> Option<Node<'a>> {
     None
 }
 
-fn parameter_name_node(node: Node<'_>) -> Option<Node<'_>> {
+pub(crate) fn parameter_name_node(node: Node<'_>) -> Option<Node<'_>> {
     let candidate = node
         .child_by_field_name("name")
         .or_else(|| node.child_by_field_name("pattern"))

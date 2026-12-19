@@ -587,6 +587,8 @@ pub enum ReferenceKind {
     Call,
     /// A Rust macro invocation, resolved in the macro namespace.
     MacroCall,
+    /// A function used as a value, without evidence that it runs.
+    FunctionValue,
     Instantiation,
     Inheritance,
     #[serde(alias = "traituse")]
@@ -614,6 +616,7 @@ str_enum!(ReferenceKind {
     Include => "include",
     Call => "call",
     MacroCall => "macro_call",
+    FunctionValue => "function_value",
     Instantiation => "instantiation",
     Inheritance => "inheritance",
     TraitUse => "trait_use",

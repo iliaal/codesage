@@ -1843,7 +1843,10 @@ fn resolve_references_to_symbol(
 pub(crate) fn needs_reference_resolution(row: &Reference) -> bool {
     codesage_protocol::python::is_python_path(&row.from_file)
         || crate::go_modules::selector_call(row)
-        || row.kind == ReferenceKind::Instantiation
+        || matches!(
+            row.kind,
+            ReferenceKind::Instantiation | ReferenceKind::FunctionValue
+        )
         || (row.from_file.ends_with(".rs")
             && matches!(row.kind, ReferenceKind::Call | ReferenceKind::MacroCall))
 }
