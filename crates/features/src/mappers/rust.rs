@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
+use std::sync::LazyLock;
 
 use anyhow::Result;
 use codesage_protocol::{FeatureConfidence, FeatureKind, Language};
@@ -215,6 +216,16 @@ fn lib_rs_as_owned(ctx: &MapperContext, pkg_dir: &Path) -> Vec<SeedFile> {
     }]
 }
 
+fn may_declare_external_module(source: &str) -> bool {
+    // Ignore simple inline modules, including `mod tests {`, but keep scanning
+    // their bodies. Let the parser decide comments, raw names and incomplete items.
+    static MODULE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?-u:\bmod\b(?:\s+[a-zA-Z_]\w*\s*\{)?)").unwrap());
+    MODULE
+        .find_iter(source)
+        .any(|item| !item.as_str().ends_with('{'))
+}
+
 fn binary_owned_files(ctx: &MapperContext, pkg_dir: &Path, entry: &Path) -> Vec<SeedFile> {
     let mut owned = BTreeSet::new();
     let mut visited = HashSet::new();
@@ -240,6 +251,9 @@ fn binary_owned_files(ctx: &MapperContext, pkg_dir: &Path, entry: &Path) -> Vec<
         let Some(source) = ctx.read_source_file(&ctx.root.join(&relative)) else {
             continue;
         };
+        if !may_declare_external_module(&source) {
+            continue;
+        }
         let Ok(tree) = codesage_parser::parse::parse_file(source.as_bytes(), Language::Rust) else {
             continue;
         };
@@ -519,6 +533,23 @@ mod tests {
             .expect("aux bin seeded");
         assert_eq!(aux.kind, FeatureKind::CliCommand);
         assert_eq!(aux.source, "cargo-bin");
+    }
+
+    #[test]
+    fn skip_only_module_leaves() {
+        assert!(!may_declare_external_module("fn model() {}"));
+        assert!(!may_declare_external_module(
+            "#[cfg(test)] mod tests { fn check() {} }"
+        ));
+        for source in [
+            "pub(crate)mod worker;",
+            "mod tests { mod fixtures; }",
+            "mod /* file */ r#type;",
+            "#[path = \"worker.rs\"] mod worker;",
+            "mod unfinished",
+        ] {
+            assert!(may_declare_external_module(source), "{source}");
+        }
     }
 
     #[test]

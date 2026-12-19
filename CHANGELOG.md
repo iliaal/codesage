@@ -2,6 +2,7 @@
 
 ### Changed
 
+- `codesage map` and the feature pass of `codesage index` skip reparsing Rust binary modules that declare no external modules. On CodeSage's 436 indexed files, `codesage index --no-semantic` after a one-file edit took 2,082 instead of 3,248 ms (36% less time, medians of seven interleaved runs under concurrent build load on Linux x86-64, Intel Core i9-13950HX).
 - Four concurrent MCP `review_rehearsal` calls across php-src worktrees completed in 6.46 s instead of 9.39 s (31% faster, median of eight alternating runs under load) with identical reports. Branches that share a parent can now share a Git history walk.
 - `codesage map` and the feature pass of `codesage index` take less time on projects with Laravel route files, with unchanged results: `codesage map` on pixelfed took 475 instead of 697 ms (32%) and on monica 587 instead of 787 ms (25%), medians of 21 runs on Linux x86-64 (Intel Xeon @ 2.10GHz).
 
