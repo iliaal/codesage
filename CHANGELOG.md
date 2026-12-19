@@ -1,14 +1,15 @@
 ## [Unreleased]
 
+## [0.60.0] - 2026-12-19
+
 ### Added
 
 - After reindexing, `find-references` and MCP `find_references` report same-file static C callbacks in initializers, assignments, and arguments as `function_value` references. Older versions cannot read those rows until you reindex with the older binary.
 
 ### Changed
 
-- `codesage map` and the feature pass of `codesage index` skip reparsing Rust binary modules that declare no external modules. On CodeSage's 436 indexed files, `codesage index --no-semantic` after a one-file edit took 2,082 instead of 3,248 ms (36% less time, medians of seven interleaved runs under concurrent build load on Linux x86-64, Intel Core i9-13950HX).
-- Four concurrent MCP `review_rehearsal` calls across php-src worktrees completed in 6.46 s instead of 9.39 s (31% faster, median of eight alternating runs under load) with identical reports. Branches that share a parent can now share a Git history walk.
-- `codesage map` and the feature pass of `codesage index` take less time on projects with Laravel route files, with unchanged results: `codesage map` on pixelfed took 475 instead of 697 ms (32%) and on monica 587 instead of 787 ms (25%), medians of 21 runs on Linux x86-64 (Intel Xeon @ 2.10GHz).
+- `codesage map` and `codesage index` run faster on Rust binaries and Laravel routes with unchanged results. After a one-file edit, `codesage index --no-semantic` on CodeSage fell from 3,248 to 2,082 ms (36%, seven interleaved runs under build load). `codesage map` fell from 697 to 475 ms on pixelfed (32%) and 787 to 587 ms on monica (25%, 21 runs each). All times are medians.
+- Four concurrent MCP `review_rehearsal` calls across php-src worktrees took 31% less time, down from 9.39 to 6.46 s, with identical reports (medians of eight alternating runs under load).
 
 ### Fixed
 
@@ -1677,5 +1678,7 @@ Initial public release.
 
 [0.58.0]: https://github.com/iliaal/codesage/releases/tag/v0.58.0
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.59.0...HEAD
 [0.59.0]: https://github.com/iliaal/codesage/releases/tag/v0.59.0
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.60.0...HEAD
+[0.60.0]: https://github.com/iliaal/codesage/releases/tag/v0.60.0
