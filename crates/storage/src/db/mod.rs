@@ -64,10 +64,13 @@ pub(super) fn row_enum<T>(
 pub fn is_unique_violation(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
         matches!(
-            cause.downcast_ref::<rusqlite::Error>(),
-            Some(rusqlite::Error::SqliteFailure(ffi_err, _))
-                if ffi_err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
-                    || ffi_err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+            cause
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_extended_error_code),
+            Some(
+                rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                    | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+            )
         )
     })
 }
@@ -1670,16 +1673,30 @@ mod tests {
             .into();
         let check_code = check_failed
             .downcast_ref::<rusqlite::Error>()
-            .and_then(|e| match e {
-                rusqlite::Error::SqliteFailure(ffi_err, _) => Some(ffi_err.extended_code),
-                _ => None,
-            });
+            .and_then(rusqlite::Error::sqlite_extended_error_code);
         assert_eq!(
             check_code,
             Some(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
             "{check_failed:#}"
         );
 
+        db.conn
+            .execute_batch(
+                "CREATE TABLE collision_test (name TEXT PRIMARY KEY);
+                 INSERT INTO collision_test VALUES ('file');",
+            )
+            .unwrap();
+        let primary_key = db
+            .conn
+            .execute("INSERT INTO collision_test VALUES ('file')", [])
+            .unwrap_err();
+        assert_eq!(
+            primary_key.sqlite_extended_error_code(),
+            Some(rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY)
+        );
+        let primary_key = anyhow::Error::from(primary_key).context("writing the existing file");
+
+        assert!(is_unique_violation(&primary_key));
         assert!(is_unique_violation(&duplicate));
         assert!(is_unique_violation(&wrapped));
         assert!(!is_unique_violation(&missing_table));
