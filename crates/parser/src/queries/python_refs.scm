@@ -40,3 +40,7 @@
 
 ; Pattern 12: plain aliased import (import unittest.mock as mock)
 (import_statement name: (aliased_import name: (dotted_name) @ref))
+
+; Pattern 13: class named without a call, decorator, or base clause (annotations,
+; except clauses, isinstance arguments); references.rs selects the positions.
+(identifier) @ref

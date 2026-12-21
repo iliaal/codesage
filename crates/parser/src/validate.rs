@@ -46,7 +46,7 @@ const EXPECTED_SYMBOL_PATTERN_COUNTS: &[(Language, usize)] = &[
 
 const EXPECTED_REF_PATTERN_COUNTS: &[(Language, usize)] = &[
     (Language::Php, 34),
-    (Language::Python, 13),
+    (Language::Python, 14),
     (Language::C, 8),
     (Language::Cpp, 14),
     (Language::Java, 16),

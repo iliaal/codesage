@@ -122,7 +122,10 @@ pub fn extract_python_bindings<'a>(
                     target
                 }
             }
-            (ReferenceKind::Call | ReferenceKind::Inheritance, Some((node, scope))) => {
+            (
+                ReferenceKind::Call | ReferenceKind::Inheritance | ReferenceKind::TypeHint,
+                Some((node, scope)),
+            ) => {
                 let expression = if node.parent().is_some_and(|p| p.kind() == "attribute") {
                     node.parent().unwrap_or(node)
                 } else {

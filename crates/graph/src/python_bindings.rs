@@ -5,7 +5,7 @@ pub(crate) use codesage_protocol::python::module_candidates;
 use codesage_protocol::python::{
     PythonBindingCapture, PythonBindingTarget, PythonImportSite, PythonModuleLoad,
 };
-use codesage_protocol::{Reference, ReferenceKind, Symbol};
+use codesage_protocol::{Reference, ReferenceKind, Symbol, SymbolKind};
 use codesage_storage::Database;
 
 pub(crate) fn resolve_reference(db: &Database, row: &Reference) -> Result<Option<Vec<Symbol>>> {
@@ -21,12 +21,13 @@ pub(crate) fn resolve_reference(db: &Database, row: &Reference) -> Result<Option
     let Some(target) = db.python_reference_binding(row)? else {
         return Ok(Some(Vec::new()));
     };
-    Ok(Some(resolve_target(
-        db,
-        &row.from_file,
-        &target,
-        &mut HashSet::new(),
-    )?))
+    let mut symbols = resolve_target(db, &row.from_file, &target, &mut HashSet::new())?;
+    // The parser records these from syntax alone, where a function or constant
+    // passed as a value can look like a class.
+    if row.kind == ReferenceKind::TypeHint {
+        symbols.retain(|symbol| symbol.kind == SymbolKind::Class);
+    }
+    Ok(Some(symbols))
 }
 
 fn resolve_target(

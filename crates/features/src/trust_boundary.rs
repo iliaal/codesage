@@ -17,8 +17,8 @@ use crate::trust_boundary_rules::{TrustBoundaryRule, rule_matches, rules_for};
 /// Derive the set of trust boundaries crossed by a file from its parsed
 /// references. Sorted, deduped, language-aware (C++ inherits C rules).
 ///
-/// Uses `Import`, `Include`, `Call`, `MacroCall`, `TypeHint`, and Python `ImportBinding`
-/// references. Excludes inheritance and trait uses to avoid treating ordinary
+/// Uses `Import`, `Include`, `Call`, `MacroCall`, non-Python `TypeHint`, and Python
+/// `ImportBinding` references. Excludes inheritance and trait uses to avoid treating ordinary
 /// traits such as Rust's `Debug` as boundary signals.
 pub fn derive_from_refs(refs: &[Reference], language: Language) -> Vec<TrustBoundary> {
     let tables = rules_for(language);
@@ -27,9 +27,14 @@ pub fn derive_from_refs(refs: &[Reference], language: Language) -> Vec<TrustBoun
     }
     let mut acc: BTreeSet<TrustBoundary> = BTreeSet::new();
     for r in refs {
-        if !(ref_kind_signals_boundary(r.kind)
-            || language == Language::Python && r.kind == ReferenceKind::ImportBinding)
-        {
+        let signals = match (language, r.kind) {
+            (Language::Python, ReferenceKind::ImportBinding) => true,
+            // The import that binds the class already names its module; the bare
+            // class name could only match a module rule by coincidence.
+            (Language::Python, ReferenceKind::TypeHint) => false,
+            (_, kind) => ref_kind_signals_boundary(kind),
+        };
+        if !signals {
             continue;
         }
         let name = normalize_ref_name(&r.to_name, r.kind);
@@ -271,6 +276,15 @@ mod tests {
             ..imp("socket")
         };
         assert!(derive_from_refs(&[reference], Language::Python).contains(&TrustBoundary::Network));
+    }
+
+    #[test]
+    fn python_class_uses_add_no_boundary_signals() {
+        let reference = Reference {
+            kind: ReferenceKind::TypeHint,
+            ..imp("socket")
+        };
+        assert_eq!(derive_from_refs(&[reference], Language::Python), []);
     }
 
     #[test]

@@ -193,6 +193,7 @@ fn python_ref_kind(pattern_index: usize) -> Option<ReferenceKind> {
         // Preserve Call for decorators and Java annotations so existing kind filters keep working.
         7..=10 => Some(ReferenceKind::Call),
         11 => Some(ReferenceKind::Inheritance),
+        13 => Some(ReferenceKind::TypeHint), // class use outside patterns 4-11
         _ => None,
     }
 }
@@ -368,6 +369,135 @@ fn python_base_name(mut node: Node<'_>) -> Option<Node<'_>> {
             _ => return None,
         };
     }
+}
+
+/// The identifier a dotted name ending at `name` starts from (`click` for the
+/// `Path` of `click.types.Path`), when the whole name can be a class used other
+/// than by calling, decorating with, or inheriting from it.
+///
+/// Inside an annotation or an `except` value any name qualifies. Elsewhere the
+/// syntax does not tell a class from a function, constant, or module, so only a
+/// PascalCase name does.
+fn python_class_use_root<'a>(name: Node<'a>, source: &[u8]) -> Option<Node<'a>> {
+    let is_field = |parent: Node<'_>, field: &str, child: Node<'_>| {
+        parent
+            .child_by_field_name(field)
+            .is_some_and(|node| node.id() == child.id())
+    };
+    let mut expression = name;
+    if let Some(member) = name.parent()
+        && member.kind() == "attribute"
+        && is_field(member, "attribute", name)
+    {
+        expression = member;
+    }
+    let holder = expression.parent()?;
+    let excluded = match holder.kind() {
+        "call" => is_field(holder, "function", expression),
+        "keyword_argument"
+        | "default_parameter"
+        | "typed_default_parameter"
+        | "named_expression" => is_field(holder, "name", expression),
+        "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
+            is_field(holder, "left", expression)
+        }
+        "aliased_import"
+        | "as_pattern_target"
+        | "class_definition"
+        | "decorator"
+        | "dictionary_splat_pattern"
+        | "dotted_name"
+        | "function_definition"
+        | "global_statement"
+        | "lambda_parameters"
+        | "list_splat_pattern"
+        | "nonlocal_statement"
+        | "parameters"
+        | "typed_parameter" => true,
+        _ => false,
+    };
+    if excluded || python_is_class_base(expression) {
+        return None;
+    }
+    if !python_in_type_position(expression) {
+        let text = crate::parse::node_text_lossy(&name, source);
+        let text = text.trim_start_matches('_');
+        if !text.starts_with(char::is_uppercase) || !text.contains(char::is_lowercase) {
+            return None;
+        }
+    }
+    let mut root = expression;
+    while root.kind() == "attribute" {
+        root = root.child_by_field_name("object")?;
+    }
+    (root.kind() == "identifier").then_some(root)
+}
+
+/// Whether pattern 11 already records `expression` as a class base.
+fn python_is_class_base(mut expression: Node<'_>) -> bool {
+    while let Some(parent) = expression.parent() {
+        match parent.kind() {
+            "parenthesized_expression" => {}
+            "subscript"
+                if parent
+                    .child_by_field_name("value")
+                    .is_some_and(|value| value.id() == expression.id()) => {}
+            "argument_list" => {
+                return parent
+                    .parent()
+                    .is_some_and(|owner| owner.kind() == "class_definition");
+            }
+            _ => return false,
+        }
+        expression = parent;
+    }
+    false
+}
+
+fn python_in_type_position(mut expression: Node<'_>) -> bool {
+    while let Some(parent) = expression.parent() {
+        match parent.kind() {
+            "type" => return true,
+            "except_clause" => {
+                return parent
+                    .children_by_field_name("value", &mut parent.walk())
+                    .any(|value| value.id() == expression.id());
+            }
+            "as_pattern"
+            | "binary_operator"
+            | "constrained_type"
+            | "expression_list"
+            | "generic_type"
+            | "list"
+            | "parenthesized_expression"
+            | "splat_type"
+            | "subscript"
+            | "tuple"
+            | "type_parameter"
+            | "union_type" => expression = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The name a Python import pattern binds in the importing file.
+fn python_import_local(pattern: usize, node: &Node, source: &[u8]) -> Option<String> {
+    let bound = match pattern {
+        0 | 2 => *node,
+        3 | 12 => node.parent()?.child_by_field_name("alias")?,
+        _ => return None,
+    };
+    let text = crate::parse::node_text_lossy(&bound, source);
+    Some(text.split('.').next().unwrap_or(&text).to_string())
+}
+
+fn python_import_is_glob(module: &Node) -> bool {
+    module.parent().is_some_and(|statement| {
+        statement
+            .named_children(&mut statement.walk())
+            .any(|child| child.kind() == "wildcard_import")
+    })
 }
 
 fn ts_type_is_declaration(node: Node<'_>) -> bool {
@@ -1379,6 +1509,8 @@ fn tree_references(
         rhs: Option<tree_sitter::Node<'a>>,
     }
     let mut pending = Vec::new();
+    let mut python_names = std::collections::HashSet::new();
+    let mut python_glob = false;
     let c_functions = (language == Language::C).then(|| c_static_functions(root, source, dead));
     while let Some(m) = matches.next() {
         codesage_protocol::work::checkpoint()?;
@@ -1397,7 +1529,7 @@ fn tree_references(
         if dead.covers(&ref_cap.node) {
             continue;
         }
-        let rhs =
+        let mut rhs =
             rhs_idx.and_then(|idx| m.captures().iter().find(|c| c.index == idx).map(|c| c.node));
         let node = if language == Language::Python && m.pattern_index == 11 {
             let Some(base) = python_base_name(ref_cap.node) else {
@@ -1410,6 +1542,22 @@ fn tree_references(
         if language == Language::TypeScript && m.pattern_index == 21 && ts_type_is_declaration(node)
         {
             continue;
+        }
+        if language == Language::Python {
+            if m.pattern_index == 13 {
+                if let Some(class) = node.parent()
+                    && class.kind() == "class_definition"
+                {
+                    python_names.insert(crate::parse::node_text_lossy(&node, source));
+                    continue;
+                }
+                rhs = python_class_use_root(node, source);
+                if rhs.is_none() {
+                    continue;
+                }
+            }
+            python_names.extend(python_import_local(m.pattern_index, &node, source));
+            python_glob |= matches!(m.pattern_index, 1 | 6) && python_import_is_glob(&node);
         }
         // Patterns 10-22 record no catch types, so the relative-name arm
         // does not either.
@@ -1490,6 +1638,18 @@ fn tree_references(
             if !rhs_bound {
                 continue;
             }
+        }
+
+        // A class use names something this file imports or defines; builtins,
+        // locals, and type variables stay out of the table.
+        if language == Language::Python
+            && p.pattern == 13
+            && !python_glob
+            && !p.rhs.is_some_and(|root| {
+                python_names.contains(&crate::parse::node_text_lossy(&root, source))
+            })
+        {
+            continue;
         }
 
         // Pattern 16 (JS and TS): a member expression in callee position is
@@ -1581,13 +1741,7 @@ fn tree_references(
                 }
             }
             Language::Python if matches!(p.pattern, 1 | 6) => {
-                let glob = ref_node.parent().is_some_and(|statement| {
-                    let mut cursor = statement.walk();
-                    statement
-                        .named_children(&mut cursor)
-                        .any(|child| child.kind() == "wildcard_import")
-                });
-                if glob {
+                if python_import_is_glob(&ref_node) {
                     let separator = if stripped.ends_with('.') { "" } else { "." };
                     format!("{stripped}{separator}*")
                 } else {
@@ -2040,6 +2194,92 @@ function later() { (function* () { require('./nested'); })().next(); }
                 assert_eq!(lazy_flags(&refs, name), vec![false], "{language:?}: {name}");
             }
         }
+    }
+
+    fn python_class_uses(source: &str) -> Vec<(String, u32)> {
+        refs_from_source(source, Language::Python)
+            .into_iter()
+            .filter(|r| r.kind == ReferenceKind::TypeHint)
+            .map(|r| (r.to_name, r.line))
+            .collect()
+    }
+
+    #[test]
+    fn python_class_uses_cover_annotations_except_values_and_arguments() {
+        for (line, names) in [
+            ("def f(x: core.Box): ...", &["Box"][..]),
+            ("def f(x: core.Box = None) -> Boom: ...", &["Box", "Boom"]),
+            ("def f(*xs: core.Box, **ys: Boom): ...", &["Box", "Boom"]),
+            ("x: core.Box | None = None", &["Box"]),
+            ("x: dict[str, core.Box[Boom]]", &["Box", "Boom"]),
+            ("x: core.URL", &["URL"]),
+            ("x = isinstance(y, (core.Box, Boom))", &["Box", "Boom"]),
+            ("with raises(core.Boom) as e: ...", &["Boom"]),
+            ("f(cls=core.Box)", &["Box"]),
+            ("x = core.sub.Box", &["Box"]),
+            ("x = core.Box.create()", &["Box"]),
+            ("x = m._Box", &["_Box"]),
+            (
+                "class A(Base[core.Box], metaclass=core.Meta): ...",
+                &["Box", "Meta"],
+            ),
+        ] {
+            let source =
+                format!("import core, mod.sub as m\nfrom core import Boom, Base\n{line}\n");
+            let uses = python_class_uses(&source);
+            let expected: Vec<_> = names.iter().map(|name| (name.to_string(), 3)).collect();
+            assert_eq!(uses, expected, "{line}");
+        }
+        for clause in [
+            "except core.Boom:",
+            "except core.Boom as e:",
+            "except (core.Boom, ValueError) as e:",
+            "except* core.Boom:",
+        ] {
+            let source = format!("import core\ntry:\n    pass\n{clause}\n    pass\n");
+            assert_eq!(
+                python_class_uses(&source),
+                [("Boom".to_string(), 4)],
+                "{clause}"
+            );
+        }
+    }
+
+    #[test]
+    fn python_class_uses_skip_other_reference_kinds_values_and_unbound_names() {
+        for line in [
+            "core.Box()",
+            "Boom()",
+            "@core.Box\ndef f(): ...",
+            "class A(core.Box): ...",
+            "class A(core.Box[int], (Boom)): ...",
+            "x: int = Local",
+            "x: 'core.Box'",
+            "def f(Boom): ...",
+            "f(Boom=1)",
+            "Boom = 1",
+            "for Boom in y: ...",
+            "x = core.helper",
+            "f(core.LIMIT, core)",
+            "x = self.Box",
+            "x = make().Box",
+            "del x",
+        ] {
+            let source = format!("import core\nfrom core import Boom\n{line}\n");
+            assert_eq!(python_class_uses(&source), [], "{line}");
+        }
+    }
+
+    #[test]
+    fn python_class_uses_reach_file_local_classes_and_wildcard_names() {
+        assert_eq!(
+            python_class_uses("class Box: ...\ndef f(x: Box, y: Other): ...\n"),
+            [("Box".to_string(), 2)]
+        );
+        assert_eq!(
+            python_class_uses("from core import *\ndef f(x: Box): ...\n"),
+            [("Box".to_string(), 2)]
+        );
     }
 
     #[test]

@@ -549,6 +549,54 @@ fn python_local_aliases_and_class_receivers_keep_genuine_calls() {
 }
 
 #[test]
+fn python_class_uses_without_a_call_reach_impact_through_the_import() {
+    let core = "class Box: ...\nclass Boom(Exception): ...\ndef Maker(): ...\n";
+    let uses = "def f(x: core.Box):\n    try:\n        g(core.Maker)\n    except core.Boom:\n        pass\n";
+    let (_root, db) = project(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/core.py", core),
+        ("other/__init__.py", ""),
+        ("other/core.py", core),
+        ("dotted.py", &format!("from pkg import core\n{uses}")),
+        ("renamed.py", &format!("import pkg.core as core\n{uses}")),
+        (
+            "argument.py",
+            "import pkg.core\nisinstance(1, pkg.core.Box)\nraises(pkg.core.Boom)\n",
+        ),
+        ("elsewhere.py", &format!("from other import core\n{uses}")),
+    ]);
+    let dependents = |name: &str| {
+        let mut files: Vec<_> = impact_analysis(
+            &db,
+            &ImpactRequest {
+                target: ImpactTarget::Symbol { name: name.into() },
+                depth: 1,
+                source_only: false,
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| row.file_path)
+        .collect();
+        files.sort();
+        files
+    };
+    for class in ["Box", "Boom"] {
+        assert_eq!(
+            dependents(&format!("sym:pkg/core.py#{class}")),
+            ["argument.py", "dotted.py", "renamed.py"],
+            "{class}"
+        );
+        assert_eq!(
+            dependents(&format!("sym:other/core.py#{class}")),
+            ["elsewhere.py"],
+            "{class}"
+        );
+    }
+    assert!(dependents("sym:pkg/core.py#Maker").is_empty());
+}
+
+#[test]
 fn stale_python_binding_evidence_remains_unknown_until_incremental_reparse() {
     let (root, db) = project(&[
         (

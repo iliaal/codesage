@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- After reindexing, `find-references` and `impact` include Python classes named in annotations, `except` clauses, and arguments such as `isinstance(x, core.Box)`.
+
 ## [0.60.0] - 2026-12-19
 
 ### Added
