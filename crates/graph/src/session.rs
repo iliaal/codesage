@@ -108,10 +108,6 @@ impl CompleteRiskRanking {
         &self.test_rows
     }
 
-    pub fn into_rows(self) -> Vec<SessionRiskEntry> {
-        self.rows
-    }
-
     pub(crate) fn assessments(&self) -> &[CachedRiskAssessment] {
         &self.assessments
     }
