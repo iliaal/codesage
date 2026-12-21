@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use codesage_graph::TextEmbedder;
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, ClientRequest, ServerResult};
+use rmcp::model::{
+    CallToolRequestParams, CancelledNotification, CancelledNotificationParam, ClientNotification,
+    ClientRequest, ServerResult,
+};
 use rmcp::service::{PeerRequestOptions, RoleClient, RunningService};
 
 use crate::mcp::params::EmbedTextsResult;
@@ -519,23 +522,46 @@ impl DaemonEmbedder {
         );
         let params = CallToolRequestParams::new("embed_texts").with_arguments(arguments);
         let result = self.rt.block_on(async {
-            // Give rmcp enough headroom to flush `notifications/cancelled` before
-            // the outer timeout cancels the whole transport session.
+            // rmcp's own request timeout only queues `notifications/cancelled`, so
+            // it cannot tell a slow daemon from a stalled transport. Time the
+            // request here and wait for the cancellation write instead: a
+            // transport that cannot flush it within the grace is stalled, and the
+            // outer timeout shuts it down.
             let delivery_grace = Duration::from_millis(250).min(timeout / 2);
+            let request_timeout = timeout.saturating_sub(delivery_grace);
             let operation = async {
                 let request = self
                     .session
                     .client
                     .send_cancellable_request(
                         ClientRequest::CallToolRequest(rmcp::model::Request::new(params)),
-                        PeerRequestOptions::with_timeout(timeout.saturating_sub(delivery_grace)),
+                        PeerRequestOptions::no_options(),
                     )
                     .await
                     .map_err(daemon_service_error)
                     .context("sending daemon embed_texts")?;
-                request
-                    .await_response()
+                let id = request.id.clone();
+                let response = match tokio::time::timeout(request_timeout, request.await_response())
                     .await
+                {
+                    Ok(response) => response,
+                    Err(_) => {
+                        let cancelled =
+                            CancelledNotification::new(CancelledNotificationParam::new(
+                                Some(id),
+                                Some("request timeout".to_owned()),
+                            ));
+                        let _ = self
+                            .session
+                            .client
+                            .send_notification(ClientNotification::CancelledNotification(cancelled))
+                            .await;
+                        Err(rmcp::ServiceError::Timeout {
+                            timeout: request_timeout,
+                        })
+                    }
+                };
+                response
                     .map_err(daemon_service_error)
                     .context("daemon embed_texts failed")
             };
