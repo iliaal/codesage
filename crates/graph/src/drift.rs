@@ -1607,10 +1607,6 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-pub fn drift_log_path(project_root: &Path, project_dir_name: &str) -> PathBuf {
-    project_root.join(project_dir_name).join("drift.log")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

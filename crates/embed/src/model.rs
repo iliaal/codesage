@@ -5409,20 +5409,6 @@ impl Embedder {
         self.planner().plan(texts)
     }
 
-    /// Run inference on one raw-text batch of a [`BatchPlan`], in the order given.
-    pub fn embed_planned_batch(
-        &mut self,
-        texts: &[&str],
-        stats: &mut EmbedStats,
-    ) -> Result<Vec<Vec<f32>>> {
-        let encodings = self
-            .tokenizer
-            .encode_batch(texts.to_vec(), true)
-            .map_err(|e| anyhow::anyhow!("tokenization failed: {e}"))?;
-        let refs: Vec<&tokenizers::Encoding> = encodings.iter().collect();
-        self.embed_encoded_batch(&refs, stats)
-    }
-
     /// Run inference on one pre-tokenized batch of a [`BatchPlan`].
     pub fn embed_encoded_batch(
         &mut self,

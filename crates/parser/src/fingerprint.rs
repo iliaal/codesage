@@ -115,12 +115,6 @@ fn minhash(
     Some(mins)
 }
 
-/// Fingerprint a single definition subtree. `None` when the body is too small
-/// to fingerprint reliably (see [`MIN_LEAF_NODES`]).
-pub fn fingerprint_def(def: &Node) -> Option<(Fingerprint, usize)> {
-    fingerprint_def_with_control(def, None)
-}
-
 fn fingerprint_def_with_control(
     def: &Node,
     control: Option<&codesage_protocol::work::WorkControl>,

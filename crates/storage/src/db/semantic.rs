@@ -640,61 +640,6 @@ impl Database {
         Ok(rows)
     }
 
-    pub fn search_fullscan(
-        &self,
-        embedding_bytes: &[u8],
-        limit: usize,
-        offset: usize,
-        languages: Option<&[&str]>,
-        paths: Option<&[&str]>,
-    ) -> Result<Vec<RawSearchRow>> {
-        if self.chunk_table.is_empty() {
-            return Ok(Vec::new());
-        }
-        let t = quote_ident(&self.chunk_table);
-        let mut conditions = Vec::new();
-        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-        param_values.push(Box::new(embedding_bytes.to_vec()));
-
-        if let Some(langs) = languages
-            && !langs.is_empty()
-        {
-            push_language_filter(&mut conditions, &mut param_values, langs);
-        }
-
-        if let Some(path_patterns) = paths {
-            push_path_glob(&mut conditions, &mut param_values, path_patterns);
-        }
-
-        let where_clause = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", conditions.join(" AND "))
-        };
-
-        let sql = format!(
-            "SELECT file_path, language, content, start_line, end_line,
-                    vec_distance_L2(embedding, ?1) as distance
-             FROM \"{t}\"
-             {where_clause}
-             ORDER BY distance, file_path, start_line, end_line
-             LIMIT ?{} OFFSET ?{}",
-            param_values.len() + 1,
-            param_values.len() + 2,
-        );
-        param_values.push(Box::new(limit as i64));
-        param_values.push(Box::new(offset as i64));
-
-        let params_refs: Vec<&dyn rusqlite::types::ToSql> =
-            param_values.iter().map(|p| p.as_ref()).collect();
-
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params_refs.as_slice(), row_to_raw_search)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
     pub fn filtered_chunk_count(
         &self,
         languages: Option<&[&str]>,

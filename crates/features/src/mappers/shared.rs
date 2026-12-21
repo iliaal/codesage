@@ -7,7 +7,6 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
-use anyhow::Result;
 use codesage_parser::discover::git_info_exclude_path;
 use codesage_protocol::Handle;
 use globset::GlobSet;
@@ -895,32 +894,6 @@ pub fn list_dir_files(
 /// contract as [`list_dir_files`]. Sorted repo-relative paths.
 pub fn list_dir_subdirs(root: &Path, dir: &Path, excludes: Option<&GlobSet>) -> Vec<String> {
     list_dir_children(root, dir, excludes, true, &|_| true)
-}
-
-/// Directory entries in lexicographic path order for deterministic mapping.
-/// Returns an empty vector on I/O error.
-pub fn sorted_read_dir(dir: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort();
-    entries
-}
-
-/// Read a file's contents to a UTF-8 string, returning None on any error
-/// (missing file, binary, permission). Bounded by an internal 1 MB cap so
-/// a stray large generated file doesn't blow up a mapper that only wants
-/// to grep a header.
-pub fn read_to_string_bounded(path: &Path) -> Result<Option<String>> {
-    let meta = match fs::metadata(path) {
-        Ok(m) => m,
-        Err(_) => return Ok(None),
-    };
-    if meta.len() > 1_000_000 {
-        return Ok(None);
-    }
-    Ok(fs::read_to_string(path).ok())
 }
 
 /// Strip line comments beginning with `marker`, preserving double-quoted strings.

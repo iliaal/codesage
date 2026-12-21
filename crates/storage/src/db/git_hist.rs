@@ -1089,18 +1089,6 @@ impl Database {
         }))
     }
 
-    /// The policy the staged rebuild was planned under, if one is staged.
-    pub fn git_history_build_policy(&self) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT policy FROM git_history_build_v2 WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?)
-    }
-
     /// Replace any staged rebuild with one for `commits`, planned under
     /// `policy`, the clone mode and numstat environment its commits' output is
     /// read under. Staged output is kept per environment, so branches whose
@@ -1341,18 +1329,6 @@ impl Database {
                  slice_len = COALESCE(?3, slice_len)
              WHERE id = 1",
             rusqlite::params![note, cause, slice_len.map(|len| len as i64)],
-        )?;
-        Ok(())
-    }
-
-    /// Replace the outcome `from` with `to` on a staged rebuild a pass left
-    /// untouched, keeping any other outcome and its reason.
-    pub fn replace_git_history_build_outcome(&self, from: &str, to: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE git_history_build_v2_progress
-             SET outcome = ?2, stalled = NULL, run_saved = 0, updated_at = unixepoch()
-             WHERE id = 1 AND outcome = ?1",
-            [from, to],
         )?;
         Ok(())
     }
