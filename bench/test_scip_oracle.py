@@ -55,6 +55,8 @@ for symbol, name in {
     "scip-go gomod x v1 `x/y`/Router#Handle().": "Handle",
     "scip-go gomod x v1 `x/y`/Router#": "Router",
     "rust-analyzer cargo x 1 macros/vec!": "vec",
+    "rust-analyzer cargo x 1 de/impl#[Content][Drop]drop().": "drop",
+    "rust-analyzer cargo x 1 de/impl#[`Seq<T>`]next().": "next",
     "scip-typescript npm x 1 src/`a.ts`/`odd name`().": "odd name",
     "scip-typescript npm x 1 src/`a.ts`/LIMIT.": "LIMIT",
     "scip-python python x 1 `x.y`/f().(arg)": None,

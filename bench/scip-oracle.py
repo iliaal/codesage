@@ -128,7 +128,7 @@ def symbol_name(symbol: str) -> str | None:
         start = symbol.rfind("`", 0, end - 1)
         return symbol[start + 1 : end - 1] or None if start >= 0 else None
     start = end
-    while start > 0 and symbol[start - 1] not in "/#.` ":
+    while start > 0 and symbol[start - 1] not in "/#.]` ":
         start -= 1
     return symbol[start:end] or None
 
