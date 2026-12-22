@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.62.0] - 2026-12-22
+
 ### Changed
 
 - `search` ranks better when a reranker is configured. On 752 queries over 16 public repositories, the right file came first for 64.5% instead of 62.1%, and MRR rose from 0.712 to 0.730 with recall@10 unchanged (0.870 and 0.869). Displayed scores, `confidence`, `margin_pct`, and `cliff_at` shift, and `CODESAGE_ADAPTIVE_RERANK` no longer has any effect. No reindexing is needed.
@@ -1712,5 +1714,7 @@ Initial public release.
 
 [0.60.0]: https://github.com/iliaal/codesage/releases/tag/v0.60.0
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.61.0...HEAD
 [0.61.0]: https://github.com/iliaal/codesage/releases/tag/v0.61.0
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.62.0...HEAD
+[0.62.0]: https://github.com/iliaal/codesage/releases/tag/v0.62.0
