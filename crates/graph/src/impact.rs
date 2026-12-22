@@ -163,6 +163,8 @@ pub(crate) struct WalkCache {
     caller_import_loads: usize,
     #[cfg(test)]
     reference_candidate_loads: usize,
+    #[cfg(test)]
+    python_memo_reused_indexed: bool,
 }
 
 impl WalkCache {
@@ -381,6 +383,11 @@ impl WalkCache {
             Some(indexed) => Arc::clone(indexed),
             None => {
                 let indexed = db.python_indexed_files()?;
+                #[cfg(test)]
+                {
+                    self.python_memo_reused_indexed |=
+                        Arc::ptr_eq(&indexed, &db.python_indexed_files()?);
+                }
                 let bytes = indexed.iter().fold(
                     indexed
                         .capacity()
@@ -1155,6 +1162,9 @@ pub(crate) fn impact_analysis_walk_shared(
     cache: Option<&mut WalkCache>,
     runtime_only: bool,
 ) -> Result<WalkOutcome> {
+    // Reuse Python binding and file-set reads across the walk; nested calls
+    // share the caller's scope and only the outermost drop clears it.
+    let _python_memo = db.python_memo_scope();
     let mut local_cache = WalkCache::default();
     let mut cache = Some(cache.unwrap_or(&mut local_cache));
     codesage_protocol::work::checkpoint()?;
@@ -3605,5 +3615,66 @@ mod tests {
             assert_eq!(reasons, expected);
             assert_eq!(out.edge_counts["caller.js"], expected.len() as u32);
         }
+    }
+
+    #[test]
+    fn impact_walk_opens_python_memo_scope_and_preserves_outer_scope() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("lib.py"), "def helper():\n    return 1\n").unwrap();
+        std::fs::write(
+            root.path().join("caller.py"),
+            "from lib import helper\n\ndef run():\n    return helper()\n",
+        )
+        .unwrap();
+        let db_path = root.path().join(".codesage/index.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let db = Database::open(&db_path).unwrap();
+        crate::index::full_index(root.path(), &db, &[], false).unwrap();
+
+        let req = ImpactRequest {
+            target: ImpactTarget::File {
+                path: "lib.py".to_string(),
+            },
+            depth: 1,
+            source_only: false,
+        };
+
+        // Without an outer scope, the walk opens one for itself and drops it on return.
+        let mut cache = WalkCache::default();
+        let unscoped =
+            impact_analysis_walk_shared(&db, &req, MAX_FRONTIER, None, Some(&mut cache), false)
+                .unwrap();
+        assert!(
+            cache.python_memo_reused_indexed,
+            "impact walk must open a PythonMemoScope so db.python_indexed_files() reuses its Arc"
+        );
+        let walk_indexed = cache
+            .python_indexed
+            .clone()
+            .expect("Python walk loads python_indexed");
+        assert!(
+            !Arc::ptr_eq(&walk_indexed, &db.python_indexed_files().unwrap()),
+            "impact walk must drop its PythonMemoScope before returning"
+        );
+
+        // With an outer scope, the walk reuses and preserves it, with identical output.
+        let outer_scope = db.python_memo_scope();
+        let outer_indexed = db.python_indexed_files().unwrap();
+        let mut outer_cache = WalkCache::default();
+        let scoped = impact_analysis_walk_shared(
+            &db,
+            &req,
+            MAX_FRONTIER,
+            None,
+            Some(&mut outer_cache),
+            false,
+        )
+        .unwrap();
+        assert_same_walk(&unscoped, &scoped);
+        assert!(
+            Arc::ptr_eq(&outer_indexed, &db.python_indexed_files().unwrap()),
+            "nested walk scope must not clear an outer PythonMemoScope"
+        );
+        drop(outer_scope);
     }
 }
