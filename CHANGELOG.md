@@ -3,7 +3,7 @@
 ### Changed
 
 - `impact` and `tests-for` open `python_memo_scope()` per walk (reusing outer scopes; over-budget entries still read SQLite). On Django (`bench/impact_memo_bench.py`, 5-run median): `impact --depth 2` took -95.1% time on `functional.py` (29,870 to 1,466 ms) and -86.2% on `http/request.py` (10,805 to 1,491 ms), identical; `tests-for` took -95.1% (28,594 to 1,410 ms; 75 to 84 tests).
-- `search` scales the embedding and reranker scores to the same range before blending them. On 752 queries over 16 public repositories, MRR rose from 0.712 to 0.730 with recall@10 unchanged (0.870 and 0.869). Displayed scores, `confidence`, `margin_pct`, and `cliff_at` shift, and `CODESAGE_ADAPTIVE_RERANK` no longer has any effect.
+- `search` scales the embedding and reranker scores to the same range before blending them. On 752 queries over 16 public repositories, MRR rose from 0.712 to 0.730 with recall@10 unchanged (0.870 and 0.869). Displayed scores, `confidence`, `margin_pct`, and `cliff_at` shift, and `CODESAGE_ADAPTIVE_RERANK` no longer has any effect. No reindexing is needed.
 
 ### Fixed
 
