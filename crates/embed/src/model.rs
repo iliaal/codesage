@@ -11539,7 +11539,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg(not(target_vendor = "apple"))]
     #[cfg(target_os = "linux")]
     #[test]
     fn ort_identity_follows_the_maps_label_and_stays_strict_about_the_device() {
@@ -11578,6 +11577,7 @@ pub(crate) mod tests {
         assert_eq!(mapped_dev_ino_at(maps, 0x1000_1000), None);
     }
 
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn resident_ort_tracker_rejects_post_init_mid_init_unlink_and_path_precedence_drift() {
         let dir = tempfile::tempdir().unwrap();
