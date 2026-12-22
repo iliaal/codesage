@@ -2,6 +2,7 @@
 
 ### Fixed
 
+- After reindexing, `find-references`, `impact`, and `trace` follow Python method calls on parameters and variables with a declared or constructed class (`def f(x: Box)`, `x = Box()`), and calls to methods inherited from indexed base classes.
 - After reindexing, `find-references` and `impact` include Python classes named in annotations, `except` clauses, and arguments such as `isinstance(x, core.Box)`.
 
 ## [0.60.0] - 2026-12-19

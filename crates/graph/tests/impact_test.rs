@@ -84,6 +84,11 @@ fn setup_ambiguous_python_project() -> (tempfile::TempDir, Database) {
         b"from app.models import Cache\n\ndef handle_cache():\n    cache = Cache()\n    return cache.find(\"x\")\n",
     )
     .unwrap();
+    std::fs::write(
+        root.join("app/untyped_controller.py"),
+        b"from app.models import Repository\n\ndef handle_any(store):\n    return store.find(1)\n",
+    )
+    .unwrap();
 
     let db = Database::open_in_memory().unwrap();
     full_index(root, &db, &[], false).unwrap();
@@ -260,10 +265,12 @@ fn impact_by_qualified_python_method_does_not_fallback_to_same_tail_calls() {
     };
 
     let entries = impact_analysis(&db, &req).unwrap();
+    let paths: Vec<&str> = entries.iter().map(|e| e.file_path.as_str()).collect();
 
-    assert!(
-        entries.is_empty(),
-        "qualified dynamic-language methods without exact refs must not report ambiguous bare-name callers: {entries:?}"
+    assert_eq!(
+        paths,
+        ["app/repo_controller.py"],
+        "only the caller whose receiver is a Repository counts: {entries:?}"
     );
 }
 

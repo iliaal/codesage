@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 pub(crate) use codesage_protocol::python::module_candidates;
@@ -42,6 +42,16 @@ fn resolve_target(
     }
     if target.deleted {
         return Ok(Vec::new());
+    }
+    if let Some(members) = target.instance {
+        if members == 0 {
+            return Ok(Vec::new());
+        }
+        let class = resolve_target(db, from, &instance_class(target), &mut visited.clone())?;
+        if class.is_empty() || class.iter().any(|symbol| symbol.kind != SymbolKind::Class) {
+            return Ok(Vec::new());
+        }
+        return resolve_target(db, from, &class_member(target), visited);
     }
     if target.wildcard {
         let Some(module) = &target.module else {
@@ -106,7 +116,10 @@ fn resolve_target(
                 append_suffix(&mut binding, tail);
                 resolve_target(db, from, &binding, visited)
             }
-            None => Ok(Vec::new()),
+            None => Ok(
+                inherited_member(db, owner, member, visited, &mut HashMap::new())?
+                    .unwrap_or_default(),
+            ),
         };
     }
     Ok(symbols
@@ -122,6 +135,118 @@ fn resolve_target(
         })
         .cloned()
         .collect())
+}
+
+/// The target naming the class an instance target was built from.
+fn instance_class(target: &PythonBindingTarget) -> PythonBindingTarget {
+    let mut class = target.clone();
+    for _ in 0..class.instance.take().unwrap_or(0) {
+        let end = class.name.rfind('.').unwrap_or(0);
+        class.name.truncate(end);
+    }
+    class.fallback = target
+        .fallback
+        .as_deref()
+        .map(|fallback| Box::new(instance_class(fallback)));
+    class
+}
+
+/// The same target read as a member of the class itself.
+fn class_member(target: &PythonBindingTarget) -> PythonBindingTarget {
+    let mut member = target.clone();
+    member.instance = None;
+    member.fallback = target
+        .fallback
+        .as_deref()
+        .map(|fallback| Box::new(class_member(fallback)));
+    member
+}
+
+type InheritedMembers = HashMap<(String, String, u32), Option<Vec<Symbol>>>;
+
+/// What `member` names on `class` through its base classes: `None` when no
+/// base defines it, and no symbols when the bases leave it undecided.
+///
+/// A base's own definition wins over every later base. One found further up can
+/// be overridden by a later base, so a different answer there leaves it
+/// undecided, as does a base outside the index that comes first.
+fn inherited_member(
+    db: &Database,
+    class: &Symbol,
+    member: &str,
+    visited: &mut HashSet<(String, String, String)>,
+    seen: &mut InheritedMembers,
+) -> Result<Option<Vec<Symbol>>> {
+    codesage_protocol::work::checkpoint()?;
+    let key = (
+        class.file_path.clone(),
+        class.qualified_name.clone(),
+        class.line_start,
+    );
+    if let Some(answer) = seen.get(&key) {
+        return Ok(answer.clone());
+    }
+    let undecided = Some(Vec::new());
+    if seen.len() >= 32 {
+        return Ok(undecided);
+    }
+    seen.insert(key.clone(), undecided.clone());
+    let head = member.split('.').next().unwrap_or(member);
+    let mut found: Option<Vec<Symbol>> = None;
+    for row in db.python_class_bases(class)? {
+        if defines_no_project_member(db, &row)? {
+            continue;
+        }
+        let bases = resolve_reference(db, &row)?.unwrap_or_default();
+        let [base] = bases.as_slice() else {
+            if found.is_none() {
+                return Ok(undecided);
+            }
+            continue;
+        };
+        if base.kind != SymbolKind::Class {
+            return Ok(undecided);
+        }
+        let own = db
+            .python_class_binding(&base.file_path, &base.qualified_name, base.line_start, head)?
+            .is_some();
+        let answer = if own {
+            Some(resolve_target(
+                db,
+                &base.file_path,
+                &PythonBindingTarget {
+                    name: format!("{}.{member}", base.qualified_name),
+                    definition_line: Some(base.line_start),
+                    ..Default::default()
+                },
+                visited,
+            )?)
+        } else {
+            inherited_member(db, base, member, visited, seen)?
+        };
+        match (&found, answer) {
+            (None, Some(answer)) if own => {
+                found = Some(answer);
+                break;
+            }
+            (None, answer) => found = answer,
+            (Some(first), Some(other)) if *first != other => return Ok(undecided),
+            _ => {}
+        }
+    }
+    seen.insert(key, found.clone());
+    Ok(found)
+}
+
+/// Bases that only mark a class: `object` and those of the typing modules and `abc`.
+fn defines_no_project_member(db: &Database, base: &Reference) -> Result<bool> {
+    let module = db
+        .python_reference_binding(base)?
+        .and_then(|target| target.module);
+    Ok(match module.as_deref() {
+        Some(module) => matches!(module, "abc" | "typing" | "typing_extensions"),
+        None => base.to_name == "object",
+    })
 }
 
 fn resolve_import(
@@ -346,6 +471,9 @@ fn capture_prefix(db: &Database, from: &str, target: &PythonBindingTarget) -> Re
 fn append_suffix(target: &mut PythonBindingTarget, suffix: &str) {
     if suffix.is_empty() {
         return;
+    }
+    if let Some(members) = &mut target.instance {
+        *members += suffix.split('.').count();
     }
     if !target.name.is_empty() {
         target.name.push('.');

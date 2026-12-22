@@ -1,7 +1,7 @@
 use crate::ReferenceKind;
 
 pub const BINDING_INTERPRETATION: &str =
-    "codesage/structural/v1;parser-queries=16;extraction=32;trust-boundaries=10";
+    "codesage/structural/v1;parser-queries=16;extraction=33;trust-boundaries=10";
 
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -67,6 +67,11 @@ pub struct PythonBindingTarget {
     pub captures: Vec<PythonBindingCapture>,
     #[serde(default)]
     pub namespace: Option<Vec<(String, PythonBindingTarget)>>,
+    /// Set when the name reaches a value built from, or annotated with, a class:
+    /// that many trailing segments of `name` are members read off the instance,
+    /// and the segments before them name the class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<usize>,
 }
 
 #[derive(Debug, Clone)]

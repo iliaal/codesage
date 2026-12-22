@@ -548,6 +548,128 @@ fn python_local_aliases_and_class_receivers_keep_genuine_calls() {
     );
 }
 
+fn call_target(db: &Database, name: &str, file: &str) -> Vec<Option<String>> {
+    let mut rows = find_references(
+        db,
+        &FindReferencesRequest {
+            symbol_name: name.into(),
+            kind: Some(ReferenceKind::Call),
+        },
+    )
+    .unwrap()
+    .results;
+    rows.retain(|row| row.from_file == file);
+    rows.sort_by_key(|row| row.line);
+    rows.into_iter().map(|row| row.to).collect()
+}
+
+const BOXES: &str = "class Box:\n    def open(self): ...\nclass Crate:\n    def open(self): ...\nclass Lid(Box): ...\ndef make():\n    return Crate()\nshared = Box()\n";
+
+#[test]
+fn python_receivers_with_a_declared_or_constructed_class_bind_their_methods() {
+    for body in [
+        "from pkg.core import Box\ndef f(x: Box):\n    x.open()\n",
+        "from pkg import core\ndef f(x: core.Box = None):\n    x.open()\n",
+        "from pkg.core import Box\ndef f(x: Box | None):\n    x.open()\n",
+        "from pkg.core import Box\ndef f(x: 'Box | None'):\n    x.open()\n",
+        "from typing import Optional\nfrom pkg.core import Box\ndef f(x: Optional[Box]):\n    x.open()\n",
+        "import typing as t\nfrom pkg.core import Box\ndef f(x: t.Optional[Box]):\n    x.open()\n",
+        "from pkg.core import Box\ndef f():\n    x = Box()\n    x.open()\n",
+        "from pkg.core import Box\ndef f():\n    x = Box()\n    y = x\n    y.open()\n",
+        "from pkg.core import Box, make\ndef f():\n    x: Box = make()\n    x.open()\n",
+        "from pkg import core\ncore.Box().open()\n",
+        "from pkg.core import *\nx = Box()\nx.open()\n",
+        "from pkg.core import shared\nshared.open()\n",
+        "from pkg.core import Lid\ndef f(x: Lid):\n    x.open()\n",
+        "from pkg.core import Box\nclass Shelf:\n    item = Box()\n    def f(self):\n        self.item.open()\n",
+    ] {
+        let (_root, db) = project(&[
+            ("pkg/__init__.py", ""),
+            ("pkg/core.py", BOXES),
+            ("caller.py", body),
+        ]);
+        assert_eq!(
+            call_target(&db, "open", "caller.py"),
+            [Some("sym:pkg/core.py#Box.open".to_string())],
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn python_receivers_of_unknown_class_stay_unbound() {
+    for body in [
+        "from pkg.core import make\ndef f():\n    x = make()\n    x.open()\n",
+        "from pkg.core import make\nmake().open()\n",
+        "from pkg.core import Box, Crate\ndef f(x: Box | Crate):\n    x.open()\n",
+        "from pkg.core import Box\ndef f(x: list[Box]):\n    x.open()\n",
+        "from pkg.core import Box\ndef f(x):\n    x.open()\n",
+        "from pkg.core import Box\ndef f(x: Box):\n    x = other()\n    x.open()\n",
+        "from pkg.core import Box\ndef f(x: Box):\n    x.open.open()\n",
+        "from vendor import Box\ndef f(x: Box):\n    x.open()\n",
+        "from pkg.core import Box as open\ndef f():\n    open = open()\n    open()\n",
+    ] {
+        let (_root, db) = project(&[
+            ("pkg/__init__.py", ""),
+            ("pkg/core.py", BOXES),
+            ("caller.py", body),
+        ]);
+        let targets = call_target(&db, "open", "caller.py");
+        assert!(!targets.is_empty(), "{body}");
+        assert!(targets.iter().all(Option::is_none), "{body}: {targets:?}");
+    }
+}
+
+#[test]
+fn python_inherited_methods_bind_only_when_the_bases_decide_them() {
+    let base = "class Base:\n    def run(self): ...\nclass Middle(Base): ...\nclass Rival(Base):\n    def run(self): ...\nclass Other:\n    def run(self): ...\n";
+    for (imports, bases, expected) in [
+        ("from base import Base", "Base", Some("Base")),
+        ("from base import Middle", "Middle", Some("Base")),
+        ("import base", "base.Middle", Some("Base")),
+        (
+            "from abc import ABC\nfrom base import Base",
+            "ABC, Base",
+            Some("Base"),
+        ),
+        (
+            "from typing import Generic\nfrom base import Base",
+            "Generic[int], Base",
+            Some("Base"),
+        ),
+        ("from base import Base, Other", "Base, Other", Some("Base")),
+        ("from base import Middle, Rival", "Middle, Rival", None),
+        ("from threading import Thread", "Thread", None),
+        (
+            "from threading import Thread\nfrom base import Base",
+            "Thread, Base",
+            None,
+        ),
+        (
+            "from threading import Thread\nfrom base import Base",
+            "Base, Thread",
+            Some("Base"),
+        ),
+        ("", "object", None),
+        ("", "Child", None),
+    ] {
+        let source =
+            format!("{imports}\nclass Child({bases}):\n    def go(self):\n        self.run()\n");
+        let (_root, db) = project(&[("base.py", base), ("child.py", &source)]);
+        let expected = expected.map(|class| format!("sym:base.py#{class}.run"));
+        assert_eq!(
+            call_target(&db, "run", "child.py"),
+            std::slice::from_ref(&expected),
+            "{source}"
+        );
+        assert_eq!(
+            trace(&db, "Child.go", "sym:base.py#Base.run"),
+            expected.is_some(),
+            "{source}"
+        );
+    }
+}
+
 #[test]
 fn python_class_uses_without_a_call_reach_impact_through_the_import() {
     let core = "class Box: ...\nclass Boom(Exception): ...\ndef Maker(): ...\n";
@@ -594,6 +716,29 @@ fn python_class_uses_without_a_call_reach_impact_through_the_import() {
         );
     }
     assert!(dependents("sym:pkg/core.py#Maker").is_empty());
+}
+
+#[test]
+fn python_class_receiver_use_binds_the_class_and_its_method() {
+    let (_root, db) = project(&[
+        ("core.py", "class Box:\n    def create(): ...\n"),
+        ("caller.py", "from core import Box\nBox.create()\n"),
+    ]);
+    let uses = find_references(
+        &db,
+        &FindReferencesRequest {
+            symbol_name: "Box".into(),
+            kind: Some(ReferenceKind::TypeHint),
+        },
+    )
+    .unwrap()
+    .results;
+    assert_eq!(uses.len(), 1);
+    assert_eq!(uses[0].to.as_deref(), Some("sym:core.py#Box"));
+    assert_eq!(
+        call_target(&db, "create", "caller.py"),
+        [Some("sym:core.py#Box.create".to_string())]
+    );
 }
 
 #[test]

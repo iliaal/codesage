@@ -1121,6 +1121,20 @@ impl Database {
         )
     }
 
+    /// The base-class references of one Python class, in declaration order.
+    pub fn python_class_bases(&self, class: &Symbol) -> Result<Vec<Reference>> {
+        self.query_refs(
+            &format!(
+                "SELECT f.path, r.from_symbol, r.to_name, r.kind, r.line, r.col, r.lazy, {REF_IS_TEST_SQL}, r.macro_mask
+             FROM refs r JOIN files f ON r.from_file_id = f.id
+             WHERE f.path = ?1 AND r.kind = 'inheritance' AND r.from_symbol = ?2
+               AND r.line BETWEEN ?3 AND ?4
+             ORDER BY r.line, r.col"
+            ),
+            params![class.file_path, class.qualified_name, class.line_start, class.line_end],
+        )
+    }
+
     /// Whether `refs.macro_mask` exists; an index older than migration
     /// `0036_refs_macro_mask` opened read-only lacks it.
     fn has_ref_macro_mask(&self) -> Result<bool> {

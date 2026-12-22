@@ -14,6 +14,8 @@ enum Value {
     Target(PythonBindingTarget),
     FromImport(PythonBindingTarget),
     Alias(Vec<String>, usize, usize),
+    /// An instance of the class these parts name.
+    Instance(Vec<String>, usize, usize),
     Declaration,
 }
 
@@ -126,13 +128,16 @@ pub fn extract_python_bindings<'a>(
                 ReferenceKind::Call | ReferenceKind::Inheritance | ReferenceKind::TypeHint,
                 Some((node, scope)),
             ) => {
-                let expression = if node.parent().is_some_and(|p| p.kind() == "attribute") {
-                    node.parent().unwrap_or(node)
-                } else {
-                    node
-                };
-                let parts = dotted_parts(expression, source);
-                lexical.resolve(scope, &parts, lexical.start(node), 0)
+                let expression = node
+                    .parent()
+                    .filter(|parent| {
+                        parent.kind() == "attribute"
+                            && parent
+                                .child_by_field_name("attribute")
+                                .is_some_and(|name| name.id() == node.id())
+                    })
+                    .unwrap_or(node);
+                lexical.resolve_expression(scope, expression, lexical.start(node))
             }
             _ => PythonBindingTarget::default(),
         };
@@ -271,7 +276,84 @@ fn dotted_parts(node: Node<'_>, source: &[u8]) -> Vec<String> {
     parts
 }
 
+/// The class a value annotated with `annotation` is an instance of, as dotted
+/// parts; empty when the annotation does not name exactly one.
+fn annotation_class(mut annotation: Node<'_>, source: &[u8]) -> Vec<String> {
+    loop {
+        let mut cursor = annotation.walk();
+        let children: Vec<_> = annotation.named_children(&mut cursor).collect();
+        annotation = match (annotation.kind(), children.as_slice()) {
+            ("identifier" | "attribute", _) => return dotted_parts(annotation, source),
+            ("type" | "parenthesized_expression", [inner]) => *inner,
+            ("binary_operator" | "union_type", [left, right]) => {
+                if node_text_lossy(left, source) == "None" {
+                    *right
+                } else if node_text_lossy(right, source) == "None" {
+                    *left
+                } else {
+                    return Vec::new();
+                }
+            }
+            ("generic_type" | "subscript", [head, argument, ..]) => {
+                let class = dotted_parts(*head, source);
+                if !class.last().is_some_and(|name| {
+                    matches!(
+                        name.as_str(),
+                        "Annotated" | "ClassVar" | "Final" | "Optional"
+                    )
+                }) {
+                    return class;
+                }
+                if argument.kind() == "type_parameter" {
+                    let Some(argument) = argument.named_child(0) else {
+                        return Vec::new();
+                    };
+                    argument
+                } else {
+                    *argument
+                }
+            }
+            ("string", _) => {
+                let text = node_text_lossy(&annotation, source);
+                let mut names = text
+                    .trim_matches(['"', '\''])
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|name| *name != "None");
+                return match (names.next(), names.next()) {
+                    (Some(name), None)
+                        if name.split('.').all(|part| {
+                            !part.is_empty()
+                                && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+                        }) =>
+                    {
+                        name.split('.').map(str::to_string).collect()
+                    }
+                    _ => Vec::new(),
+                };
+            }
+            _ => return Vec::new(),
+        };
+    }
+}
+
+/// Turn a class target into one for an instance of it. Calling a member of
+/// another instance says nothing about the result's type.
+fn mark_instance(target: &mut PythonBindingTarget) {
+    if target.instance.is_some() || (target.module.is_none() && target.definition_line.is_none()) {
+        *target = PythonBindingTarget::default();
+        return;
+    }
+    target.instance = Some(0);
+    if let Some(fallback) = &mut target.fallback {
+        mark_instance(fallback);
+    }
+}
+
 fn append_suffix(target: &mut PythonBindingTarget, suffix: &str) {
+    if let Some(members) = &mut target.instance {
+        *members += suffix.split('.').count();
+    }
     if !target.name.is_empty() {
         target.name.push('.');
     }
@@ -608,11 +690,12 @@ impl<'a> LexicalBindings<'a> {
                         && name.kind() == "identifier"
                     {
                         let name = node_text_lossy(&name, self.source);
-                        let target = if index == 0
+                        let value = if index == 0
                             && self.scopes[scope].class
                             && matches!(name.as_str(), "self" | "cls")
                         {
-                            self.symbols
+                            let target = self
+                                .symbols
                                 .iter()
                                 .filter(|symbol| {
                                     symbol.kind == codesage_protocol::SymbolKind::Class
@@ -626,11 +709,13 @@ impl<'a> LexicalBindings<'a> {
                                     definition_line: Some(symbol.line_start),
                                     ..Default::default()
                                 })
-                                .unwrap_or_default()
+                                .unwrap_or_default();
+                            Value::Target(target)
                         } else {
-                            PythonBindingTarget::default()
+                            self.annotated_value(parameter, scope)
+                                .unwrap_or_else(|| Value::Target(PythonBindingTarget::default()))
                         };
-                        self.add(inner, name, 0, Value::Target(target));
+                        self.add(inner, name, 0, value);
                     }
                 }
             }
@@ -720,7 +805,7 @@ impl<'a> LexicalBindings<'a> {
             } else if node.kind() == "augmented_assignment" {
                 Value::Target(PythonBindingTarget::default())
             } else {
-                rhs.map(|rhs| Value::Alias(dotted_parts(rhs, self.source), self.start(rhs), scope))
+                rhs.map(|rhs| self.assigned_value(node, rhs, scope))
                     .unwrap_or_else(|| Value::Target(PythonBindingTarget::default()))
             };
             let mut binding_scope = scope;
@@ -841,6 +926,30 @@ impl<'a> LexicalBindings<'a> {
         }
         let children = evaluation_children(node);
         pending.extend(children.into_iter().rev().map(|child| (child, scope)));
+    }
+
+    /// An instance of the class in `node`'s type annotation. Type names resolve
+    /// against the finished scope, as postponed and quoted annotations do.
+    fn annotated_value(&self, node: Node<'_>, scope: usize) -> Option<Value> {
+        let class = annotation_class(node.child_by_field_name("type")?, self.source);
+        (!class.is_empty()).then_some(Value::Instance(class, self.complete, scope))
+    }
+
+    fn assigned_value(&self, assignment: Node<'_>, rhs: Node<'_>, scope: usize) -> Value {
+        let parts = dotted_parts(rhs, self.source);
+        if parts.is_empty() {
+            if let Some(value) = self.annotated_value(assignment, scope) {
+                return value;
+            }
+            let value = transparent_expression(rhs);
+            if value.kind() == "call"
+                && let Some(callee) = value.child_by_field_name("function")
+            {
+                let class = dotted_parts(callee, self.source);
+                return Value::Instance(class, self.start(rhs), scope);
+            }
+        }
+        Value::Alias(parts, self.start(rhs), scope)
     }
 
     fn bind_pattern(&mut self, node: Node<'a>, scope: usize, at: usize, value: &Value) {
@@ -1037,6 +1146,41 @@ impl<'a> LexicalBindings<'a> {
         PythonBindingTarget::default()
     }
 
+    /// Resolve a dotted name, or a member read directly off a call:
+    /// `Box().open` is the `open` of an instance of `Box`.
+    fn resolve_expression(
+        &self,
+        scope: usize,
+        expression: Node<'_>,
+        at: usize,
+    ) -> PythonBindingTarget {
+        let mut root = transparent_expression(expression);
+        let mut members = Vec::new();
+        while root.kind() == "attribute" {
+            let (Some(object), Some(member)) = (
+                root.child_by_field_name("object"),
+                root.child_by_field_name("attribute"),
+            ) else {
+                return PythonBindingTarget::default();
+            };
+            members.push(node_text_lossy(&member, self.source));
+            root = transparent_expression(object);
+        }
+        if root.kind() == "call"
+            && !members.is_empty()
+            && let Some(callee) = root.child_by_field_name("function")
+        {
+            let mut target = self.resolve(scope, &dotted_parts(callee, self.source), at, 0);
+            mark_instance(&mut target);
+            if target.instance.is_some() {
+                members.reverse();
+                append_suffix(&mut target, &members.join("."));
+            }
+            return target;
+        }
+        self.resolve(scope, &dotted_parts(expression, self.source), at, 0)
+    }
+
     fn resolve(
         &self,
         mut scope: usize,
@@ -1127,6 +1271,11 @@ impl<'a> LexicalBindings<'a> {
                                 self.symbols,
                             );
                         }
+                        target
+                    }
+                    Value::Instance(class, site, origin) => {
+                        let mut target = self.resolve(*origin, class, *site, depth + 1);
+                        mark_instance(&mut target);
                         target
                     }
                     Value::Declaration => unreachable!(),
