@@ -1064,6 +1064,21 @@ impl RustStdMacroShadows {
         source: &[u8],
         globs: &mut Vec<String>,
     ) {
+        // A list of nested groups can be deeper than the stack.
+        let mut pending = vec![(node, root.map(str::to_string))];
+        while let Some((node, root)) = pending.pop() {
+            self.use_node(node, root.as_deref(), source, globs, &mut pending);
+        }
+    }
+
+    fn use_node<'tree>(
+        &mut self,
+        node: Node<'tree>,
+        root: Option<&str>,
+        source: &[u8],
+        globs: &mut Vec<String>,
+        pending: &mut Vec<(Node<'tree>, Option<String>)>,
+    ) {
         let first_segment = |node: &Node<'_>| {
             let text = crate::parse::node_text_lossy(node, source);
             text.trim_start_matches("::")
@@ -1112,14 +1127,15 @@ impl RustStdMacroShadows {
                     .unwrap_or_default();
                 let root = root.unwrap_or(head.as_str()).to_string();
                 if let Some(list) = node.child_by_field_name("list") {
-                    self.use_tree(list, Some(&root), source, globs);
+                    pending.push((list, Some(root)));
                 }
             }
             "use_list" => {
                 let mut cursor = node.walk();
-                for child in node.named_children(&mut cursor) {
-                    self.use_tree(child, root, source, globs);
-                }
+                pending.extend(
+                    node.named_children(&mut cursor)
+                        .map(|child| (child, root.map(str::to_string))),
+                );
             }
             "use_wildcard" if root.is_none() => {
                 let text = crate::parse::node_text_lossy(&node, source);

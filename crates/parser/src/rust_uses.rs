@@ -11,8 +11,8 @@ use std::rc::Rc;
 
 use anyhow::Result;
 use codesage_protocol::python::{
-    MAX_RECEIVER_CANDIDATES, PythonBindingTarget, PythonBindings, PythonClassBinding,
-    PythonReferenceBinding,
+    MAX_RECEIVER_CANDIDATES, MAX_RECEIVER_SEGMENTS, PythonBindingTarget, PythonBindings,
+    PythonClassBinding, PythonReferenceBinding,
 };
 use codesage_protocol::{Reference, ReferenceKind};
 use tree_sitter::{Node, Tree};
@@ -46,6 +46,53 @@ pub enum RustType {
 
 /// The path of a slice or array type.
 pub const SLICE: &str = "[]";
+
+/// Whether method calls see through the standard type `name` to its first
+/// type argument.
+pub fn hands_out_argument(name: &str) -> bool {
+    matches!(
+        name,
+        "Box"
+            | "Rc"
+            | "Arc"
+            | "Cow"
+            | "Pin"
+            | "Ref"
+            | "RefMut"
+            | "MutexGuard"
+            | "RwLockReadGuard"
+            | "RwLockWriteGuard"
+            | "LazyCell"
+            | "LazyLock"
+    )
+}
+
+/// The class row member that names what `impl Deref` dereferences to.
+pub const DEREFERENCED: &str = "*";
+
+/// The paths `#[derive(..)]` names.
+fn derived(attribute: Node<'_>, source: &[u8]) -> Vec<Vec<String>> {
+    let text = node_text_lossy(&attribute, source);
+    let Some(list) = text
+        .trim_start_matches(['#', '['])
+        .trim_start()
+        .strip_prefix("derive")
+        .and_then(|list| list.trim_start().strip_prefix('('))
+        .and_then(|list| list.split(')').next())
+    else {
+        return Vec::new();
+    };
+    list.split(',')
+        .map(str::trim)
+        .filter(|path| {
+            !path.is_empty()
+                && path
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "_:".contains(c))
+        })
+        .map(split)
+        .collect()
+}
 
 /// Reads `text`, a type as it appears in source.
 pub fn parse_rust_type(text: &str) -> Option<RustType> {
@@ -258,6 +305,9 @@ struct Typed {
     paths: Vec<(Option<String>, String)>,
     /// The type arguments, when the type is written out.
     arguments: Vec<Option<Typed>>,
+    /// The pointer around the type, when a glob may supply a project type of
+    /// that name instead.
+    pointer: Option<String>,
 }
 
 impl Typed {
@@ -265,17 +315,22 @@ impl Typed {
         Self {
             paths: vec![(module, name)],
             arguments: Vec::new(),
+            pointer: None,
         }
     }
 
+    /// `None` for a path longer than the walk follows, so a chain of calls
+    /// costs no more to store than the walk can use.
     fn then(&self, segment: &str) -> Option<Self> {
-        (!self.paths.is_empty()).then(|| Self {
+        let fits = |path: &str| path.matches('.').count() < MAX_RECEIVER_SEGMENTS;
+        (!self.paths.is_empty() && self.paths.iter().all(|(_, path)| fits(path))).then(|| Self {
             paths: self
                 .paths
                 .iter()
                 .map(|(module, path)| (module.clone(), format!("{path}.{segment}")))
                 .collect(),
             arguments: Vec::new(),
+            pointer: None,
         })
     }
 
@@ -296,16 +351,23 @@ impl Typed {
                     .map(|(module, path)| (module.clone(), format!("{path}[0]")))
                     .collect(),
                 arguments: Vec::new(),
+                pointer: None,
             },
         )
     }
 
+    /// `name` around `argument`, which may be unknown.
+    fn wrapped(name: &str, argument: Option<Self>) -> Self {
+        Self {
+            paths: vec![(None, name.to_string())],
+            arguments: vec![argument],
+            pointer: None,
+        }
+    }
+
     /// `name` around the same type argument.
     fn rewrapped(&self, name: &str) -> Option<Self> {
-        Some(Self {
-            paths: vec![(None, name.to_string())],
-            arguments: vec![Some(self.argument()?)],
-        })
+        Some(Self::wrapped(name, self.argument()))
     }
 
     /// The result of a standard library method that hands out the type
@@ -328,6 +390,12 @@ impl Typed {
             ("Mutex" | "RwLock", "lock" | "read" | "write" | "into_inner" | "get_mut") => {
                 self.rewrapped("Result")
             }
+            ("HashMap" | "BTreeMap", "get" | "get_mut" | "remove") => {
+                Some(Self::wrapped("Option", self.arguments.get(1)?.clone()))
+            }
+            ("HashMap" | "BTreeMap", "values" | "values_mut" | "into_values") => {
+                Some(Self::wrapped("Iterator", self.arguments.get(1)?.clone()))
+            }
             (SLICE | "Vec" | "VecDeque", "iter" | "iter_mut" | "into_iter" | "drain")
             | (
                 "Iterator",
@@ -336,6 +404,7 @@ impl Typed {
             (SLICE | "Vec" | "VecDeque", "first" | "last" | "first_mut" | "last_mut" | "pop")
             | ("VecDeque", "front" | "back" | "pop_front" | "pop_back")
             | ("Iterator", "next" | "last" | "find") => self.rewrapped("Option"),
+            (_, "clone") => Some(self.clone()),
             _ => None,
         }
     }
@@ -387,6 +456,11 @@ struct Walker<'a> {
     fragments: RustFragments,
     /// Types by name over all modules; `None` when two declare the name.
     declared: HashMap<String, Option<(usize, Rc<TypeDecl>)>>,
+    /// Constants, statics, and functions by name over all modules, with the
+    /// first written type and its module.
+    values: HashMap<String, Option<(usize, RustType)>>,
+    /// Traits the attributes just read derive for the next item.
+    derives: Vec<Vec<String>>,
     types_read: Cell<usize>,
     lists_read: Cell<usize>,
 }
@@ -407,19 +481,12 @@ pub(crate) fn rust_uses(
         bindings: PythonBindings::default(),
         fragments: RustFragments::new()?,
         declared: HashMap::new(),
+        values: HashMap::new(),
+        derives: Vec::new(),
         types_read: Cell::new(0),
         lists_read: Cell::new(0),
     };
     walker.add_module(tree.root_node(), source, None, Vec::new());
-    for (index, module) in walker.modules.iter().enumerate() {
-        for (name, declaration) in &module.items.types {
-            walker
-                .declared
-                .entry(name.clone())
-                .and_modify(|declared| *declared = None)
-                .or_insert_with(|| Some((index, Rc::clone(declaration))));
-        }
-    }
     walker.scopes.push(Scope {
         module: Some(0),
         ..Scope::default()
@@ -642,6 +709,18 @@ impl Walker<'_> {
             path,
         });
         let items = self.items(body, source, Some(index));
+        for (name, declaration) in &items.types {
+            self.declared
+                .entry(name.clone())
+                .and_modify(|declared| *declared = None)
+                .or_insert_with(|| Some((index, Rc::clone(declaration))));
+        }
+        for (name, ty) in &items.values {
+            let value = self.values.entry(name.clone()).or_default();
+            if value.is_none() {
+                *value = ty.clone().map(|ty| (index, ty));
+            }
+        }
         self.modules[index].items = Rc::new(items);
         index
     }
@@ -1186,11 +1265,28 @@ impl Walker<'_> {
             self.bind(pattern, ty, source);
         }
         match node.kind() {
+            "attribute_item" => {
+                self.derives.extend(derived(node, source));
+                return false;
+            }
+            "macro_definition" => {
+                self.macro_implementations(node, source);
+                return false;
+            }
+            "struct_item" | "enum_item" | "union_item" => {
+                let derives = std::mem::take(&mut self.derives);
+                if let Some(name) = node.child_by_field_name("name") {
+                    let name = identifier(name, source);
+                    for path in derives {
+                        let bound = RustType::Path(path, Vec::new());
+                        self.implements(&name, &name, &bound, node);
+                    }
+                }
+                self.open_item(node, source);
+            }
             "use_declaration"
             | "extern_crate_declaration"
-            | "attribute_item"
             | "inner_attribute_item"
-            | "macro_definition"
             | "macro_invocation"
             | "visibility_modifier"
             | "line_comment"
@@ -1282,7 +1378,7 @@ impl Walker<'_> {
                     self.scope().self_type = Some(Typed::path(None, name));
                 }
             }
-            "struct_item" | "enum_item" | "union_item" | "type_item" | "associated_type" => {
+            "type_item" | "associated_type" => {
                 self.open_item(node, source);
             }
             "closure_expression" => {
@@ -1507,7 +1603,8 @@ impl Walker<'_> {
             Some(module) => is_std_root(module.split("::").next().unwrap_or_default()),
             None => self.declaration(name).is_none(),
         };
-        (std && !name.contains('.')).then_some(name.as_str())
+        // A path past the type, or the result of a function, is no such name.
+        (std && !name.contains(['.', '('])).then_some(name.as_str())
     }
 
     fn self_type(&self) -> Option<Typed> {
@@ -1578,15 +1675,19 @@ impl Walker<'_> {
         };
         let path = match named {
             Named::Local => return None,
-            Named::Item(path) | Named::Globbed(path) => path,
-            Named::Outside(path) => {
-                // Method calls see through these three.
-                if matches!(parent_and_leaf(&path).1.as_str(), "Box" | "Rc" | "Arc")
+            Named::Item(path) => path,
+            Named::Outside(ref path) | Named::Globbed(ref path) => {
+                let pointer = parent_and_leaf(path).1;
+                if hands_out_argument(&pointer)
                     && let Some(argument) = arguments.first()
                 {
-                    return self.typed(argument, declared, depth + 1);
+                    let globbed = matches!(named, Named::Globbed(_));
+                    return self.typed(argument, declared, depth + 1).map(|ty| Typed {
+                        pointer: globbed.then_some(pointer),
+                        ..ty
+                    });
                 }
-                path
+                path.clone()
             }
         };
         let arguments: Vec<Option<Typed>> = arguments
@@ -1614,6 +1715,7 @@ impl Walker<'_> {
         Some(Typed {
             paths: vec![parent_and_leaf(&path)],
             arguments,
+            pointer: None,
         })
     }
 
@@ -1634,6 +1736,7 @@ impl Walker<'_> {
         (!paths.is_empty()).then_some(Typed {
             paths,
             arguments: Vec::new(),
+            pointer: None,
         })
     }
 
@@ -1672,14 +1775,7 @@ impl Walker<'_> {
                 }
                 match self.lookup(std::slice::from_ref(&name), Namespace::Value) {
                     Named::Item(path) if !path.contains("::") => {
-                        let mut values =
-                            self.modules
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(index, module)| {
-                                    Some((index, module.items.values.get(&path)?.clone()?))
-                                });
-                        match values.next() {
+                        match self.values.get(&path).cloned().flatten() {
                             Some((module, ty)) => {
                                 let declared = Declared {
                                     module,
@@ -1738,21 +1834,24 @@ impl Walker<'_> {
                     "field_expression" => {
                         let owner = inner(function.child_by_field_name("value")?)?;
                         let method = identifier(function.child_by_field_name("field")?, source);
-                        let contained = match self.outside(&owner) {
-                            Some(name) => owner.contained(name, &method),
-                            None if matches!(method.as_str(), "unwrap" | "expect") => {
-                                owner.unwrapped()
-                            }
-                            None => None,
-                        };
-                        if contained.is_some() {
-                            return contained;
+                        if let Some(name) = self.outside(&owner) {
+                            // Any other result of the standard library is unknown.
+                            return owner.contained(name, &method);
+                        }
+                        if matches!(method.as_str(), "unwrap" | "expect")
+                            && let Some(unwrapped) = owner.unwrapped()
+                        {
+                            return Some(unwrapped);
                         }
                         owner.then(&format!("{method}()"))
                     }
                     "identifier" | "scoped_identifier" => {
                         let path = path_segments(function, source, true)?;
-                        self.call_result(path)
+                        let argument = || {
+                            let arguments = field("arguments")?;
+                            inner(arguments.named_child(0)?)
+                        };
+                        self.call_result(path, argument)
                     }
                     _ => None,
                 }
@@ -1784,18 +1883,44 @@ impl Walker<'_> {
         self.typed(&RustType::Path(path, arguments), None, 0)
     }
 
-    fn call_result(&self, path: Vec<String>) -> Option<Typed> {
+    /// `argument` types the first argument of the call.
+    fn call_result(
+        &self,
+        path: Vec<String>,
+        argument: impl FnOnce() -> Option<Typed>,
+    ) -> Option<Typed> {
         let last = path.last()?.clone();
         if capitalized(&last) {
-            return match path.len() {
-                // `Some(..)` and `Ok(..)` name no type of the file.
-                1 if matches!(self.lookup(&path, Namespace::Type), Named::Outside(_)) => None,
-                _ => self.constructed(path, Vec::new()),
-            };
+            if path.len() == 1 && matches!(self.lookup(&path, Namespace::Type), Named::Outside(_)) {
+                return match last.as_str() {
+                    "Some" => Some(Typed::wrapped("Option", argument())),
+                    "Ok" => Some(Typed::wrapped("Result", argument())),
+                    _ => None,
+                };
+            }
+            return self.constructed(path, Vec::new());
         }
         if path.len() > 1 && capitalized(&path[path.len() - 2]) {
             let owner = RustType::Path(path[..path.len() - 1].to_vec(), Vec::new());
-            return self.typed(&owner, None, 0)?.then(&format!("{last}()"));
+            let owner = self.typed(&owner, None, 0)?;
+            let Some(name) = self.outside(&owner) else {
+                return owner.then(&format!("{last}()"));
+            };
+            return match (name, last.as_str()) {
+                // Method calls see through these three.
+                ("Box" | "Rc" | "Arc", "new" | "clone" | "from" | "pin") => argument(),
+                ("Cell" | "RefCell" | "Mutex" | "RwLock", "new") => Some(Typed {
+                    paths: owner.paths.clone(),
+                    arguments: vec![argument()],
+                    pointer: None,
+                }),
+                (
+                    "String" | "PathBuf" | "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap"
+                    | "BTreeSet",
+                    "new" | "with_capacity" | "default" | "from",
+                ) => Some(owner.clone()),
+                _ => None,
+            };
         }
         match self.lookup(&path, Namespace::Value) {
             Named::Item(path) | Named::Globbed(path) => {
@@ -1847,11 +1972,14 @@ impl Walker<'_> {
             return;
         };
         let method = identifier(name, source);
-        let Some(target) = self
-            .expression(value, source, 0)
-            .and_then(|receiver| receiver.then(&method))
-            .and_then(|receiver| PythonBindingTarget::receiver(receiver.paths))
-        else {
+        let Some(target) = self.expression(value, source, 0).and_then(|receiver| {
+            let pointer = receiver.pointer.clone();
+            let mut paths = receiver.then(&method)?.paths;
+            if let Some(pointer) = pointer {
+                paths.insert(0, (None, format!("{pointer}.{method}")));
+            }
+            PythonBindingTarget::receiver(paths)
+        }) else {
             return;
         };
         let (row, col) = self.position(&name, columns);
@@ -1940,7 +2068,146 @@ impl Walker<'_> {
             Named::Local => return,
         };
         let name = parent_and_leaf(&path).1;
+        if let RustType::Path(bound, _) = &bound
+            && bound.last().is_some_and(|bound| bound == "Deref")
+            && matches!(self.lookup(bound, Namespace::Type), Named::Outside(_))
+        {
+            self.dereference(item, &name, &path, source);
+            return;
+        }
         self.implements(&name, &path, &bound, item);
+    }
+
+    /// Records the type `impl Deref for Type` hands the methods of; no name
+    /// when the target is not a single type.
+    fn dereference(&mut self, item: Node<'_>, name: &str, path: &str, source: &[u8]) {
+        let Some(body) = item.child_by_field_name("body") else {
+            return;
+        };
+        let written = body
+            .named_children(&mut body.walk())
+            .find(|item| item.kind() == "type_item")
+            .and_then(|item| rust_type(item.child_by_field_name("type")?, source))
+            .and_then(|ty| self.typed(&ty, None, 0));
+        let to = match written.as_ref().map(|ty| ty.paths.as_slice()) {
+            Some([(module, name)]) => PythonBindingTarget {
+                module: module.clone(),
+                name: name.clone(),
+                ..Default::default()
+            },
+            _ => PythonBindingTarget::default(),
+        };
+        self.bindings.classes.push(PythonClassBinding {
+            qualified_class: name.to_string(),
+            definition_line: item.start_position().row as u32 + 1,
+            name: DEREFERENCED.to_string(),
+            target: PythonBindingTarget {
+                fallback: Some(Box::new(target(path))),
+                ..to
+            },
+        });
+    }
+
+    /// Records the `impl Trait for $type` and `impl Trait for Type` a macro
+    /// writes; `$` stands for the macro variable.
+    fn macro_implementations(&mut self, definition: Node<'_>, source: &[u8]) {
+        let mut tokens: Vec<(String, bool)> = Vec::new();
+        let mut cursor = definition.walk();
+        let mut depth = 0usize;
+        loop {
+            let node = cursor.node();
+            let whole = node.kind() == "metavariable" || node.child_count() == 0;
+            if whole {
+                tokens.push((
+                    node_text_lossy(&node, source),
+                    node.kind() == "metavariable",
+                ));
+            }
+            if !whole && cursor.goto_first_child() {
+                depth += 1;
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if depth == 0 || !cursor.goto_parent() {
+                    self.token_implementations(&tokens, definition);
+                    return;
+                }
+                depth -= 1;
+            }
+        }
+    }
+
+    fn token_implementations(&mut self, tokens: &[(String, bool)], definition: Node<'_>) {
+        /// The path at the start of `tokens` and what follows it, without
+        /// type arguments; `None` where a macro variable or no name stands.
+        fn path(mut tokens: &[(String, bool)]) -> (Option<Vec<String>>, &[(String, bool)]) {
+            let mut path = Vec::new();
+            while let [(text, variable), rest @ ..] = tokens {
+                if *variable {
+                    return (None, rest);
+                }
+                match text.as_str() {
+                    "::" => {}
+                    "<" => {
+                        tokens = angles(tokens);
+                        continue;
+                    }
+                    _ if text.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                        && text != "for" =>
+                    {
+                        path.push(text.clone());
+                    }
+                    _ => break,
+                }
+                tokens = rest;
+            }
+            ((!path.is_empty()).then_some(path), tokens)
+        }
+        /// What follows the `<..>` that `tokens` start with.
+        fn angles(tokens: &[(String, bool)]) -> &[(String, bool)] {
+            let mut open = 0i32;
+            for (index, (text, _)) in tokens.iter().enumerate() {
+                match text.as_str() {
+                    "<" => open += 1,
+                    ">" => open -= 1,
+                    ">>" => open -= 2,
+                    "{" | ";" => return &tokens[index..],
+                    _ => {}
+                }
+                if open <= 0 {
+                    return &tokens[index + 1..];
+                }
+            }
+            &[]
+        }
+        for (index, (text, _)) in tokens.iter().enumerate() {
+            if text != "impl" {
+                continue;
+            }
+            let mut rest = &tokens[index + 1..];
+            if rest.first().is_some_and(|(text, _)| text == "<") {
+                rest = angles(rest);
+            }
+            let (Some(bound), rest) = path(rest) else {
+                continue;
+            };
+            let [(word, _), rest @ ..] = rest else {
+                continue;
+            };
+            if word != "for" {
+                continue;
+            }
+            let bound = RustType::Path(bound, Vec::new());
+            if let [(_, true), ..] = rest {
+                self.implements("$", "$", &bound, definition);
+            } else if let (Some(ty), _) = path(rest)
+                && let Named::Item(path) | Named::Globbed(path) | Named::Outside(path) =
+                    self.lookup(&ty, Namespace::Type)
+            {
+                let name = parent_and_leaf(&path).1;
+                self.implements(&name, &path, &bound, definition);
+            }
+        }
     }
 
     fn implements(&mut self, name: &str, path: &str, bound: &RustType, item: Node<'_>) {
@@ -2027,19 +2294,21 @@ impl Walker<'_> {
         let owner = segments[..last]
             .iter()
             .position(|segment| capitalized(segment));
-        let declares = |declared: fn(&Items, &str) -> bool| {
-            last == 0
-                && self
-                    .modules
-                    .iter()
-                    .map(|module| &module.items)
-                    .chain(self.scopes.iter().filter_map(|scope| scope.block.as_ref()))
-                    .any(|items| declared(items, segments[0]))
+        let in_block = |declared: fn(&Items, &str) -> bool| {
+            self.scopes
+                .iter()
+                .filter_map(|scope| scope.block.as_ref())
+                .any(|items| declared(items, segments[0]))
         };
-        let names_type = if declares(|items, name| items.values.contains_key(name)) {
+        let names_type = if last == 0
+            && (self.values.contains_key(segments[0])
+                || in_block(|items, name| items.values.contains_key(name)))
+        {
             false
         } else {
-            declares(|items, name| items.types.contains_key(name))
+            last == 0
+                && (self.declared.contains_key(segments[0])
+                    || in_block(|items, name| items.types.contains_key(name)))
                 || spelled_as_type(segments[last])
         };
         let mut record = |kind: ReferenceKind, length: usize| {
@@ -2391,6 +2660,28 @@ mod tests {
     }
 
     #[test]
+    fn rust_receiver_paths_are_stored_only_as_long_as_the_walk_follows() {
+        let source = |calls: usize| {
+            format!(
+                "use a::S;\nfn f() {{\n    let x = S;\n{}    x.go();\n}}\n",
+                "    let x = x.with(1);\n".repeat(calls)
+            )
+        };
+        assert_eq!(receivers(&source(MAX_RECEIVER_SEGMENTS - 1)).len(), 1);
+        assert!(receivers(&source(MAX_RECEIVER_SEGMENTS)).is_empty());
+        let (_, bindings) = scan(&source(2_000));
+        assert!(bindings.references.len() <= MAX_RECEIVER_SEGMENTS);
+    }
+
+    #[test]
+    fn rust_nested_use_groups_do_not_overflow_the_stack() {
+        let (open, close) = ("a::{".repeat(3_000), "}".repeat(3_000));
+        let source = format!("use {open}S{close};\n");
+        let tree = crate::parse::parse_file(source.as_bytes(), Language::Rust).unwrap();
+        RustStdMacroShadows::scan(tree.root_node(), source.as_bytes());
+    }
+
+    #[test]
     fn rust_receivers_with_too_many_bounds_or_too_much_nesting_have_no_binding() {
         let wide = vec!["a::B"; 8_000].join(" + ");
         assert!(receivers(&format!("fn f<T: {wide}>(x: T) {{ x.go(); }}\n")).is_empty());
@@ -2430,6 +2721,26 @@ mod tests {
     #[test]
     fn rust_receivers_are_typed_by_what_the_source_declares() {
         for (source, expected) in [
+            (
+                "use a::S;\nfn f(x: std::sync::MutexGuard<'_, S>) { x.go(); }\n",
+                "a|S.go",
+            ),
+            (
+                "use a::S;\nfn near() -> Option<S> { None }\nfn f() { near().unwrap().go(); }\n",
+                "near()[0].go",
+            ),
+            (
+                "use a::S;\nfn near() -> S { S }\nfn f() { near().go(); }\n",
+                "near().go",
+            ),
+            (
+                "use a::S;\nuse super::*;\nfn f(x: Arc<S>) { x.go(); }\n",
+                "Arc.go or a|S.go",
+            ),
+            (
+                "use a::S;\nuse super::*;\nstruct Box<T>(T);\nfn f(x: Box<S>) { x.go(); }\n",
+                "Box.go",
+            ),
             (
                 "use a::S;\nfn f(x: Option<&S>) { x.map_or(true, |y| y.go()); }\n",
                 "a|S.go",

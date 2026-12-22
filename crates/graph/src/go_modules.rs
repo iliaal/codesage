@@ -819,7 +819,7 @@ impl GoCalls {
             return Ok(methods.as_ref().clone());
         }
         file.clone_into(&mut self.caller);
-        let methods = Arc::new(bind_method(db, self, file, target)?);
+        let methods = Arc::new(bind_method(db, self, file, target)?.unwrap_or_default());
         if !self.undecided {
             let bytes =
                 codesage_protocol::symbols_heap_bytes(&methods) + key.0.len() + key.1.len() + 48;

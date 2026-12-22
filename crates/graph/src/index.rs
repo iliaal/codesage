@@ -136,25 +136,24 @@ fn populate_from_symbol(symbols: &[Symbol], refs: &mut [Reference]) -> Result<()
     if symbols.is_empty() {
         return Ok(());
     }
-    for r in refs.iter_mut() {
+    let start = |symbol: &Symbol| (symbol.line_start, symbol.col_start);
+    let end = |symbol: &Symbol| (symbol.line_end, symbol.col_end);
+    // Outer before inner; of two equal spans the first listed comes last.
+    let mut outer_first: Vec<&Symbol> = symbols.iter().rev().collect();
+    outer_first.sort_by_key(|symbol| (start(symbol), std::cmp::Reverse(end(symbol))));
+    let mut in_order: Vec<&mut Reference> = refs.iter_mut().collect();
+    in_order.sort_by_key(|r| (r.line, r.col));
+    let mut upcoming = outer_first.into_iter().peekable();
+    let mut open: Vec<&Symbol> = Vec::new();
+    for r in in_order {
         codesage_protocol::work::checkpoint()?;
         let position = (r.line, r.col);
-        let mut best: Option<&Symbol> = None;
-        for s in symbols {
-            let start = (s.line_start, s.col_start);
-            let end = (s.line_end, s.col_end);
-            if start <= position && position < end {
-                match best {
-                    Some(b)
-                        if (b.line_start, b.col_start) > start
-                            || ((b.line_start, b.col_start) == start
-                                && (b.line_end, b.col_end) <= end) => {}
-                    _ => best = Some(s),
-                }
-            }
+        while let Some(symbol) = upcoming.next_if(|symbol| start(symbol) <= position) {
+            open.push(symbol);
         }
-        if let Some(s) = best {
-            r.from_symbol = Some(s.qualified_name.clone());
+        while open.pop_if(|symbol| end(symbol) <= position).is_some() {}
+        if let Some(symbol) = open.last() {
+            r.from_symbol = Some(symbol.qualified_name.clone());
         }
     }
     Ok(())

@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
-use codesage_parser::rust_uses::{RustType, SLICE, parse_rust_type};
+use codesage_parser::rust_uses::{
+    DEREFERENCED, RustType, SLICE, hands_out_argument, parse_rust_type,
+};
 use codesage_protocol::python::PythonBindingTarget;
 use codesage_protocol::{Language, Reference, ReferenceKind, Symbol, SymbolKind, Visibility};
 use codesage_storage::Database;
@@ -28,6 +30,8 @@ const MAX_CHAIN: usize = 32;
 const MAX_MANIFESTS: usize = 256;
 /// Supertraits followed for one method.
 const MAX_TRAITS: usize = 32;
+/// `Deref` implementations followed for one method.
+const MAX_DEREFERENCES: usize = 4;
 
 /// The items a path's last segment may name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -79,6 +83,8 @@ struct Package {
     name: String,
     proc_macro: bool,
     dependencies: HashMap<String, String>,
+    /// Dependencies outside the project.
+    external: HashSet<String>,
 }
 
 struct Implementation {
@@ -108,6 +114,66 @@ fn capitalized(segment: &str) -> bool {
 
 fn is_std(segment: &str) -> bool {
     matches!(segment, "std" | "core" | "alloc" | "proc_macro")
+}
+
+/// Whether `name`, which nothing in the project supplies, is a standard type
+/// or trait that a file names without a path to it.
+fn is_std_type(name: &str) -> bool {
+    matches!(
+        name,
+        "Rc" | "Arc"
+            | "Option"
+            | "Result"
+            | "Vec"
+            | "String"
+            | "Box"
+            | "Iterator"
+            | "IntoIterator"
+            | "DoubleEndedIterator"
+            | "ExactSizeIterator"
+            | "Clone"
+            | "Copy"
+            | "Send"
+            | "Sync"
+            | "Sized"
+            | "Drop"
+            | "Fn"
+            | "FnMut"
+            | "FnOnce"
+            | "AsRef"
+            | "AsMut"
+            | "Into"
+            | "From"
+            | "TryFrom"
+            | "TryInto"
+            | "FromIterator"
+            | "Extend"
+            | "Default"
+            | "Eq"
+            | "PartialEq"
+            | "Ord"
+            | "PartialOrd"
+            | "ToOwned"
+            | "ToString"
+            | "str"
+            | "char"
+            | "bool"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+            | SLICE
+    )
 }
 
 fn directory(file: &str) -> &str {
@@ -174,6 +240,10 @@ pub(super) struct RustPaths {
     /// By type name, then by type, as indices into `implementations`.
     implementors: HashMap<String, Arc<HashMap<OwnerKey, Vec<usize>>>>,
     resolved: HashMap<(String, String, Want), Vec<Symbol>>,
+    /// Paths by file that name something outside the project.
+    outside: HashSet<(String, String)>,
+    /// The `Target` of a type's `Deref`, with the file that writes it.
+    dereferenced: HashMap<OwnerKey, (String, PythonBindingTarget)>,
 }
 
 /// [`RustPaths`] over one project's module map.
@@ -188,6 +258,9 @@ struct Trail {
     globs: usize,
     /// Paths the walk is inside of.
     depth: usize,
+    /// Whether an import led out of the project, which answers what the path
+    /// names although the index holds no definition.
+    outside: bool,
 }
 
 impl RustScope<'_> {
@@ -207,7 +280,7 @@ impl RustScope<'_> {
                     let found = self.named(db, &row.from_file, &joined(&target), Want::Any)?;
                     return Ok((found.len() == 1).then_some(found));
                 }
-                return bind_method(db, self, &row.from_file, &target).map(Some);
+                return bind_method(db, self, &row.from_file, &target);
             }
             ReferenceKind::TypeHint => Want::Type,
             ReferenceKind::ValueUse => Want::Value,
@@ -250,6 +323,7 @@ impl RustScope<'_> {
             visited: HashSet::new(),
             globs: 0,
             depth: 0,
+            outside: false,
         };
         let found = if let [name] = segments.as_slice() {
             let items = self.file(db, file)?;
@@ -273,8 +347,28 @@ impl RustScope<'_> {
             self.path(db, file, &segments, want, &mut trail)?
         };
         let found = distinct(found);
+        if found.is_empty() && (trail.outside || segments.len() == 1 && is_std_type(segments[0])) {
+            self.paths
+                .outside
+                .insert((file.to_string(), path.to_string()));
+        }
         self.paths.resolved.insert(key, found.clone());
         Ok(found)
+    }
+
+    /// Whether `head`, the first segment of a path in `file`, is a crate that
+    /// is no part of the project.
+    fn is_external(&mut self, db: &Database, file: &str, head: &str) -> Result<bool> {
+        if is_std(head) {
+            return Ok(true);
+        }
+        if head.is_empty() || matches!(head, "crate" | "self" | "super") || capitalized(head) {
+            return Ok(false);
+        }
+        Ok(match self.package(db, file)? {
+            Some(package) => package.external.contains(&head.replace('-', "_")),
+            None => self.library(db, file, head)?.is_none(),
+        })
     }
 
     fn file(&mut self, db: &Database, file: &str) -> Result<Arc<FileItems>> {
@@ -370,7 +464,10 @@ impl RustScope<'_> {
             };
         }
         match *head {
-            "" => return self.crate_item(db, file, rest, want, trail),
+            "" => {
+                trail.outside |= self.is_external(db, file, rest[0])?;
+                return self.crate_item(db, file, rest, want, trail);
+            }
             "crate" => {
                 let mut found = Vec::new();
                 for root in self.roots(db, file)? {
@@ -393,7 +490,11 @@ impl RustScope<'_> {
             _ => {}
         }
         let found = self.within(db, file, None, segments, want, false, trail)?;
-        if !found.is_empty() || is_std(head) {
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        if self.is_external(db, file, head)? {
+            trail.outside = true;
             return Ok(found);
         }
         let found = self.crate_item(db, file, segments, want, trail)?;
@@ -438,7 +539,7 @@ impl RustScope<'_> {
         let found = self.within(db, root, None, segments, want, true, trail)?;
         // A glob may not reach the name at all.
         let guess = trail.globs > 0 && segments.len() == 1;
-        if !found.is_empty() || guess {
+        if !found.is_empty() || guess || trail.outside {
             return Ok(found);
         }
         for library in self.reexported(db, root)? {
@@ -606,7 +707,7 @@ impl RustScope<'_> {
         let mut found = Vec::new();
         for glob in &items.globs {
             let mut path: Vec<&str> = glob.split("::").collect();
-            if is_std(path[0]) {
+            if self.is_external(db, file, path[0])? {
                 continue;
             }
             path.extend_from_slice(segments);
@@ -890,13 +991,22 @@ impl RustScope<'_> {
             }
             return Ok(package.dependencies.get(&name).cloned());
         }
-        // No manifest to read: go by the directory a library sits in.
+        // A file outside every package: go by the names of the libraries.
         if self.paths.libraries.is_none() {
             let mut libraries = HashMap::new();
             for path in db.indexed_files_with_prefix("")? {
                 if let Some(package) = path.strip_suffix("/src/lib.rs") {
-                    let name = package.rsplit('/').next().unwrap_or(package);
-                    libraries.insert(name.replace('-', "_"), path.clone());
+                    let name = match self.manifest(db, package) {
+                        Some(manifest) if manifest.get("package").is_some() => {
+                            library_of(package, &manifest).0
+                        }
+                        _ => package
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(package)
+                            .replace('-', "_"),
+                    };
+                    libraries.insert(name, path.clone());
                 }
             }
             self.paths.libraries = Some(Arc::new(libraries));
@@ -993,6 +1103,7 @@ impl RustScope<'_> {
                 .and_then(toml::Value::as_bool)
                 == Some(true),
             dependencies: HashMap::new(),
+            external: HashSet::new(),
         };
         let mut tables = vec![manifest];
         tables.extend(
@@ -1010,10 +1121,13 @@ impl RustScope<'_> {
                     .into_iter()
                     .flatten()
                 {
-                    if let Some((name, library)) =
-                        self.dependency(db, directory, key, dependency)?
-                    {
-                        package.dependencies.entry(name).or_insert(library);
+                    match self.dependency(db, directory, key, dependency)? {
+                        Some((name, library)) => {
+                            package.dependencies.entry(name).or_insert(library);
+                        }
+                        None => {
+                            package.external.insert(key.replace('-', "_"));
+                        }
                     }
                 }
             }
@@ -1082,11 +1196,16 @@ impl RustScope<'_> {
             return Ok(Arc::clone(implementations));
         }
         let mut found: HashMap<String, Vec<Implementation>> = HashMap::new();
+        let mut dereferenced = Vec::new();
         for (file, member, _, target) in db.class_member_bindings(Language::Rust)? {
-            let Some((name, _)) = member.rsplit_once('.') else {
+            let Some((name, member)) = member.rsplit_once('.') else {
                 continue;
             };
             let ty = target.fallback.as_deref();
+            if member == DEREFERENCED {
+                dereferenced.push((file, ty.map(joined).unwrap_or_default(), target));
+                continue;
+            }
             let mut required = Vec::new();
             let mut bound = ty.and_then(|ty| ty.fallback.as_deref());
             while let Some(target) = bound {
@@ -1103,9 +1222,34 @@ impl RustScope<'_> {
                     required,
                 });
         }
+        for (file, ty, target) in dereferenced {
+            for key in self.owner_keys(db, &file, &ty)? {
+                self.paths
+                    .dereferenced
+                    .insert(key, (file.clone(), target.clone()));
+            }
+        }
         let found = Arc::new(found);
         self.paths.implementations = Some(Arc::clone(&found));
         Ok(found)
+    }
+
+    /// What `owner` dereferences to: `Some(None)` when it does, to a type out
+    /// of reach.
+    fn dereferenced(
+        &mut self,
+        db: &Database,
+        owner: &Receiver,
+    ) -> Result<Option<Option<Receiver>>> {
+        self.implementations(db)?;
+        let Some((file, target)) = self.paths.dereferenced.get(&owner_key(owner)).cloned() else {
+            return Ok(None);
+        };
+        if target.name.is_empty() {
+            return Ok(Some(None));
+        }
+        self.named_type(db, &file, target.module.as_deref(), &target.name)
+            .map(Some)
     }
 
     /// The keys of the type that `path`, written at an impl in `file`, names:
@@ -1174,6 +1318,35 @@ impl RustScope<'_> {
             .get(&owner_key(owner))
             .cloned()
             .unwrap_or_default())
+    }
+
+    /// Those of `found`, `owner`'s methods `name`, that stand in no file that
+    /// implements a trait with that method for `owner`: Rust prefers a type's
+    /// own method to a trait's. All of them when that leaves none.
+    fn inherent_methods(
+        &mut self,
+        db: &Database,
+        owner: &Receiver,
+        name: &str,
+        found: Vec<Symbol>,
+    ) -> Result<Vec<Symbol>> {
+        let implementations = self.implementations(db)?;
+        let mut implementing = HashSet::new();
+        for index in self.implementors(db, &implementations, owner)? {
+            let implementation = &implementations[type_name(owner)][index];
+            for symbol in self.trait_symbols(db, implementation)? {
+                let implemented = Receiver::Type(Box::new(symbol));
+                if !self.own_methods(db, &implemented, name)?.is_empty() {
+                    implementing.insert(implementation.file.clone());
+                }
+            }
+        }
+        let inherent: Vec<Symbol> = found
+            .iter()
+            .filter(|symbol| !implementing.contains(&symbol.file_path))
+            .cloned()
+            .collect();
+        Ok(if inherent.is_empty() { found } else { inherent })
     }
 
     /// Indices into the implementations of `owner`'s name that are its own.
@@ -1247,6 +1420,20 @@ impl RustScope<'_> {
         Ok(symbols)
     }
 
+    /// Methods `name` of the traits that a macro implements for a macro
+    /// variable; which types it is called with is not known.
+    fn macro_methods(&mut self, db: &Database, name: &str) -> Result<Vec<Symbol>> {
+        let implementations = self.implementations(db)?;
+        let mut found = Vec::new();
+        for implementation in implementations.get("$").into_iter().flatten() {
+            for symbol in self.trait_symbols(db, implementation)? {
+                let owner = Receiver::Type(Box::new(symbol));
+                found.extend(self.own_methods(db, &owner, name)?);
+            }
+        }
+        Ok(found)
+    }
+
     /// Methods `name` that reach `owner` through a trait.
     fn trait_methods(
         &mut self,
@@ -1283,6 +1470,9 @@ impl RustScope<'_> {
                 }
             }
         }
+        if found.is_empty() && matches!(owner, Receiver::Type(_)) {
+            found = self.macro_methods(db, name)?;
+        }
         let found = distinct(found);
         Ok(if found.len() == 1 { found } else { Vec::new() })
     }
@@ -1310,7 +1500,7 @@ impl RustScope<'_> {
                 }
                 RustType::Path(path, arguments) => {
                     let name = path.last().map_or("", String::as_str);
-                    if matches!(name, "Box" | "Rc" | "Arc")
+                    if hands_out_argument(name)
                         && let Some(argument) = arguments.first()
                     {
                         ty = argument;
@@ -1422,7 +1612,9 @@ impl ReceiverScope for RustScope<'_> {
                 .find(|symbol| symbol.file_path == file)
                 .or_else(|| found.first())
             else {
-                return Ok(Some(Receiver::Outside(leaf(&path).to_string())));
+                let name = leaf(&path).to_string();
+                let outside = self.paths.outside.contains(&(file, path));
+                return Ok(outside.then_some(Receiver::Outside(name)));
             };
             // Imports that disagree, as under `cfg`, decide nothing.
             if symbol.file_path != file && found.iter().any(|other| !same_definition(other, symbol))
@@ -1469,11 +1661,44 @@ impl ReceiverScope for RustScope<'_> {
     }
 
     fn methods(&mut self, db: &Database, owner: &Receiver, name: &str) -> Result<Vec<Symbol>> {
-        let own = self.own_methods(db, owner, name)?;
-        if !own.is_empty() {
-            return Ok(own);
+        let mut owner = owner.clone();
+        for _ in 0..MAX_DEREFERENCES {
+            let mut found = self.own_methods(db, &owner, name)?;
+            if found.is_empty() {
+                found = self.trait_methods(db, &owner, name)?;
+            } else if found.len() > 1 {
+                found = self.inherent_methods(db, &owner, name, found)?;
+            }
+            if !found.is_empty() {
+                return Ok(found);
+            }
+            match self.dereferenced(db, &owner)? {
+                Some(Some(target)) => owner = target,
+                _ => break,
+            }
         }
-        self.trait_methods(db, owner, name)
+        Ok(Vec::new())
+    }
+
+    fn may_have(&mut self, db: &Database, owner: &Receiver, name: &str) -> Result<bool> {
+        let mut owner = owner.clone();
+        for _ in 0..MAX_DEREFERENCES {
+            match self.dereferenced(db, &owner)? {
+                Some(Some(target)) => owner = target,
+                Some(None) => return Ok(true),
+                // A type outside the project may have a method of its own that
+                // hides the one a macro gives it.
+                None => {
+                    return Ok(matches!(owner, Receiver::Outside(_))
+                        && !self.macro_methods(db, name)?.is_empty());
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn unreached_binds_by_name(&self) -> bool {
+        true
     }
 
     fn result_type(

@@ -31,6 +31,16 @@ const WORKSPACE: &[(&str, &str)] = &[
          pub struct Option;\n\
          #[derive(Default)]\npub struct Tray;\n\
          impl Tray {\n    pub fn put(&self) {}\n}\n\
+         pub struct Rack {\n    pub tray: std::sync::Mutex<Tray>,\n}\n\
+         pub struct Guard;\n\
+         impl std::ops::Deref for Guard {\n    type Target = Box2;\n    fn deref(&self) -> &Box2 { todo!() }\n}\n\
+         pub fn held() -> Result<std::sync::MutexGuard<'static, Box2>, ()> { todo!() }\n\
+         pub struct Twin;\n\
+         impl Twin {\n    pub fn plan(&self) {}\n}\n\
+         pub trait Planned {\n    fn plan(&self);\n}\n\
+         pub trait Size {\n    fn size(&self);\n}\n\
+         macro_rules! sizes { ($($t:ty),*) => { $(impl Size for $t { fn size(&self) {} })* } }\nsizes!(u8, Lid);\n\
+         #[derive(Tint)]\npub struct Dyed;\n\
          pub trait Tint {\n    fn tint(&self) {}\n}\n\
          impl<T: Open> Tint for T {}\n\
          pub trait Shown {\n    fn shown(&self) {}\n}\n\
@@ -59,7 +69,8 @@ const WORKSPACE: &[(&str, &str)] = &[
     ),
     (
         "crates/app/code/local.rs",
-        "pub struct Here;\nimpl Here {\n    pub fn run(&self) {}\n}\n",
+        "pub struct Here;\nimpl Here {\n    pub fn run(&self) {}\n}\n\
+         use box_core::shape::{Planned, Twin};\nimpl Planned for Twin {\n    fn plan(&self) {}\n}\n",
     ),
 ];
 
@@ -226,6 +237,66 @@ fn rust_std_names_never_bind_to_a_project_type_without_an_import() {
 #[test]
 fn rust_method_calls_bind_to_the_declared_type_of_the_receiver() {
     for (source, name, expected) in [
+        (
+            "use box_core::shape::Twin;\nfn f(x: &Twin) { x.plan(); }\n",
+            "plan",
+            "Twin::plan",
+        ),
+        (
+            "use box_core::shape::held;\nfn f() { let x = held()?; x.run(); }\n",
+            "run",
+            "Box2::run",
+        ),
+        (
+            "use box_core::shape::Box2;\nuse std::sync::Arc;\nfn f() { let x = Arc::new(Box2::new()); x.run(); }\n",
+            "run",
+            "Box2::run",
+        ),
+        (
+            "use box_core::shape::Box2;\nuse std::sync::Arc;\nfn f() { let x = Arc::new(Box2); let y = Arc::clone(&x); y.run(); }\n",
+            "run",
+            "Box2::run",
+        ),
+        (
+            "use box_core::shape::Box2;\nfn f() { let x = std::rc::Rc::new(std::cell::RefCell::new(Box2)); x.borrow_mut().run(); }\n",
+            "run",
+            "Box2::run",
+        ),
+        (
+            "use box_core::shape::Box2;\nuse std::sync::Mutex;\nfn f() { let x = Mutex::new(Box2); x.lock().unwrap().run(); }\n",
+            "run",
+            "Box2::run",
+        ),
+        (
+            "use box_core::shape::Box2;\nuse std::collections::HashMap;\nfn f(x: HashMap<u8, Box2>) { x.get(&1).unwrap().run(); }\n",
+            "run",
+            "Box2::run",
+        ),
+        (
+            "use box_core::shape::Box2;\nfn f() { let x = Some(Box2); if let Some(y) = x { y.run(); } }\n",
+            "run",
+            "Box2::run",
+        ),
+        (
+            "use box_core::shape::Guard;\nfn f(x: &Guard) { x.run(); }\n",
+            "run",
+            "Box2::run",
+        ),
+        (
+            "use box_core::shape::Dyed;\nfn f(x: &Dyed) { x.tint(); }\n",
+            "tint",
+            "Tint::tint",
+        ),
+        (
+            "use box_core::shape::Size;\nfn f(x: u8) { x.size(); }\n",
+            "size",
+            "Size::size",
+        ),
+        (
+            "use box_core::shape::{Lid, Size};\nfn f(x: &Lid) { x.size(); }\n",
+            "size",
+            "Size::size",
+        ),
         (
             "use box_core::shape::Tray;\nfn f() { let x = Tray::default(); x.put(); }\n",
             "put",
@@ -486,4 +557,72 @@ fn rust_long_re_export_chains_and_type_cycles_end() {
     .unwrap();
     assert!(!rows.results.is_empty());
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
+
+#[test]
+fn rust_receivers_of_unknown_type_still_bind_by_name() {
+    for source in [
+        "fn f() { let x = std::iter::empty().map(|x| x).nth(1); x.unwrap().put(); }\n",
+        "use serde::Seed;\nfn f(x: Seed) { x.load().put(); }\n",
+        "use box_core::shape::Rack;\nfn f(x: &Rack) { x.tray.lock().unwrap().put(); }\n",
+        "use box_core::shape::Rack;\nfn f(x: &Rack) { x.missing.put(); }\n",
+        "use std::sync::Arc;\nfn f() { let x = Arc::new(g()); x.put(); }\nfn g() -> (u8, u8) { (1, 2) }\n",
+        "use crate::local::Written;\nfn f(x: Written) { x.put(); }\n",
+    ] {
+        let (_root, db) = project(&format!("use box_core::shape::Tray;\n{source}"));
+        assert_eq!(
+            targets(&db, "put", ReferenceKind::Call),
+            [Some(format!("sym:{SHAPE}#Tray::put"))],
+            "{source}"
+        );
+    }
+    for source in [
+        "use box_core::shape::Lid;\nfn f(x: &Lid) { x.put(); }\n",
+        "fn f(x: Vec<u8>) { x.put(); }\n",
+        "use std::path::Path;\nfn f(x: &Path) { x.put(); }\n",
+    ] {
+        let (_root, db) = project(&format!("use box_core::shape::Tray;\n{source}"));
+        assert_eq!(targets(&db, "put", ReferenceKind::Call), [None], "{source}");
+    }
+}
+
+#[test]
+fn a_re_export_from_outside_the_project_is_no_project_type() {
+    let root = tempfile::tempdir().unwrap();
+    for (path, source) in [
+        ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"core\"]\n"),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[dependencies]\nanyhow = \"1\"\ncore-types = { path = \"../core\" }\n",
+        ),
+        (
+            "app/src/lib.rs",
+            "mod caller;\nmod inner;\npub use anyhow::Report;\npub use inner::Error;\n",
+        ),
+        ("app/src/inner.rs", "pub use anyhow::Error;\n"),
+        (
+            "app/src/caller.rs",
+            "use crate::{Error, Report};\nfn f(x: Report, y: Error) { x.show(); y.show(); }\n",
+        ),
+        (
+            "core/Cargo.toml",
+            "[package]\nname = \"core-types\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        ),
+        ("core/src/lib.rs", "pub mod kinds;\n"),
+        (
+            "core/src/kinds.rs",
+            "pub struct Report;\nimpl Report { pub fn show(&self) {} }\npub struct Error;\n",
+        ),
+    ] {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+    std::fs::create_dir(root.path().join(".codesage")).unwrap();
+    let db = Database::open(&root.path().join(".codesage/index.db")).unwrap();
+    full_index(root.path(), &db, &[], false).unwrap();
+    for name in ["Report", "Error"] {
+        assert!(dependents(&db, &format!("sym:core/src/kinds.rs#{name}")).is_empty());
+    }
+    assert!(dependents(&db, "sym:core/src/kinds.rs#Report::show").is_empty());
 }

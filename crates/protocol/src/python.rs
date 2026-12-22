@@ -1,7 +1,7 @@
 use crate::ReferenceKind;
 
 pub const BINDING_INTERPRETATION: &str =
-    "codesage/structural/v1;parser-queries=18;extraction=35;trust-boundaries=10";
+    "codesage/structural/v1;parser-queries=18;extraction=36;trust-boundaries=10";
 
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -48,6 +48,10 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 
 /// Most candidates one receiver is tried as; see [`PythonBindingTarget::receiver`].
 pub const MAX_RECEIVER_CANDIDATES: usize = 16;
+
+/// Most segments before the method in the path of one receiver candidate, which
+/// covers the longest builder chains in use. No longer path is stored.
+pub const MAX_RECEIVER_SEGMENTS: usize = 32;
 
 /// What a name in source is bound to. Rust and Go rows use only `module`,
 /// `name`, and `fallback`; see [`PythonBindingTarget::receiver`]. The class

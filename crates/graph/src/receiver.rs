@@ -6,11 +6,8 @@
 
 use anyhow::Result;
 use codesage_protocol::Symbol;
-use codesage_protocol::python::PythonBindingTarget;
+use codesage_protocol::python::{MAX_RECEIVER_SEGMENTS, PythonBindingTarget};
 use codesage_storage::Database;
-
-/// Longest path a receiver binding walks.
-const MAX_SEGMENTS: usize = 64;
 
 /// The type a walk has reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +63,18 @@ pub trait ReceiverScope {
         Ok(None)
     }
 
+    /// Whether `owner`, for which [`Self::methods`] gives no method `name`, may
+    /// still have one that the index does not show.
+    fn may_have(&mut self, _db: &Database, _owner: &Receiver, _name: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Whether a call whose receiver type the walk does not reach is left to
+    /// resolution by name, instead of staying unbound.
+    fn unreached_binds_by_name(&self) -> bool {
+        false
+    }
+
     /// The result of calling `name` on a type that defines no such method,
     /// where the language fixes it.
     fn undeclared_result(&self, _owner: &Receiver, _name: &str) -> Option<Receiver> {
@@ -98,18 +107,21 @@ fn split_receiver(name: &str) -> Option<(Vec<Segment<'_>>, &str)> {
             ),
         });
     }
-    (segments.len() <= MAX_SEGMENTS).then_some((segments, method))
+    (segments.len() <= MAX_RECEIVER_SEGMENTS).then_some((segments, method))
 }
 
 /// The methods the call bound by `target` in `file` reaches: those of the
 /// first candidate receiver that has one, none when no candidate does.
+/// `None` leaves the call to resolution by name: a candidate's type is out of
+/// reach, and the language asks for that.
 pub fn bind_method(
     db: &Database,
     scope: &mut dyn ReceiverScope,
     file: &str,
     target: &PythonBindingTarget,
-) -> Result<Vec<Symbol>> {
+) -> Result<Option<Vec<Symbol>>> {
     let mut candidate = Some(target);
+    let mut unreached = false;
     while let Some(target) = candidate {
         codesage_protocol::work::checkpoint()?;
         if let Some((segments, method)) = split_receiver(&target.name)
@@ -117,12 +129,15 @@ pub fn bind_method(
         {
             let methods = scope.methods(db, &receiver, method)?;
             if !methods.is_empty() {
-                return Ok(methods);
+                return Ok(Some(methods));
             }
+            unreached |= scope.may_have(db, &receiver, method)?;
+        } else {
+            unreached = true;
         }
         candidate = target.fallback.as_deref();
     }
-    Ok(Vec::new())
+    Ok((!unreached || !scope.unreached_binds_by_name()).then(Vec::new))
 }
 
 fn walk(
@@ -295,7 +310,9 @@ mod tests {
                     .map(|(module, name)| (module.map(str::to_string), name.to_string())),
             )
             .unwrap();
-            let bound = bind_method(&db, &mut Fixture, "a.go", &target).unwrap();
+            let bound = bind_method(&db, &mut Fixture, "a.go", &target)
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 bound.first().map(|symbol| symbol.qualified_name.as_str()),
                 expected,
