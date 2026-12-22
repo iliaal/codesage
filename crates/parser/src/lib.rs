@@ -4,6 +4,7 @@ mod export_macro;
 pub mod extract;
 pub mod fingerprint;
 pub mod go_imports;
+mod go_std;
 pub mod go_uses;
 pub mod header;
 mod macro_invocation;

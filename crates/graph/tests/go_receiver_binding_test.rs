@@ -48,8 +48,14 @@ const MODULE: &[(&str, &str)] = &[
 ];
 
 fn project(caller: &str, source: &str) -> (tempfile::TempDir, Database) {
+    indexed(MODULE.iter().copied().chain([(caller, source)]))
+}
+
+fn indexed<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> (tempfile::TempDir, Database) {
     let root = tempfile::tempdir().unwrap();
-    for (path, source) in MODULE.iter().copied().chain([(caller, source)]) {
+    for (path, source) in files {
         let path = root.path().join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, source).unwrap();
@@ -469,4 +475,169 @@ fn go_value_and_type_rows_keep_their_kind() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn go_definitions_of_the_callers_own_file_win() {
+    const LINUX: &str = "//go:build linux\n\npackage app\ntype Conn struct{}\nfunc (Conn) Shut() {}\nfunc open() {}\nfunc f() { open(); Conn{}.Shut() }\n";
+    const SCRIPT: &str = "//go:build ignore\n\npackage main\ntype Conn struct{}\nfunc (Conn) Shut() {}\nfunc open() {}\nfunc main() { open(); Conn{}.Shut(); other() }\n";
+    let (_root, db) = indexed([
+        ("go.mod", "module example.com/app\n"),
+        ("linux.go", LINUX),
+        (
+            "other.go",
+            "//go:build !linux\n\npackage app\ntype Conn struct{}\nfunc (Conn) Shut() {}\nfunc open() {}\n",
+        ),
+        (
+            "a.go",
+            "package app\nfunc g() { open(); Conn{}.Shut() }\nfunc other() {}\n",
+        ),
+        ("gen.go", SCRIPT),
+        ("gen2.go", SCRIPT),
+    ]);
+    for name in ["open", "Shut"] {
+        for file in ["linux.go", "gen.go", "gen2.go"] {
+            let qualified = if name == "Shut" { "Conn.Shut" } else { name };
+            assert_eq!(
+                target(&db, file, name),
+                Some(format!("sym:{file}#{qualified}")),
+                "{file}: {name}"
+            );
+        }
+        // The rest of the package sees every build of it and no script.
+        assert_eq!(target(&db, "a.go", name), None, "{name}");
+        for symbol in db.find_symbols(name, None).unwrap() {
+            let handle = symbol.try_handle().unwrap().to_string();
+            assert_eq!(
+                dependents(&db, &handle).contains(&"a.go".to_string()),
+                !symbol.file_path.starts_with("gen"),
+                "{handle}"
+            );
+        }
+    }
+    assert_eq!(target(&db, "gen.go", "other"), None);
+}
+
+#[test]
+fn go_promoted_methods_stop_at_a_name_a_shallower_member_can_supply() {
+    const HEAD: &str = "package app\nimport \"sync\"\nvar _ sync.Mutex\ntype deep struct{}\nfunc (*deep) Shut() {}\ntype base struct{ *deep }\ntype mid struct{}\nfunc (mid) Shut() {}\ntype Shutter interface{ Shut() }\ntype Wide interface{ Shutter }\n";
+    for (types, expected) in [
+        ("type T struct { *base }", Some("a.go#deep.Shut")),
+        ("type T struct { *base; mid }", Some("a.go#mid.Shut")),
+        ("type T struct { *base; Shut func() }", None),
+        ("type T struct { *base; Shutter }", None),
+        ("type T struct { *base; Wide }", None),
+        ("type T struct { *base; error }", Some("a.go#deep.Shut")),
+        ("type T struct { *base; Count int }", Some("a.go#deep.Shut")),
+        (
+            "type hook struct { Shut func() }\ntype T struct { *base; hook }",
+            None,
+        ),
+        // The members of a type outside the project are not known.
+        ("type T struct { *base; sync.Mutex }", None),
+        // At one depth only one type can have the method in valid code.
+        ("type T struct { sync.Mutex; mid }", Some("a.go#mid.Shut")),
+        ("type T struct { base; Named }\ntype Named base", None),
+    ] {
+        let source = format!("{HEAD}{types}\nfunc f(t T) {{ t.Shut() }}\n");
+        let (_root, db) = indexed([("go.mod", "module example.com/app\n"), ("a.go", &source)]);
+        assert_eq!(
+            target(&db, "a.go", "Shut"),
+            expected.map(|symbol| format!("sym:{symbol}")),
+            "{types}"
+        );
+    }
+}
+
+#[test]
+fn go_versioned_imports_give_way_to_a_name_of_the_package() {
+    const FILES: &[(&str, &str)] = &[
+        ("go.mod", "module image\n"),
+        (
+            "api/v1/api.go",
+            "package v1\ntype Pod struct{}\nfunc (Pod) Run() {}\nconst Limit = 1\n",
+        ),
+        (
+            "srv/api.go",
+            "package srv\ntype server struct{ Limit int }\nvar api = &server{}\n",
+        ),
+    ];
+    for (body, name, expected) in [
+        ("var x = api.Limit", "Limit", None),
+        (
+            "var x = api.Limit\nvar y v1.Pod",
+            "Pod",
+            Some("api/v1/api.go#Pod"),
+        ),
+        (
+            "var x = api.Limit\nvar y v1.Pod",
+            "api",
+            Some("srv/api.go#api"),
+        ),
+        ("var x = v1.Limit", "Limit", Some("api/v1/api.go#Limit")),
+        // A module path without a dot is not taken for the standard library.
+        (
+            "func f(p v1.Pod) { p.Run() }",
+            "Run",
+            Some("api/v1/api.go#Pod.Run"),
+        ),
+    ] {
+        let source = format!("package srv\nimport \"image/api/v1\"\n{body}\n");
+        let (_root, db) = indexed(
+            FILES
+                .iter()
+                .copied()
+                .chain([("srv/use.go", source.as_str())]),
+        );
+        assert_eq!(
+            target(&db, "srv/use.go", name),
+            expected.map(|symbol| format!("sym:{symbol}")),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn go_repeated_declarations_never_fail_a_file() {
+    let (_root, db) = project(
+        "app/a.go",
+        "package app\nimport (\n\t. \"example.com/chi/v5\"\n\t. \"example.com/chi/v5/middleware\"\n)\ntype S struct { a.T; b.T }; type S struct { c.T; T }\nvar x, x = 1, 2\nfunc f() { NewRouter() }\n",
+    );
+    assert!(dependents(&db, "sym:chi.go#NewRouter").contains(&"app/a.go".to_string()));
+}
+
+#[test]
+fn go_callers_of_a_common_method_name_are_narrowed_by_imports() {
+    let mut files = vec![
+        ("go.mod".to_string(), "module example.com/app\n".to_string()),
+        (
+            "core/core.go".into(),
+            "package core\ntype Conn struct{}\nfunc (Conn) Close() {}\n".into(),
+        ),
+        (
+            "wrap/wrap.go".into(),
+            "package wrap\nimport \"example.com/app/core\"\nfunc Open() core.Conn { return core.Conn{} }\n".into(),
+        ),
+        (
+            "far/far.go".into(),
+            "package far\nimport \"example.com/app/wrap\"\nfunc f() { wrap.Open().Close() }\n".into(),
+        ),
+    ];
+    for n in 0..300 {
+        files.push((
+            format!("p{n}/p.go"),
+            format!("package p{n}\ntype Conn struct{{}}\nfunc (Conn) Close() {{}}\nfunc f(c Conn) {{ c.Close() }}\n"),
+        ));
+    }
+    let (_root, db) = indexed(
+        files
+            .iter()
+            .map(|(path, source)| (path.as_str(), source.as_str())),
+    );
+    assert_eq!(
+        dependents(&db, "sym:core/core.go#Conn.Close"),
+        ["far/far.go"]
+    );
+    // Same-file calls are no dependents.
+    assert!(dependents(&db, "sym:p7/p.go#Conn.Close").is_empty());
 }

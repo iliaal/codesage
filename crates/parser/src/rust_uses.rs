@@ -11,7 +11,8 @@ use std::rc::Rc;
 
 use anyhow::Result;
 use codesage_protocol::python::{
-    PythonBindingTarget, PythonBindings, PythonClassBinding, PythonReferenceBinding,
+    MAX_RECEIVER_CANDIDATES, PythonBindingTarget, PythonBindings, PythonClassBinding,
+    PythonReferenceBinding,
 };
 use codesage_protocol::{Reference, ReferenceKind};
 use tree_sitter::{Node, Tree};
@@ -1622,7 +1623,7 @@ impl Walker<'_> {
         declared: Option<Declared<'_>>,
         depth: usize,
     ) -> Option<Typed> {
-        if bounds.len() > PythonBindingTarget::MAX_RECEIVERS {
+        if bounds.len() > MAX_RECEIVER_CANDIDATES {
             return None;
         }
         let paths: Vec<_> = bounds
@@ -1907,7 +1908,7 @@ impl Walker<'_> {
                 .is_some_and(|node| node.kind() == "type_identifier")
             {
                 let bounds = self.bounds(&path[0]).unwrap_or_default();
-                if bounds.len() > PythonBindingTarget::MAX_RECEIVERS {
+                if bounds.len() > MAX_RECEIVER_CANDIDATES {
                     return;
                 }
                 let recorded = self.bindings.classes.len();

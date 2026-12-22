@@ -10,7 +10,9 @@ use codesage_parser::discover::{content_hash, discover_go_manifests};
 use codesage_parser::go_imports::{
     PackageHeader, decode_import_path, package_header, package_header_excluded,
 };
-use codesage_parser::go_uses::{ALIASED, DOT_IMPORT, declared_results, import_name};
+use codesage_parser::go_uses::{
+    ALIASED, DOT_IMPORT, SUPPLIED, declared_results, import_name, is_version,
+};
 use codesage_parser::parse::parse_file_tolerant;
 use codesage_parser::position::Utf8Columns;
 use codesage_parser::references::simple_go_selector_parts;
@@ -428,29 +430,48 @@ impl GoFileHeaders {
 pub(crate) struct GoCalls {
     modules: Option<Arc<GoModules>>,
     sources: HashMap<String, Option<Arc<Surface>>>,
-    members: HashMap<String, HashMap<String, Vec<Symbol>>>,
+    package_members: HashMap<String, HashMap<String, Vec<Symbol>>>,
     member_entries: usize,
     member_bytes: usize,
     bytes: usize,
     capped: bool,
     deadline: Option<Instant>,
     headers: GoFileHeaders,
+    /// Definitions sharing a name, by directory.
+    named: BudgetedMemo<String, ByDirectory, MAX_SCOPE_BYTES>,
+    /// The last name read, kept whatever its size, so that adjacent rows of
+    /// one name read it once.
+    last_named: Option<(String, Arc<ByDirectory>)>,
     /// Package-level definitions by (package view, name).
     items: ScopeMemo<(String, String), Symbol>,
-    /// Methods a receiver path reaches, by (package view, path).
+    /// Methods a receiver path reaches, by (caller, path).
     bound: ScopeMemo<(String, String), Symbol>,
     /// Spans of the functions in a file.
     functions: ScopeMemo<String, BindingScope>,
     imports: ScopeMemo<String, String>,
-    embedded: Option<Embedded>,
+    /// By (file, type, line of its definition).
+    members: BudgetedMemo<(String, String, u32), TypeMembers, MAX_SCOPE_BYTES>,
+    /// Directories that import each package directory.
+    importers: Option<HashMap<String, HashSet<String>>>,
+    /// File of the call being bound.
+    caller: String,
     /// A limit kept the current row from being decided.
     undecided: bool,
 }
 
 type ScopeMemo<K, V> = BudgetedMemo<K, Vec<V>, MAX_SCOPE_BYTES>;
 
-/// The types each struct embeds, by (file, struct, line of its definition).
-type Embedded = HashMap<(String, String, u32), Vec<PythonBindingTarget>>;
+type ByDirectory = HashMap<String, Arc<Vec<Symbol>>>;
+
+/// What a type offers beyond the methods declared on it.
+#[derive(Default)]
+struct TypeMembers {
+    /// Fields that may be called, or the methods of an interface.
+    supplied: HashSet<String>,
+    /// Its members are not all known.
+    unknown: bool,
+    embedded: Vec<PythonBindingTarget>,
+}
 
 #[derive(Default)]
 struct Surface {
@@ -579,20 +600,58 @@ impl GoCalls {
         Ok(imports)
     }
 
-    /// The directory of `file` and the part of its package it sees: a test
-    /// file also sees the test files that declare the same package.
-    fn package_view(&mut self, db: &Database, file: &str) -> Result<String> {
-        let dir = directory(file);
-        if !file.ends_with("_test.go") {
-            return Ok(format!("{dir}\0"));
+    /// The definitions of `name` in the files of `dir`.
+    fn definitions(
+        &mut self,
+        db: &Database,
+        name: &str,
+        dir: &str,
+    ) -> Result<Option<Arc<Vec<Symbol>>>> {
+        if let Some(groups) = self.named.rows.get(name) {
+            return Ok(groups.get(dir).cloned());
         }
-        let package = self.headers.package(db, file)?.unwrap_or(file);
-        Ok(format!("{dir}\0{package}"))
+        if let Some((last, groups)) = &self.last_named
+            && last == name
+        {
+            return Ok(groups.get(dir).cloned());
+        }
+        checkpoint()?;
+        let mut groups: HashMap<String, Vec<Symbol>> = HashMap::new();
+        for symbol in db.find_symbols(name, None)? {
+            if symbol.file_path.ends_with(".go") {
+                groups
+                    .entry(directory(&symbol.file_path).to_owned())
+                    .or_default()
+                    .push(symbol);
+            }
+        }
+        let bytes = groups
+            .iter()
+            .fold(name.len() + 48, |bytes, (dir, symbols)| {
+                bytes + dir.len() + 72 + codesage_protocol::symbols_heap_bytes(symbols)
+            });
+        let groups: Arc<ByDirectory> = Arc::new(
+            groups
+                .into_iter()
+                .map(|(dir, symbols)| (dir, Arc::new(symbols)))
+                .collect(),
+        );
+        self.named.admit(name.to_owned(), &groups, bytes);
+        let found = groups.get(dir).cloned();
+        self.last_named = Some((name.to_owned(), groups));
+        Ok(found)
     }
 
-    /// Whether two files of one directory belong to one package.
+    /// Whether two files of one directory belong to one package. A file the
+    /// build ignores is a program of its own.
     fn same_package(&mut self, db: &Database, a: &str, b: &str) -> Result<bool> {
-        if a == b || !(a.ends_with("_test.go") || b.ends_with("_test.go")) {
+        if a == b {
+            return Ok(true);
+        }
+        if self.headers.excludes(db, a)? || self.headers.excludes(db, b)? {
+            return Ok(false);
+        }
+        if !(a.ends_with("_test.go") || b.ends_with("_test.go")) {
             return Ok(true);
         }
         let Some(package) = self.headers.package(db, a)?.map(str::to_owned) else {
@@ -602,25 +661,74 @@ impl GoCalls {
     }
 
     /// The package-level definitions of `name` that `file` sees in its own
-    /// package.
+    /// package. One in `file` itself is the only one built with it.
     fn package_items(&mut self, db: &Database, file: &str, name: &str) -> Result<Arc<Vec<Symbol>>> {
-        let key = (self.package_view(db, file)?, name.to_owned());
+        let Some(group) = self.definitions(db, name, directory(file))? else {
+            return Ok(Arc::default());
+        };
+        let mut own = Vec::new();
+        for symbol in group.iter() {
+            if symbol.file_path == file
+                && symbol.kind != SymbolKind::Method
+                && self.package_level(db, symbol)?
+            {
+                own.push(symbol.clone());
+            }
+        }
+        if !own.is_empty() {
+            return Ok(Arc::new(own));
+        }
+        if group
+            .iter()
+            .all(|symbol| symbol.kind == SymbolKind::Method || symbol.file_path == file)
+            || self.headers.excludes(db, file)?
+        {
+            return Ok(Arc::default());
+        }
+        let package = if file.ends_with("_test.go") {
+            let Some(package) = self.headers.package(db, file)? else {
+                return Ok(Arc::default());
+            };
+            Some(package.to_owned())
+        } else {
+            None
+        };
+        self.visible_items(db, directory(file), package.as_deref(), name)
+    }
+
+    /// The package-level definitions of `name` in `dir` that are built with
+    /// its package; with `package`, those its test files see too.
+    fn visible_items(
+        &mut self,
+        db: &Database,
+        dir: &str,
+        package: Option<&str>,
+        name: &str,
+    ) -> Result<Arc<Vec<Symbol>>> {
+        let key = (
+            format!("{dir}\0{}", package.unwrap_or_default()),
+            name.to_owned(),
+        );
         if let Some(items) = self.items.rows.get(&key) {
             return Ok(Arc::clone(items));
         }
         let mut items = Vec::new();
-        for symbol in db.find_symbols(name, None)? {
+        for symbol in self
+            .definitions(db, name, dir)?
+            .iter()
+            .flat_map(|group| group.iter())
+        {
             checkpoint()?;
             let path = symbol.file_path.as_str();
-            if symbol.kind != SymbolKind::Method
-                && path.ends_with(".go")
-                && directory(path) == directory(file)
-                && (file.ends_with("_test.go") || !path.ends_with("_test.go"))
-                && self.same_package(db, file, path)?
-                && self.package_level(db, &symbol)?
+            if symbol.kind == SymbolKind::Method
+                || (package.is_none() && path.ends_with("_test.go"))
+                || self.headers.excludes(db, path)?
+                || (package.is_some() && self.headers.package(db, path)? != package)
+                || !self.package_level(db, symbol)?
             {
-                items.push(symbol);
+                continue;
             }
+            items.push(symbol.clone());
         }
         let bytes = codesage_protocol::symbols_heap_bytes(&items) + key.0.len() + key.1.len() + 48;
         let items = Arc::new(items);
@@ -646,15 +754,20 @@ impl GoCalls {
         let Some(member) = files.first() else {
             return Ok(Vec::new());
         };
-        let mut items = Vec::new();
-        for symbol in self.package_items(db, member, name)?.iter() {
-            if files.binary_search(&symbol.file_path).is_ok()
-                && !self.headers.excludes(db, &symbol.file_path)?
-            {
-                items.push(symbol.clone());
-            }
+        // Go rejects an import named like a declaration of the package, so
+        // the qualifier was that declaration and not `.../api/v1`.
+        if import.rsplit('/').next().is_some_and(is_version)
+            && let Some(suggested) = db.python_export_binding(file, import)?
+            && !self.package_items(db, file, &suggested.name)?.is_empty()
+        {
+            return Ok(Vec::new());
         }
-        Ok(items)
+        Ok(self
+            .visible_items(db, directory(member), None, name)?
+            .iter()
+            .filter(|symbol| files.binary_search(&symbol.file_path).is_ok())
+            .cloned()
+            .collect())
     }
 
     /// Types and constants declared inside a function are indexed too, but no
@@ -668,10 +781,9 @@ impl GoCalls {
             Some(functions) => Arc::clone(functions),
             None => {
                 let functions: Arc<Vec<BindingScope>> = Arc::new(
-                    db.symbols_for_file(file)?
-                        .iter()
-                        .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
-                        .map(|s| ((s.line_start, s.col_start), (s.line_end, s.col_end)))
+                    db.function_spans(file)?
+                        .into_iter()
+                        .map(|[line, col, end_line, end_col]| ((line, col), (end_line, end_col)))
                         .collect(),
                 );
                 let bytes = std::mem::size_of_val(functions.as_slice()) + file.len();
@@ -695,7 +807,7 @@ impl GoCalls {
             return Ok(Vec::new());
         }
         let key = (
-            self.package_view(db, file)?,
+            file.to_owned(),
             std::iter::successors(Some(target), |target| target.fallback.as_deref())
                 .map(|target| {
                     let module = target.module.as_deref().unwrap_or_default();
@@ -706,6 +818,7 @@ impl GoCalls {
         if let Some(methods) = self.bound.rows.get(&key) {
             return Ok(methods.as_ref().clone());
         }
+        file.clone_into(&mut self.caller);
         let methods = Arc::new(bind_method(db, self, file, target)?);
         if !self.undecided {
             let bytes =
@@ -715,39 +828,79 @@ impl GoCalls {
         Ok(methods.as_ref().clone())
     }
 
-    /// The types the struct `owner` embeds.
-    fn embedded(&mut self, db: &Database, owner: &Symbol) -> Result<Vec<Receiver>> {
-        if self.embedded.is_none() {
-            let mut embedded = Embedded::new();
-            for (file, member, line, target) in db.class_member_bindings(Language::Go)? {
-                if let Some((owner, name)) = member.split_once('.')
-                    && name != ALIASED
-                {
-                    embedded
-                        .entry((file, owner.to_owned(), line))
-                        .or_default()
-                        .push(target);
+    fn type_members(&mut self, db: &Database, ty: &Symbol) -> Result<Arc<TypeMembers>> {
+        let key = (ty.file_path.clone(), ty.name.clone(), ty.line_start);
+        if let Some(members) = self.members.rows.get(&key) {
+            return Ok(Arc::clone(members));
+        }
+        let mut members = TypeMembers::default();
+        let mut bytes = key.0.len() + key.1.len() + std::mem::size_of::<TypeMembers>();
+        for (member, target) in db.class_members(&ty.file_path, &ty.name, ty.line_start)? {
+            match member.as_str() {
+                ALIASED => {}
+                SUPPLIED => {
+                    members.unknown = target.wildcard;
+                    members
+                        .supplied
+                        .extend(target.export_names.into_iter().flatten());
+                    bytes += members
+                        .supplied
+                        .iter()
+                        .map(|name| name.len() + 32)
+                        .sum::<usize>();
+                }
+                _ => {
+                    bytes += target.name.len()
+                        + target.module.as_ref().map_or(0, String::len)
+                        + std::mem::size_of::<PythonBindingTarget>();
+                    members.embedded.push(target);
                 }
             }
-            self.embedded = Some(embedded);
         }
-        let key = (
-            owner.file_path.clone(),
-            owner.name.clone(),
-            owner.line_start,
-        );
-        let targets = self
-            .embedded
-            .as_ref()
-            .and_then(|embedded| embedded.get(&key))
-            .cloned()
-            .unwrap_or_default();
-        let mut types = Vec::with_capacity(targets.len());
-        for target in targets {
-            let module = target.module.as_deref();
-            types.extend(self.named_type(db, &owner.file_path, module, &target.name)?);
+        let members = Arc::new(members);
+        self.members.admit(key, &members, bytes);
+        Ok(members)
+    }
+
+    /// The directories whose Go files can hold a value of a type `dir`
+    /// declares: `dir` and every package that imports it, directly or not.
+    /// `None` when the imports cannot be read.
+    pub(crate) fn dependent_packages(
+        &mut self,
+        db: &Database,
+        dir: &str,
+    ) -> Result<Option<HashSet<String>>> {
+        if self.importers.is_none() {
+            self.load_modules(db)?;
+            let modules = Arc::clone(self.modules.as_ref().expect("modules loaded"));
+            if modules.capped {
+                return Ok(None);
+            }
+            let mut importers: HashMap<String, HashSet<String>> = HashMap::new();
+            for row in db.file_import_references()? {
+                checkpoint()?;
+                if row.from_file.ends_with(".go")
+                    && let Some(member) = modules.targets(&row.from_file, &row.to_name).first()
+                {
+                    importers
+                        .entry(directory(member).to_owned())
+                        .or_default()
+                        .insert(directory(&row.from_file).to_owned());
+                }
+            }
+            self.importers = Some(importers);
         }
-        Ok(types)
+        let importers = self.importers.as_ref().expect("importers loaded");
+        let mut found = HashSet::from([dir.to_owned()]);
+        let mut pending = vec![dir];
+        while let Some(dir) = pending.pop() {
+            for importer in importers.get(dir).into_iter().flatten() {
+                if found.insert(importer.clone()) {
+                    pending.push(importer);
+                }
+            }
+        }
+        Ok(Some(found))
     }
 
     fn load_modules(&mut self, db: &Database) -> Result<()> {
@@ -879,19 +1032,22 @@ impl GoCalls {
             return Ok(GoResolution::Proven(Vec::new()));
         };
         if let Some(cached) = self
-            .members
+            .package_members
             .get(dir)
             .and_then(|members| members.get(member))
         {
             return Ok(GoResolution::Proven(cached.clone()));
         }
         let dir = dir.to_owned();
-        let candidates = db
-            .find_symbols(member, None)?
-            .into_iter()
+        let files = files.to_vec();
+        let candidates = self
+            .definitions(db, member, &dir)?
+            .iter()
+            .flat_map(|group| group.iter())
             .filter(|symbol| {
                 symbol.kind != SymbolKind::Method && files.binary_search(&symbol.file_path).is_ok()
             })
+            .cloned()
             .collect::<Vec<_>>();
         let mut found = Vec::new();
         for symbol in candidates {
@@ -918,7 +1074,7 @@ impl GoCalls {
         {
             self.member_bytes += bytes;
             self.member_entries += 1;
-            self.members
+            self.package_members
                 .entry(dir)
                 .or_default()
                 .insert(member.to_owned(), found.clone());
@@ -1144,45 +1300,80 @@ impl ReceiverScope for GoCalls {
         let Receiver::Type(owner) = owner else {
             return Ok(Vec::new());
         };
-        let candidates = db.find_symbols(name, Some(SymbolKind::Method))?;
         let mut level = vec![owner.as_ref().clone()];
-        let mut seen = HashSet::new();
-        // The method at the shallowest depth is the one selected; two at that
-        // depth are ambiguous, and Go rejects the call.
+        let mut seen = HashSet::from([(
+            owner.file_path.clone(),
+            owner.name.clone(),
+            owner.line_start,
+        )]);
+        // An embedded type of this level whose members are not known.
+        let mut unknown = false;
         for _ in 0..MAX_EMBEDDING {
             let mut providers = 0;
+            let mut hidden = false;
             let mut found = Vec::new();
-            for ty in &level {
+            let mut next = Vec::new();
+            let mut unknown_below = false;
+            let mut index = 0;
+            while let Some(ty) = level.get(index).cloned() {
                 checkpoint()?;
+                index += 1;
                 let before = found.len();
-                for method in &candidates {
-                    if directory(&method.file_path) == directory(&ty.file_path)
-                        && method.file_path.ends_with(".go")
+                let group = self.definitions(db, name, directory(&ty.file_path))?;
+                for method in group.iter().flat_map(|group| group.iter()) {
+                    if method.kind == SymbolKind::Method
                         && receiver_name(method) == Some(ty.name.as_str())
                         && self.same_package(db, &ty.file_path, &method.file_path)?
                     {
                         found.push(method.clone());
                     }
                 }
-                providers += usize::from(found.len() > before);
-            }
-            if providers > 0 {
-                return Ok(if providers == 1 { found } else { Vec::new() });
-            }
-            let mut next = Vec::new();
-            for ty in &level {
-                for embedded in self.embedded(db, ty)? {
-                    if let Receiver::Type(embedded) = embedded
-                        && seen.insert((embedded.file_path.clone(), embedded.name.clone()))
-                    {
-                        next.push(*embedded);
+                if found.len() > before {
+                    providers += 1;
+                    continue;
+                }
+                let members = self.type_members(db, &ty)?;
+                hidden |= members.supplied.contains(name);
+                unknown |= members.unknown;
+                for target in &members.embedded {
+                    let module = target.module.as_deref();
+                    // What an interface embeds is part of its own method set.
+                    let same_level = ty.kind == SymbolKind::Interface;
+                    match self.named_type(db, &ty.file_path, module, &target.name)? {
+                        Some(Receiver::Type(embedded)) => {
+                            if seen.insert((
+                                embedded.file_path.clone(),
+                                embedded.name.clone(),
+                                embedded.line_start,
+                            )) {
+                                if same_level {
+                                    level.push(*embedded);
+                                } else {
+                                    next.push(*embedded);
+                                }
+                            }
+                        }
+                        _ if same_level => unknown = true,
+                        _ => unknown_below = true,
                     }
                 }
             }
-            if next.is_empty() {
-                break;
+            // The selector names the one member at the shallowest depth that
+            // has it; Go rejects a call with two at that depth.
+            if providers > 0 || hidden {
+                if providers > 1 || hidden {
+                    return Ok(Vec::new());
+                }
+                if found.iter().any(|method| method.file_path == self.caller) {
+                    found.retain(|method| method.file_path == self.caller);
+                }
+                return Ok(found);
+            }
+            if unknown || next.is_empty() {
+                return Ok(Vec::new());
             }
             level = next;
+            unknown = unknown_below;
         }
         Ok(Vec::new())
     }
@@ -1270,7 +1461,7 @@ fn signature_import(
     Ok(if paths.len() == 1 { paths.pop() } else { None })
 }
 
-fn directory(file: &str) -> &str {
+pub(crate) fn directory(file: &str) -> &str {
     file.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 

@@ -745,6 +745,54 @@ impl Database {
             .collect()
     }
 
+    /// Spans of the functions and methods in `file`, as `[start line, start
+    /// column, end line, end column]`.
+    pub fn function_spans(&self, file: &str) -> Result<Vec<[u32; 4]>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.line_start, s.col_start, s.line_end, s.col_end
+             FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE f.path = ?1 AND s.kind IN ('function', 'method')",
+        )?;
+        let rows = stmt.query_map(params![file], |row| {
+            Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The `class_member` rows of one class, as `(member, target)`.
+    pub fn class_members(
+        &self,
+        file: &str,
+        qualified_class: &str,
+        definition_line: u32,
+    ) -> Result<Vec<(String, PythonBindingTarget)>> {
+        let _snapshot = self.read_snapshot()?;
+        if !self.python_bindings_table_exists()? {
+            return Ok(Vec::new());
+        }
+        let prefix = format!("{qualified_class}.");
+        // '/' is the character after '.'.
+        let end = format!("{qualified_class}/");
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT p.to_name, p.target FROM python_bindings p
+             JOIN files f ON f.id = p.file_id
+             WHERE f.path = ?1 AND p.kind = 'class_member'
+               AND p.to_name >= ?2 AND p.to_name < ?3 AND p.line = ?4
+             ORDER BY p.to_name",
+        )?;
+        let rows = stmt
+            .query_map(params![file, prefix, end, definition_line], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(member, json)| {
+                let target = python_sites::decode(&json, |id| self.import_site_list(id))?;
+                Ok((member[prefix.len()..].to_owned(), target))
+            })
+            .collect()
+    }
+
     fn import_site_list(&self, id: i64) -> Result<Option<String>> {
         Ok(self
             .conn

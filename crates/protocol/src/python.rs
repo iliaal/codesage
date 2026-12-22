@@ -46,8 +46,13 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
 }
 
+/// Most candidates one receiver is tried as; see [`PythonBindingTarget::receiver`].
+pub const MAX_RECEIVER_CANDIDATES: usize = 16;
+
 /// What a name in source is bound to. Rust and Go rows use only `module`,
-/// `name`, and `fallback`; see [`PythonBindingTarget::receiver`].
+/// `name`, and `fallback`; see [`PythonBindingTarget::receiver`]. The class
+/// row that lists what a Go type supplies also uses `export_names` and
+/// `wildcard`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PythonBindingTarget {
     #[serde(default, skip_serializing_if = "is_default")]
@@ -83,13 +88,10 @@ pub struct PythonBindingTarget {
 }
 
 impl PythonBindingTarget {
-    /// Candidates one receiver may have. Each nests in the one before it, so a
-    /// parameter with thousands of bounds would overflow the stack.
-    pub const MAX_RECEIVERS: usize = 16;
-
     /// The declared receiver of a Rust or Go method call, as
     /// `(module, name)` candidates tried in order (the bounds of a type
-    /// parameter give several); `None` without a candidate.
+    /// parameter give several); `None` without a candidate, and with more than
+    /// [`MAX_RECEIVER_CANDIDATES`], since the chain is walked recursively.
     ///
     /// `module` is the import path or qualifier the first segment of `name`
     /// comes from, `None` when the file itself declares or sees it. `name` is
@@ -97,17 +99,15 @@ impl PythonBindingTarget {
     /// `callee()` the declared result of a call, `callee()[1]` one result of
     /// several, and the last segment the method. `r, err := chi.Open(); r.Use()` gives
     /// `(Some("github.com/go-chi/chi/v5"), "Open()[0].Use")`.
-    ///
-    /// `None` also for more than [`Self::MAX_RECEIVERS`] candidates.
     pub fn receiver<I>(candidates: I) -> Option<Self>
     where
         I: IntoIterator<Item = (Option<String>, String)>,
     {
         let candidates: Vec<_> = candidates
             .into_iter()
-            .take(Self::MAX_RECEIVERS + 1)
+            .take(MAX_RECEIVER_CANDIDATES + 1)
             .collect();
-        if candidates.len() > Self::MAX_RECEIVERS {
+        if candidates.len() > MAX_RECEIVER_CANDIDATES {
             return None;
         }
         candidates
@@ -320,6 +320,25 @@ pub struct PythonBindings {
     pub references: Vec<PythonReferenceBinding>,
     pub exports: Vec<(String, PythonBindingTarget)>,
     pub classes: Vec<PythonClassBinding>,
+}
+
+impl PythonBindings {
+    /// Keep the first row of each key the index stores rows under. Source can
+    /// repeat a declaration, or name two embedded types alike.
+    pub fn dedupe(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.references
+            .retain(|row| seen.insert((row.kind, row.to_name.clone(), row.line, row.col)));
+        let mut seen = std::collections::HashSet::new();
+        self.exports.retain(|(name, _)| seen.insert(name.clone()));
+        let mut seen = std::collections::HashSet::new();
+        self.classes.retain(|row| {
+            seen.insert((
+                format!("{}.{}", row.qualified_class, row.name),
+                row.definition_line,
+            ))
+        });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -538,6 +557,12 @@ mod tests {
             target
         );
         assert_eq!(PythonBindingTarget::receiver([]), None);
+        let candidates = |count| (0..count).map(|n| (None, format!("A{n}.go")));
+        assert!(PythonBindingTarget::receiver(candidates(MAX_RECEIVER_CANDIDATES)).is_some());
+        assert_eq!(
+            PythonBindingTarget::receiver(candidates(MAX_RECEIVER_CANDIDATES + 1)),
+            None
+        );
     }
 
     #[test]

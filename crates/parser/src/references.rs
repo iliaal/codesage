@@ -909,6 +909,7 @@ pub fn extract_references_and_bindings(
             refs.sort_by_key(|r| (r.line, r.col));
         }
     }
+    bindings.dedupe();
     Ok((refs, bindings))
 }
 

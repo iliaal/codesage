@@ -1809,6 +1809,10 @@ pub(crate) fn references_for_symbol(db: &Database, sym: &Symbol) -> Result<Vec<R
     resolve_references_to_symbol(db, sym, raw, None)
 }
 
+/// Rows sharing a Go method's name from which reading the import graph is
+/// cheaper than binding each receiver.
+const GO_METHOD_ROWS_UNFILTERED: usize = 256;
+
 /// Second half of [`references_for_symbol`]: keep only the raw rows whose
 /// callsite actually resolves to `sym`.
 fn resolve_references_to_symbol(
@@ -1823,8 +1827,23 @@ fn resolve_references_to_symbol(
     let mut cache = HashMap::new();
     let mut local = WalkCache::default();
     let identity = symbol_identity_key(sym);
+    let go_method = sym.kind == SymbolKind::Method && sym.file_path.ends_with(".go");
+    let dependents = if go_method && raw.len() > GO_METHOD_ROWS_UNFILTERED {
+        shared
+            .as_deref_mut()
+            .unwrap_or(&mut local)
+            .go_calls
+            .dependent_packages(db, crate::go_modules::directory(&sym.file_path))?
+    } else {
+        None
+    };
     for r in raw {
         codesage_protocol::work::checkpoint()?;
+        if let Some(dependents) = &dependents
+            && !dependents.contains(crate::go_modules::directory(&r.from_file))
+        {
+            continue;
+        }
         if !crate::go_modules::selector_may_target(&r, sym)
             && !(sym.kind == SymbolKind::Method && db.python_reference_binding(&r)?.is_some())
         {

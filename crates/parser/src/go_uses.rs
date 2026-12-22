@@ -5,20 +5,27 @@
 //! name, or an item another file of the package declares, so nothing here is
 //! a guess: a row is recorded only for the second, third, and last.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use anyhow::Result;
 use codesage_protocol::python::{
-    PythonBindingTarget, PythonBindings, PythonClassBinding, PythonReferenceBinding,
+    MAX_RECEIVER_CANDIDATES, PythonBindingTarget, PythonBindings, PythonClassBinding,
+    PythonReferenceBinding,
 };
 use codesage_protocol::{Language, Reference, ReferenceKind};
 use tree_sitter::{Node, Tree};
 
 /// Name of the export row a file with a dot import stores.
 pub const DOT_IMPORT: &str = ".";
-/// Member name of the class row that stores what a type alias stands for;
-/// every other member of a Go type is a type its struct embeds.
+/// Member name of the class row that stores what a type alias stands for.
 pub const ALIASED: &str = "=";
+/// Member name of the class row that lists, in `export_names`, the fields of
+/// a struct that may be called and the methods of an interface. `wildcard`
+/// marks a type that can have members the file does not show. Every other
+/// class row of a Go type is a type it embeds.
+pub const SUPPLIED: &str = "()";
 
 /// Longest chain of expressions, aliases, or embedded fields followed.
 const MAX_DEPTH: usize = 12;
@@ -70,68 +77,19 @@ const PREDECLARED: &[&str] = &[
     "uintptr",
 ];
 
-/// First path segments of the standard library. No module can be imported
-/// under them, so a receiver typed by one never reaches a project method.
-const STD_ROOTS: &[&str] = &[
-    "C",
-    "archive",
-    "arena",
-    "bufio",
-    "bytes",
-    "cmp",
-    "compress",
-    "container",
-    "context",
-    "crypto",
-    "database",
-    "debug",
-    "embed",
-    "encoding",
-    "errors",
-    "expvar",
-    "flag",
-    "fmt",
-    "go",
-    "hash",
-    "html",
-    "image",
-    "index",
-    "io",
-    "iter",
-    "log",
-    "maps",
-    "math",
-    "mime",
-    "net",
-    "os",
-    "path",
-    "plugin",
-    "reflect",
-    "regexp",
-    "runtime",
-    "slices",
-    "sort",
-    "strconv",
-    "strings",
-    "structs",
-    "sync",
-    "syscall",
-    "testing",
-    "text",
-    "time",
-    "unicode",
-    "unique",
-    "unsafe",
-    "weak",
-];
+/// Members of a bounding interface read for a type parameter.
+const MAX_BOUND_MEMBERS: usize = 256;
+
+/// Whether an import path segment is a major version, as in `chi/v5`.
+pub fn is_version(segment: &str) -> bool {
+    segment
+        .strip_prefix('v')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// The package name an import path suggests: its last segment, without a
 /// major version.
 pub fn import_name(path: &str) -> &str {
-    let is_version = |text: &str| {
-        text.strip_prefix('v')
-            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-    };
     let mut segments = path.rsplit('/');
     let mut name = segments.next().unwrap_or(path);
     if is_version(name)
@@ -269,9 +227,34 @@ type Scope<'t> = HashMap<&'t str, Vec<Named>>;
 #[derive(Clone, Copy)]
 enum Item<'t> {
     Type(Node<'t>),
-    /// A `var_spec` and the position of the name in it.
-    Var(Node<'t>, usize),
+    Var(Declared<'t>),
     Other,
+}
+
+/// Where the source says what type a variable has.
+#[derive(Clone, Copy)]
+enum Declared<'t> {
+    Type(Node<'t>),
+    Value(Node<'t>),
+    /// One of the results of an expression assigned to several names.
+    Result(Node<'t>, usize),
+    Unknown,
+}
+
+/// The members a struct declares itself. Embedded types appear under their
+/// name and, as the types whose members are promoted, in `embedded`.
+struct Fields<'t> {
+    spec: Node<'t>,
+    named: HashMap<&'t str, Node<'t>>,
+    embedded: Vec<Node<'t>>,
+}
+
+/// What the file shows of a type's fields.
+#[derive(Clone)]
+enum Members<'t> {
+    Fields(Rc<Fields<'t>>),
+    None,
+    Unknown,
 }
 
 struct Import<'t> {
@@ -279,6 +262,9 @@ struct Import<'t> {
     path: String,
     aliased: bool,
     used: bool,
+    /// The major version that ends the path, when `name` skips it. The
+    /// package may be called `v1` rather than by the segment before.
+    version: Option<&'t str>,
 }
 
 /// How a composite literal of some type reads its elements.
@@ -313,7 +299,9 @@ struct Uses<'t> {
     file: &'t str,
     columns: crate::position::Utf8Columns<'t>,
     imports: Vec<Import<'t>>,
+    import_names: HashMap<&'t str, usize>,
     items: HashMap<&'t str, Item<'t>>,
+    members: RefCell<HashMap<&'t str, Members<'t>>>,
     scopes: Vec<Scope<'t>>,
     steps: Vec<Step<'t>>,
     /// `x.Name` where `x` is neither declared in the file nor a package name an
@@ -334,7 +322,9 @@ pub(crate) fn go_uses(
         file,
         columns: crate::position::Utf8Columns::new(source),
         imports: Vec::new(),
+        import_names: HashMap::new(),
         items: HashMap::new(),
+        members: RefCell::default(),
         scopes: Vec::new(),
         steps: vec![Step::Visit(tree.root_node())],
         unknown_qualifiers: Vec::new(),
@@ -344,6 +334,7 @@ pub(crate) fn go_uses(
     for declaration in children(tree.root_node()) {
         uses.declare_item(declaration);
     }
+    uses.name_imports(tree.root_node())?;
     let mut count = 0usize;
     while let Some(step) = uses.steps.pop() {
         if count.is_multiple_of(256) {
@@ -363,7 +354,8 @@ pub(crate) fn go_uses(
             uses.record(ReferenceKind::ValueUse, name, node);
         }
     }
-    uses.class_rows();
+    uses.class_rows()?;
+    uses.version_rows();
     Ok((uses.refs, uses.bindings))
 }
 
@@ -387,8 +379,8 @@ impl<'t> Uses<'t> {
                 }
             }
             "var_spec" => {
-                for (index, name) in names(node).into_iter().enumerate() {
-                    self.items.insert(self.text(name), Item::Var(node, index));
+                for (name, declared) in declared_variables(node) {
+                    self.items.insert(self.text(name), Item::Var(declared));
                 }
             }
             "const_spec" | "function_declaration" => {
@@ -429,18 +421,97 @@ impl<'t> Uses<'t> {
                             .map_or("", |start| &literal[start..start + name.len()])
                     }
                 };
+                let version = literal
+                    .rsplit_once('/')
+                    .map(|(_, last)| last.trim_end_matches(['"', '`']))
+                    .filter(|last| alias.is_none() && is_version(last) && name != *last);
                 self.imports.push(Import {
                     name,
                     path: path.into_owned(),
                     aliased: alias.is_some(),
                     used: false,
+                    version,
                 });
             }
         }
     }
 
+    /// Index the imports by name. Go rejects an unused import, so when the
+    /// file qualifies something by `v1`, an unaliased `api/v1` is the package
+    /// `v1`, and `api` is a name of the caller's own package.
+    fn name_imports(&mut self, root: Node<'t>) -> Result<()> {
+        if self.imports.iter().any(|import| import.version.is_some()) {
+            let qualifiers = self.version_qualifiers(root)?;
+            for import in &mut self.imports {
+                if let Some(version) = import.version
+                    && qualifiers.contains(version)
+                    && !self.items.contains_key(version)
+                {
+                    import.name = version;
+                    import.version = None;
+                }
+            }
+        }
+        for (index, import) in self.imports.iter().enumerate() {
+            self.import_names.entry(import.name).or_insert(index);
+        }
+        Ok(())
+    }
+
+    /// Names spelled like a version that qualify another name.
+    fn version_qualifiers(&self, root: Node<'t>) -> Result<HashSet<&'t str>> {
+        let mut found = HashSet::new();
+        let mut cursor = root.walk();
+        let mut count = 0usize;
+        loop {
+            if count.is_multiple_of(4096) {
+                codesage_protocol::work::checkpoint()?;
+            }
+            count += 1;
+            let node = cursor.node();
+            let qualifier = match node.kind() {
+                "qualified_type" => node.child_by_field_name("package"),
+                "selector_expression" => node
+                    .child_by_field_name("operand")
+                    .filter(|operand| operand.kind() == "identifier"),
+                _ => None,
+            };
+            if let Some(name) = qualifier.map(|node| self.text(node))
+                && is_version(name)
+            {
+                found.insert(name);
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return Ok(found);
+                }
+            }
+        }
+    }
+
+    /// Store which imports were matched past a version: only the index can
+    /// tell whether another file of the package declares that name.
+    fn version_rows(&mut self) {
+        for import in &self.imports {
+            if import.version.is_some() && import.used {
+                self.bindings.exports.push((
+                    import.path.clone(),
+                    PythonBindingTarget {
+                        name: import.name.to_owned(),
+                        ..PythonBindingTarget::default()
+                    },
+                ));
+            }
+        }
+    }
+
     fn import(&self, name: &str) -> Option<&Import<'t>> {
-        self.imports.iter().find(|import| import.name == name)
+        self.import_names
+            .get(name)
+            .map(|index| &self.imports[*index])
     }
 
     fn local<'a>(scopes: &'a [Scope<'t>], name: &str) -> Option<&'a Vec<Named>> {
@@ -463,8 +534,8 @@ impl<'t> Uses<'t> {
     }
 
     fn mark_used(&mut self, name: &str) {
-        if let Some(import) = self.imports.iter_mut().find(|import| import.name == name) {
-            import.used = true;
+        if let Some(index) = self.import_names.get(name) {
+            self.imports[*index].used = true;
         }
     }
 
@@ -648,14 +719,21 @@ impl<'t> Uses<'t> {
             .map(|(name, _)| (self.text(*name), Vec::new()))
             .collect();
         self.declare(names, false);
-        let bounded = parameters
-            .into_iter()
-            .map(|(name, bound)| {
-                let types =
-                    bound.map_or_else(Vec::new, |bound| self.bound_types(&self.scopes, bound));
-                (self.text(name), types)
-            })
-            .collect();
+        // `[A, B Bound]` shares one bound.
+        let mut last: Option<(Node<'t>, Vec<Named>)> = None;
+        let mut bounded = Vec::with_capacity(parameters.len());
+        for (name, bound) in parameters {
+            let types = match (bound, &last) {
+                (None, _) => Vec::new(),
+                (Some(bound), Some((known, types))) if *known == bound => types.clone(),
+                (Some(bound), _) => {
+                    let types = self.bound_types(&self.scopes, bound);
+                    last = Some((bound, types.clone()));
+                    types
+                }
+            };
+            bounded.push((self.text(name), types));
+        }
         self.declare(bounded, false);
     }
 
@@ -668,16 +746,11 @@ impl<'t> Uses<'t> {
                 let left = node
                     .child_by_field_name("left")
                     .map_or_else(Vec::new, children);
-                let right = node
-                    .child_by_field_name("right")
-                    .map_or_else(Vec::new, children);
-                let count = left.len();
-                let names = left
+                let names = declarations(&left, node.child_by_field_name("right"))
                     .into_iter()
-                    .enumerate()
-                    .filter(|(_, name)| name.kind() == "identifier")
-                    .map(|(index, name)| {
-                        let types = self.assigned_types(&self.scopes, &right, index, count, 0);
+                    .filter(|(name, _)| name.kind() == "identifier")
+                    .map(|(name, declared)| {
+                        let types = self.declared_types(&self.scopes, declared, 0);
                         (self.text(name), types)
                     })
                     .collect();
@@ -696,11 +769,10 @@ impl<'t> Uses<'t> {
                 (names, false)
             }
             "var_spec" => {
-                let names = names(node)
+                let names = declared_variables(node)
                     .into_iter()
-                    .enumerate()
-                    .map(|(index, name)| {
-                        let types = self.variable_types(&self.scopes, node, index, 0);
+                    .map(|(name, declared)| {
+                        let types = self.declared_types(&self.scopes, declared, 0);
                         (self.text(name), types)
                     })
                     .collect();
@@ -815,7 +887,7 @@ impl<'t> Uses<'t> {
                     steps.extend(
                         children(case)
                             .into_iter()
-                            .filter(|child| !types.contains(child))
+                            .filter(|child| child.kind() == "statement_list")
                             .map(Step::Visit),
                     );
                     steps.push(Step::Close);
@@ -834,12 +906,27 @@ impl<'t> Uses<'t> {
             }
             "call_expression" => self.call(node),
             "selector_expression" => self.selector(node),
+            "type_conversion_expression" => {
+                self.visit_fields(node, &["type", "operand"]);
+                if let Some(generic) = node
+                    .child_by_field_name("type")
+                    .filter(|ty| ty.kind() == "generic_type")
+                {
+                    self.instantiated_call(generic);
+                }
+            }
             "qualified_type" => {
-                if let (Some(package), Some(name)) = (
+                let (Some(package), Some(name)) = (
                     node.child_by_field_name("package"),
                     node.child_by_field_name("name"),
-                ) && !self.record_qualified(ReferenceKind::TypeHint, package, name, node)
-                {
+                ) else {
+                    return;
+                };
+                let qualifier = self.text(package);
+                if self.is_local(qualifier) || self.items.contains_key(qualifier) {
+                    // `x.table[k](v)` reads as a conversion to a generic type.
+                    self.record_name(ReferenceKind::ValueUse, package);
+                } else if !self.record_qualified(ReferenceKind::TypeHint, package, name, node) {
                     let name = format!("{}.{}", self.text(package), self.text(name));
                     self.record(ReferenceKind::TypeHint, name, node);
                 }
@@ -851,6 +938,43 @@ impl<'t> Uses<'t> {
                 self.run(steps);
             }
         }
+    }
+
+    /// `F[T](x)` reads as a conversion to the generic type `F[T]`. Unless the
+    /// file declares F as a type, record a call as for `F(x)`, which can name
+    /// a type too.
+    fn instantiated_call(&mut self, generic: Node<'t>) {
+        let Some(callee) = generic.child_by_field_name("type") else {
+            return;
+        };
+        let name = self.text(callee);
+        let is_call = match callee.kind() {
+            "type_identifier" => {
+                !self.is_local(name)
+                    && !matches!(self.items.get(name), Some(Item::Type(_) | Item::Var(_)))
+            }
+            "qualified_type" => callee
+                .child_by_field_name("package")
+                .is_some_and(|package| {
+                    let package = self.text(package);
+                    !self.is_local(package) && self.import(package).is_some()
+                }),
+            _ => false,
+        };
+        if !is_call {
+            return;
+        }
+        // The callee is visited as a type otherwise.
+        self.steps.pop();
+        self.steps.extend(
+            generic
+                .child_by_field_name("type_arguments")
+                .map(Step::Visit),
+        );
+        if let Some(package) = callee.child_by_field_name("package") {
+            self.mark_used(self.text(package));
+        }
+        self.record(ReferenceKind::Call, name.to_owned(), callee);
     }
 
     /// A selector that is not a callee.
@@ -991,27 +1115,48 @@ impl<'t> Uses<'t> {
     }
 
     fn shape(&self, mut ty: Node<'t>) -> Option<Shape<'t>> {
+        while ty.kind() == "pointer_type" {
+            ty = first_child(ty)?;
+        }
+        let (ty, _) = self.underlying(ty)?;
+        match ty.kind() {
+            "struct_type" => Some(Shape::Struct),
+            "map_type" => Some(Shape::Map(
+                ty.child_by_field_name("key")?,
+                ty.child_by_field_name("value")?,
+            )),
+            "slice_type" | "array_type" | "implicit_length_array_type" => {
+                Some(Shape::List(ty.child_by_field_name("element")?))
+            }
+            _ => None,
+        }
+    }
+
+    /// The type expression behind the names the file declares, with the last
+    /// declaration passed. A predeclared type is its own; `None` when the file
+    /// does not show it.
+    fn underlying(&self, mut ty: Node<'t>) -> Option<(Node<'t>, Option<Node<'t>>)> {
+        let mut declaration = None;
         for _ in 0..MAX_DEPTH {
             ty = match ty.kind() {
-                "struct_type" => return Some(Shape::Struct),
-                "map_type" => {
-                    return Some(Shape::Map(
-                        ty.child_by_field_name("key")?,
-                        ty.child_by_field_name("value")?,
-                    ));
-                }
-                "slice_type" | "array_type" | "implicit_length_array_type" => {
-                    return Some(Shape::List(ty.child_by_field_name("element")?));
-                }
-                "pointer_type" | "parenthesized_type" => first_child(ty)?,
+                "parenthesized_type" => first_child(ty)?,
                 "generic_type" => ty.child_by_field_name("type")?,
-                "type_identifier" => match self.items.get(self.text(ty)) {
-                    Some(Item::Type(spec)) if !self.is_local(self.text(ty)) => {
-                        spec.child_by_field_name("type")?
+                "qualified_type" => return None,
+                "type_identifier" => {
+                    let name = self.text(ty);
+                    if self.is_local(name) {
+                        return None;
                     }
-                    _ => return None,
-                },
-                _ => return None,
+                    match self.items.get(name) {
+                        Some(Item::Type(spec)) => {
+                            declaration = Some(*spec);
+                            spec.child_by_field_name("type")?
+                        }
+                        None if PREDECLARED.contains(&name) => return Some((ty, declaration)),
+                        _ => return None,
+                    }
+                }
+                _ => return Some((ty, declaration)),
             };
         }
         None
@@ -1072,7 +1217,10 @@ impl<'t> Uses<'t> {
         if ty.kind() != "interface_type" {
             return self.named_types(scopes, ty, 0);
         }
-        children(ty)
+        if ty.named_child_count() > MAX_BOUND_MEMBERS {
+            return Vec::new();
+        }
+        let types: Vec<_> = children(ty)
             .into_iter()
             .filter(|element| element.kind() == "type_elem")
             .filter_map(|element| match children(element)[..] {
@@ -1080,25 +1228,26 @@ impl<'t> Uses<'t> {
                 _ => None,
             })
             .flatten()
-            .collect()
+            .take(MAX_RECEIVER_CANDIDATES + 1)
+            .collect();
+        if types.len() > MAX_RECEIVER_CANDIDATES {
+            return Vec::new();
+        }
+        types
     }
 
-    /// Types of name `index` of the `count` that `values` are assigned to.
-    fn assigned_types(
+    fn declared_types(
         &self,
         scopes: &[Scope<'t>],
-        values: &[Node<'t>],
-        index: usize,
-        count: usize,
+        declared: Declared<'t>,
         depth: usize,
     ) -> Vec<Named> {
-        if values.len() == count {
-            return self.value_types(scopes, values[index], depth);
-        }
-        let [value] = values else {
-            return Vec::new();
+        let (value, index) = match declared {
+            Declared::Type(ty) => return self.named_types(scopes, ty, depth),
+            Declared::Value(value) => return self.value_types(scopes, value, depth),
+            Declared::Result(value, index) => (unwrap_parentheses(value), index),
+            Declared::Unknown => return Vec::new(),
         };
-        let value = unwrap_parentheses(*value);
         match value.kind() {
             "call_expression" => self
                 .value_types(scopes, value, depth)
@@ -1113,23 +1262,6 @@ impl<'t> Uses<'t> {
             "type_assertion_expression" if index == 0 => self.value_types(scopes, value, depth),
             _ => Vec::new(),
         }
-    }
-
-    /// Types of variable `index` of a `var_spec`.
-    fn variable_types(
-        &self,
-        scopes: &[Scope<'t>],
-        spec: Node<'t>,
-        index: usize,
-        depth: usize,
-    ) -> Vec<Named> {
-        if let Some(ty) = spec.child_by_field_name("type") {
-            return self.named_types(scopes, ty, depth);
-        }
-        let values = spec
-            .child_by_field_name("value")
-            .map_or_else(Vec::new, children);
-        self.assigned_types(scopes, &values, index, names(spec).len(), depth)
     }
 
     /// The declared type of an expression, seen through one pointer.
@@ -1149,6 +1281,18 @@ impl<'t> Uses<'t> {
             "unary_expression" if has_token(value, "&") || has_token(value, "*") => {
                 through("operand")
             }
+            "type_conversion_expression"
+                if value
+                    .child_by_field_name("type")
+                    .is_some_and(|ty| ty.kind() == "generic_type") =>
+            {
+                value
+                    .child_by_field_name("type")
+                    .and_then(|generic| generic.child_by_field_name("type"))
+                    .map_or_else(Vec::new, |callee| {
+                        self.instantiated_types(scopes, callee, depth + 1)
+                    })
+            }
             "composite_literal" | "type_assertion_expression" | "type_conversion_expression" => {
                 value
                     .child_by_field_name("type")
@@ -1160,9 +1304,7 @@ impl<'t> Uses<'t> {
                     return types.clone();
                 }
                 match self.items.get(name) {
-                    Some(Item::Var(spec, index)) => {
-                        self.variable_types(&[], *spec, *index, depth + 1)
-                    }
+                    Some(Item::Var(declared)) => self.declared_types(&[], *declared, depth + 1),
                     _ => Vec::new(),
                 }
             }
@@ -1182,6 +1324,28 @@ impl<'t> Uses<'t> {
                 }),
             _ => Vec::new(),
         }
+    }
+
+    /// The type of `F[T](x)`, given its F: F itself when the file declares it
+    /// as a type, else whatever calling F results in.
+    fn instantiated_types(
+        &self,
+        scopes: &[Scope<'t>],
+        callee: Node<'t>,
+        depth: usize,
+    ) -> Vec<Named> {
+        let is_type = matches!(self.items.get(self.text(callee)), Some(Item::Type(_)));
+        self.named_types(scopes, callee, depth)
+            .into_iter()
+            .map(|named| Named {
+                path: if is_type {
+                    named.path
+                } else {
+                    format!("{}()", named.path)
+                },
+                ..named
+            })
+            .collect()
     }
 
     fn result_types(
@@ -1261,36 +1425,98 @@ impl<'t> Uses<'t> {
     }
 
     /// Types of `field` in `owner`, when the file declares `owner` as a struct.
+    /// The field at the shallowest depth is the one selected.
     fn field_types(&self, owner: &Named, field: &str, depth: usize) -> Vec<Named> {
-        if depth >= MAX_DEPTH || owner.module.is_some() {
+        if owner.module.is_some() {
             return Vec::new();
         }
-        let Some(Item::Type(spec)) = self.items.get(owner.path.as_str()) else {
+        let Some((owner, _)) = self.items.get_key_value(owner.path.as_str()) else {
             return Vec::new();
         };
-        let scope = [self.spec_scope(*spec)];
-        let mut embedded = Vec::new();
-        for declaration in struct_fields(*spec) {
+        let mut seen = HashSet::from([*owner]);
+        let mut level = vec![*owner];
+        while !level.is_empty() {
+            let mut found = Vec::new();
+            let mut unknown = false;
+            let mut next = Vec::new();
+            for name in level {
+                match self.members(name) {
+                    Members::Fields(fields) => match fields.named.get(field) {
+                        Some(ty) => found.push((fields.spec, *ty)),
+                        None => next.push(fields),
+                    },
+                    Members::None => {}
+                    Members::Unknown => unknown = true,
+                }
+            }
+            if let [(spec, ty)] = found[..] {
+                return self.named_types(&[self.spec_scope(spec)], ty, depth + 1);
+            }
+            if !found.is_empty() || unknown {
+                return Vec::new();
+            }
+            level = Vec::new();
+            for ty in next.iter().flat_map(|fields| &fields.embedded) {
+                let name = embedded_name(*ty).map_or("", |name| self.text(name));
+                if ty.kind() == "type_identifier" || ty.kind() == "generic_type" {
+                    if !self.items.contains_key(name) && PREDECLARED.contains(&name) {
+                        continue;
+                    }
+                    if seen.insert(name) {
+                        level.push(name);
+                    }
+                } else {
+                    // A type of another package: `members` knows no such name.
+                    level.push("");
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn members(&self, name: &'t str) -> Members<'t> {
+        if let Some(members) = self.members.borrow().get(name) {
+            return members.clone();
+        }
+        let members = match self.items.get(name) {
+            Some(Item::Type(spec)) => match spec
+                .child_by_field_name("type")
+                .and_then(|ty| self.underlying(ty))
+            {
+                Some((ty, declaration)) if ty.kind() == "struct_type" => {
+                    Members::Fields(Rc::new(self.fields(declaration.unwrap_or(*spec), ty)))
+                }
+                Some(_) => Members::None,
+                None => Members::Unknown,
+            },
+            _ => Members::Unknown,
+        };
+        self.members.borrow_mut().insert(name, members.clone());
+        members
+    }
+
+    fn fields(&self, spec: Node<'t>, struct_type: Node<'t>) -> Fields<'t> {
+        let mut fields = Fields {
+            spec,
+            named: HashMap::new(),
+            embedded: Vec::new(),
+        };
+        for declaration in struct_fields(struct_type) {
             let Some(ty) = declaration.child_by_field_name("type") else {
                 continue;
             };
-            let fields = names(declaration);
-            let named = if fields.is_empty() {
-                embedded.push(ty);
-                embedded_name(ty).is_some_and(|name| self.text(name) == field)
-            } else {
-                fields.iter().any(|name| self.text(*name) == field)
-            };
-            if named {
-                return self.named_types(&scope, ty, depth + 1);
+            let declared = names(declaration);
+            if declared.is_empty() {
+                fields.embedded.push(ty);
+                if let Some(name) = embedded_name(ty) {
+                    fields.named.insert(self.text(name), ty);
+                }
+            }
+            for name in declared {
+                fields.named.insert(self.text(name), ty);
             }
         }
-        embedded
-            .into_iter()
-            .flat_map(|ty| self.named_types(&scope, ty, depth + 1))
-            .map(|owner| self.field_types(&owner, field, depth + 1))
-            .find(|types| !types.is_empty())
-            .unwrap_or_default()
+        fields
     }
 
     /// The type parameters of a declaration, which its body must not read as
@@ -1304,9 +1530,10 @@ impl<'t> Uses<'t> {
             .collect()
     }
 
-    /// The types each struct embeds and each alias stands for, through which
-    /// a receiver reaches methods its own type does not declare.
-    fn class_rows(&mut self) {
+    /// What a receiver of each type can reach beyond the methods declared on
+    /// it: what an alias stands for, the types a struct or interface embeds,
+    /// and the names that hide a promoted method.
+    fn class_rows(&mut self) -> Result<()> {
         let mut specs: Vec<_> = self
             .items
             .iter()
@@ -1317,55 +1544,179 @@ impl<'t> Uses<'t> {
             .collect();
         specs.sort_by_key(|(_, spec)| spec.start_byte());
         for (owner, spec) in specs {
-            let scope = [self.spec_scope(spec)];
-            let members: Vec<(&str, Node<'t>)> = if spec.kind() == "type_alias" {
-                spec.child_by_field_name("type")
-                    .map(|ty| (ALIASED, ty))
-                    .into_iter()
-                    .collect()
-            } else {
-                struct_fields(spec)
-                    .into_iter()
-                    .filter(|declaration| names(*declaration).is_empty())
-                    .filter_map(|declaration| declaration.child_by_field_name("type"))
-                    .filter_map(|ty| Some((self.text(embedded_name(ty)?), ty)))
-                    .collect()
+            codesage_protocol::work::checkpoint()?;
+            let Some(ty) = spec.child_by_field_name("type") else {
+                continue;
             };
-            for (name, ty) in members {
-                let types = self.named_types(&scope, ty, 0);
-                if let Some(target) = PythonBindingTarget::receiver(
-                    types.into_iter().map(|named| (named.module, named.path)),
-                ) {
-                    self.bindings.classes.push(PythonClassBinding {
-                        qualified_class: owner.to_owned(),
-                        definition_line: spec.start_position().row as u32 + 1,
-                        name: name.to_owned(),
-                        target,
-                    });
+            let scope = [self.spec_scope(spec)];
+            let mut supplied = Vec::new();
+            let mut unknown = false;
+            let mut embedded = Vec::new();
+            let mut members: Vec<(&str, PythonBindingTarget)> = Vec::new();
+            match ty.kind() {
+                _ if spec.kind() == "type_alias" => {
+                    let target = PythonBindingTarget::receiver(
+                        self.named_types(&scope, ty, 0)
+                            .into_iter()
+                            .map(|named| (named.module, named.path)),
+                    );
+                    match target {
+                        Some(target) => members.push((ALIASED, target)),
+                        None => unknown = self.can_have_members(ty),
+                    }
+                }
+                "struct_type" => {
+                    for declaration in struct_fields(ty) {
+                        let Some(ty) = declaration.child_by_field_name("type") else {
+                            continue;
+                        };
+                        let fields = names(declaration);
+                        if fields.is_empty() {
+                            embedded.push(ty);
+                        } else if self.can_be_called(ty) {
+                            supplied
+                                .extend(fields.into_iter().map(|name| self.text(name).to_owned()));
+                        }
+                    }
+                }
+                "interface_type" => {
+                    for element in children(ty) {
+                        if element.kind() == "method_elem" {
+                            supplied.extend(
+                                names(element)
+                                    .into_iter()
+                                    .map(|name| self.text(name).to_owned()),
+                            );
+                        } else if let [only] = children(element)[..] {
+                            embedded.push(only);
+                        }
+                    }
+                }
+                _ => unknown = self.can_have_members(ty),
+            }
+            for ty in embedded {
+                let name = embedded_name(ty).map_or("", |name| self.text(name));
+                if !self.items.contains_key(name) && PREDECLARED.contains(&name) {
+                    supplied.extend((name == "error").then(|| "Error".to_owned()));
+                    continue;
+                }
+                match self.embedded_type(&scope, ty) {
+                    Some(target) => members.push((name, target)),
+                    None => unknown = true,
                 }
             }
+            if unknown || !supplied.is_empty() {
+                members.push((
+                    SUPPLIED,
+                    PythonBindingTarget {
+                        wildcard: unknown,
+                        export_names: (!supplied.is_empty()).then_some(supplied),
+                        ..PythonBindingTarget::default()
+                    },
+                ));
+            }
+            self.bindings
+                .classes
+                .extend(
+                    members
+                        .into_iter()
+                        .map(|(name, target)| PythonClassBinding {
+                            qualified_class: owner.to_owned(),
+                            definition_line: spec.start_position().row as u32 + 1,
+                            name: name.to_owned(),
+                            target,
+                        }),
+                );
         }
+        Ok(())
+    }
+
+    /// The type a struct or interface embeds. Unlike a receiver's type, one
+    /// of the standard library counts: it can hide a promoted method.
+    fn embedded_type(&self, scopes: &[Scope<'t>], ty: Node<'t>) -> Option<PythonBindingTarget> {
+        let mut named = ty;
+        while matches!(
+            named.kind(),
+            "generic_type" | "parenthesized_type" | "pointer_type"
+        ) {
+            named = match named.kind() {
+                "generic_type" => named.child_by_field_name("type")?,
+                _ => first_child(named)?,
+            };
+        }
+        if named.kind() == "qualified_type" {
+            let package = named.child_by_field_name("package")?;
+            return PythonBindingTarget::receiver([(
+                Some(self.import(self.text(package))?.path.clone()),
+                self.text(named.child_by_field_name("name")?).to_owned(),
+            )]);
+        }
+        PythonBindingTarget::receiver(
+            self.named_types(scopes, named, 0)
+                .into_iter()
+                .map(|named| (named.module, named.path)),
+        )
+    }
+
+    /// Whether `x.Field()` can be valid for a field of type `ty`.
+    fn can_be_called(&self, ty: Node<'t>) -> bool {
+        self.underlying(ty)
+            .is_none_or(|(ty, _)| ty.kind() == "function_type")
+    }
+
+    /// Whether a type declared as `ty` can have fields or interface methods.
+    fn can_have_members(&self, ty: Node<'t>) -> bool {
+        self.underlying(ty).is_none_or(|(ty, _)| {
+            matches!(ty.kind(), "struct_type" | "interface_type") || self.text(ty) == "error"
+        })
     }
 }
 
+/// Each name of a `var_spec` with what the source says about its type.
+fn declared_variables(spec: Node<'_>) -> Vec<(Node<'_>, Declared<'_>)> {
+    let names = names(spec);
+    match spec.child_by_field_name("type") {
+        Some(ty) => names
+            .into_iter()
+            .map(|name| (name, Declared::Type(ty)))
+            .collect(),
+        None => declarations(&names, spec.child_by_field_name("value")),
+    }
+}
+
+/// Pair `names` with the expressions of the list assigned to them.
+fn declarations<'t>(names: &[Node<'t>], values: Option<Node<'t>>) -> Vec<(Node<'t>, Declared<'t>)> {
+    let values = values.map_or_else(Vec::new, children);
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let declared = match values[..] {
+                _ if values.len() == names.len() => Declared::Value(values[index]),
+                [value] => Declared::Result(value, index),
+                _ => Declared::Unknown,
+            };
+            (*name, declared)
+        })
+        .collect()
+}
+
 fn imported(import: &Import<'_>, path: String) -> Option<Named> {
-    let root = import.path.split('/').next().unwrap_or_default();
-    (!STD_ROOTS.contains(&root)).then(|| Named {
+    // No receiver typed by the standard library reaches a project method.
+    (!crate::go_std::is_std(&import.path)).then(|| Named {
         module: Some(import.path.clone()),
         path,
     })
 }
 
-fn struct_fields(spec: Node<'_>) -> Vec<Node<'_>> {
-    spec.child_by_field_name("type")
-        .filter(|ty| ty.kind() == "struct_type")
-        .and_then(first_child)
-        .map_or_else(Vec::new, children)
+fn struct_fields(struct_type: Node<'_>) -> Vec<Node<'_>> {
+    first_child(struct_type).map_or_else(Vec::new, children)
 }
 
 fn embedded_name(ty: Node<'_>) -> Option<Node<'_>> {
     match ty.kind() {
         "generic_type" => embedded_name(ty.child_by_field_name("type")?),
+        "pointer_type" => embedded_name(first_child(ty)?),
         "qualified_type" => ty.child_by_field_name("name"),
         "type_identifier" => Some(ty),
         _ => None,
@@ -1724,6 +2075,15 @@ mod tests {
                 "func f() { m, err := NewMux(), 1; m, n := Lid{}, 2; m.Run() }",
                 vec!["NewMux().Run"],
             ),
+            (
+                "func f() { NewList[int](1).Push(1) }",
+                vec!["NewList().Push"],
+            ),
+            (
+                "func f() { wire.New[int](1).Push(1) }",
+                vec!["example.com/wire/v2:New().Push"],
+            ),
+            ("func f() { Gen[int](x).Run() }", vec!["Gen.Run"]),
             // A call to a local function value is bound to nothing.
             ("func f(run func()) { run() }", vec![""]),
         ] {
@@ -1759,41 +2119,52 @@ mod tests {
     }
 
     #[test]
-    fn go_struct_and_alias_rows_name_the_types_they_lead_to() {
-        let classes: Vec<_> = uses(&format!(
-            "{HEAD}type A struct {{ B; *wire.C; http.Client; D[int]; name E }}\ntype F = chi.Mux\ntype G B\n"
-        ))
-        .1
-        .classes
-        .into_iter()
-        .map(|row| {
-            (
-                row.qualified_class,
-                row.definition_line,
-                row.name,
-                row.target.module,
-                row.target.name,
-            )
-        })
-        .collect();
-        let row = |class: &str, line, name: &str, module: Option<&str>, target: &str| {
-            (
-                class.to_string(),
-                line,
-                name.to_string(),
-                module.map(str::to_string),
-                target.to_string(),
-            )
+    fn go_type_rows_name_what_a_receiver_reaches_beyond_its_methods() {
+        let rows = |types: &str| {
+            uses(&format!("{HEAD}{types}\n"))
+                .1
+                .classes
+                .into_iter()
+                .map(|row| {
+                    let target = row.target;
+                    let module = target.module.map_or(String::new(), |module| module + ":");
+                    let supplied = target.export_names.unwrap_or_default().join(",");
+                    let unknown = if target.wildcard { "?" } else { "" };
+                    format!(
+                        "{}.{} {module}{}{supplied}{unknown}",
+                        row.qualified_class, row.name, target.name
+                    )
+                })
+                .collect::<Vec<_>>()
         };
-        assert_eq!(
-            classes,
-            [
-                row("A", 3, "B", None, "B"),
-                row("A", 3, "C", Some("example.com/wire/v2"), "C"),
-                row("A", 3, "D", None, "D"),
-                row("F", 4, ALIASED, Some("example.com/chi/v5"), "Mux"),
-            ]
-        );
+        for (types, expected) in [
+            (
+                "type A struct { B; *wire.C; http.Client; D[int] }",
+                vec![
+                    "A.B B",
+                    "A.C example.com/wire/v2:C",
+                    "A.Client net/http:Client",
+                    "A.D D",
+                ],
+            ),
+            ("type F = chi.Mux", vec!["F.= example.com/chi/v5:Mux"]),
+            ("type F = http.Client", vec!["F.() ?"]),
+            ("type F = func()", vec![]),
+            // Only a field that can be called hides a method.
+            (
+                "type A struct { f func(); h, i Other; n int; s []func(); l Local }\ntype Local struct{}",
+                vec!["A.() f,h,i"],
+            ),
+            (
+                "type I interface { Get(); http.Handler; error }",
+                vec!["I.Handler net/http:Handler", "I.() Get,Error"],
+            ),
+            ("type A struct { missing.B }", vec!["A.() ?"]),
+            ("type N int", vec![]),
+            ("type N Other", vec!["N.() ?"]),
+        ] {
+            assert_eq!(rows(types), expected, "{types}");
+        }
     }
 
     #[test]
@@ -1834,6 +2205,65 @@ mod tests {
         ] {
             assert_eq!(declared_results(declaration), expected, "{declaration}");
         }
+    }
+
+    #[test]
+    fn go_instantiated_calls_are_calls_unless_the_file_declares_the_type() {
+        let calls = |line: &str| {
+            uses(&format!(
+                "{HEAD}type List[T any] struct{{}}\nvar table []func(int)\n{line}\n"
+            ))
+            .0
+            .into_iter()
+            .filter(|row| row.kind == ReferenceKind::Call)
+            .map(|row| row.to_name)
+            .collect::<Vec<_>>()
+        };
+        for (line, expected) in [
+            ("var x = New[int](1)", vec!["New"]),
+            ("var x = wire.New[Box](1)", vec!["wire.New"]),
+            ("var x = List[int](y)", vec![]),
+            ("func f() { table[k](1) }", vec![]),
+            ("func f(fs []func(int)) { fs[k](1) }", vec![]),
+            ("func f(s S) { s.fs[k](1) }", vec![]),
+        ] {
+            assert_eq!(calls(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn go_hostile_declarations_are_read_in_bounded_time() {
+        let bounds: String = (0..20_000).map(|n| format!("A{n}; ")).collect();
+        let types: String = (0..40)
+            .map(|n| {
+                let embedded: String = (0..40)
+                    .filter(|other| *other != n)
+                    .map(|other| format!("*T{other}; "))
+                    .collect();
+                format!("type T{n} struct {{ {embedded} }}\n")
+            })
+            .collect();
+        let names: Vec<_> = (0..20_000).map(|n| format!("a{n}")).collect();
+        let values = vec!["T0{}"; 20_000].join(", ");
+        let started = std::time::Instant::now();
+        for (source, calls) in [
+            (
+                format!("func f[T interface{{ {bounds} }}](x T) {{ x.Run() }}"),
+                0,
+            ),
+            (format!("{types}func f(x *T0) {{ x.gone.Run() }}"), 0),
+            (
+                format!(
+                    "type T0 struct{{}}\nvar {} = {values}\nfunc f() {{ a7.Run() }}",
+                    names.join(", ")
+                ),
+                1,
+            ),
+        ] {
+            let bindings = uses(&format!("package p\n{source}\n")).1;
+            assert_eq!(bindings.references.len(), calls);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
     }
 
     #[test]
