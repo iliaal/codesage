@@ -299,6 +299,7 @@ dependencies = [
  "codesage-protocol",
  "hex",
  "hf-hub",
+ "libc",
  "mio",
  "ort",
  "rustls",
