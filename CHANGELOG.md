@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Concurrent `codesage` commands on one project no longer fail now and then with `failed to open index database: No such file or directory` when another process closes the index and SQLite deletes its `-wal` and `-shm` files.
+
 ## [0.62.0] - 2026-12-22
 
 ### Changed
@@ -11,7 +15,6 @@
 
 ### Fixed
 
-- Concurrent `codesage` commands on one project no longer fail now and then with `failed to open index database: No such file or directory` when another process closes the index and SQLite deletes its `-wal` and `-shm` files.
 - Searching and indexing work in containers whose overlay filesystem made CodeSage reject its own ONNX Runtime as already resident.
 
 ## [0.61.0] - 2026-12-22
