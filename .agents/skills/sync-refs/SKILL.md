@@ -72,8 +72,8 @@ or are later removed. Never repeatedly import old prose over newer evidence.
    full-history/current-code inspection to establish relevance. Pin analysis
    to captured HEADs even if mirrors subsequently move.
 4. Classify each mirror as material, non-material, or no change; independently
-   flag stalled if `pull-all.sh` lists it (no commit on any upstream branch or
-   tag for 60 days) and propose removing the mirror. Record count, range,
+   flag stalled if `pull-all.sh` lists it (no commit on the upstream default
+   branch for 60 days) and propose removing the mirror. Record count, range,
    and evidence. Material means CodeSage should change what it borrows,
    benchmarks, or avoids. Dependency bumps, CI churn, docs edits, and cosmetics
    alone are not material. Read specific commits/code when headlines are
