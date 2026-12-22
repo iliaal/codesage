@@ -2744,18 +2744,16 @@ mod tests {
         );
     }
 
-    fn write_tmp(name: &str, content: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("codesage-mcp-test-{}-{}", std::process::id(), name));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
+    fn write_config(content: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
         std::fs::write(&path, content).unwrap();
-        path
+        (dir, path)
     }
 
     #[test]
     fn malformed_config_keeps_structural_defaults_and_reports_semantic_error() {
-        let path = write_tmp("malformed", "embedding = { this is not valid toml ===");
+        let (_dir, path) = write_config("embedding = { this is not valid toml ===");
         let loaded = load_embedding_config(&path);
         assert_eq!(loaded.config.model, EmbeddingConfig::default().model);
         assert!(
@@ -2781,8 +2779,7 @@ mod tests {
 
     #[test]
     fn well_formed_config_parses() {
-        let path = write_tmp(
-            "valid",
+        let (_dir, path) = write_config(
             "[embedding]\nmodel = \"sentence-transformers/all-MiniLM-L6-v2\"\ndevice = \"cpu\"\n",
         );
         let loaded = load_embedding_config(&path);
@@ -2796,7 +2793,7 @@ mod tests {
 
     #[test]
     fn config_without_embedding_section_returns_defaults() {
-        let path = write_tmp("no-embedding", "[project]\nname = \"foo\"\n");
+        let (_dir, path) = write_config("[project]\nname = \"foo\"\n");
         let loaded = load_embedding_config(&path);
         assert_eq!(loaded.config.model, EmbeddingConfig::default().model);
         assert!(loaded.semantic_error.is_none());
