@@ -317,7 +317,12 @@ fn harden_db_path_permissions_impl(path: &Path) -> Result<()> {
             .map(|m| m.is_file())
             .unwrap_or(false)
         {
-            fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600))?;
+            match fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600)) {
+                // SQLite deletes `-wal` and `-shm` when another process closes
+                // the last connection, which can happen after the lstat above.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                result => result?,
+            }
         }
     }
 
@@ -4926,6 +4931,53 @@ mod tests {
 
         let mode = std::fs::metadata(&victim_dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755, "chmod followed the .codesage symlink");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn harden_tolerates_wal_sidecars_removed_by_another_process() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.db");
+        std::fs::write(&db_path, b"").unwrap();
+
+        for suffix in ["wal", "shm"] {
+            let sidecar = dir.path().join(format!("index.db-{suffix}"));
+            let stop = AtomicBool::new(false);
+            let (seen, failure) = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::fs::write(&sidecar, b"").unwrap();
+                        std::fs::remove_file(&sidecar).unwrap();
+                    }
+                });
+                let mut seen = 0;
+                let mut failure = None;
+                for _ in 0..20_000 {
+                    seen += usize::from(sidecar.exists());
+                    failure = harden_db_path_permissions(&db_path).err();
+                    if failure.is_some() {
+                        break;
+                    }
+                }
+                stop.store(true, Ordering::Relaxed);
+                (seen, failure)
+            });
+            if let Some(err) = failure {
+                panic!("a vanished -{suffix} failed the open: {err:#}");
+            }
+            assert!(seen > 0, "-{suffix} was never present");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn harden_reports_permission_changes_the_system_refuses() {
+        // A regular file of ours whose mode not even root can change.
+        let err = harden_db_path_permissions(Path::new("/proc/self/status")).unwrap_err();
+        let kind = err.downcast_ref::<std::io::Error>().map(|e| e.kind());
+        assert_eq!(kind, Some(std::io::ErrorKind::PermissionDenied));
     }
 
     #[test]

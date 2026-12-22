@@ -4,6 +4,10 @@
 
 - `impact` and `tests-for` open `python_memo_scope()` per walk (reusing outer scopes; over-budget entries still read SQLite). On Django (`bench/impact_memo_bench.py`, 5-run median): `impact --depth 2` took -95.1% time on `functional.py` (29,870 to 1,466 ms) and -86.2% on `http/request.py` (10,805 to 1,491 ms), identical; `tests-for` took -95.1% (28,594 to 1,410 ms; 75 to 84 tests).
 
+### Fixed
+
+- Concurrent `codesage` commands on one project no longer fail now and then with `failed to open index database: No such file or directory` when another process closes the index and SQLite deletes its `-wal` and `-shm` files.
+
 ## [0.61.0] - 2026-12-22
 
 ### Added
