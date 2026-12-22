@@ -68,7 +68,8 @@ pub fn find_references(
     db: &Database,
     req: &FindReferencesRequest,
 ) -> Result<FindReferencesResults> {
-    find_references_with_budget(db, req, TO_RESOLUTION_BUDGET)
+    let budget = codesage_protocol::work::answer_budget(TO_RESOLUTION_BUDGET);
+    find_references_with_budget(db, req, budget)
 }
 
 /// [`find_references`] with an explicit wall-clock budget for `to`

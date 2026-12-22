@@ -10,7 +10,7 @@ use codesage_parser::discover::{hash_indexable_file, is_test_like_path};
 use codesage_parser::source::read_indexable_file;
 use codesage_protocol::Language;
 use codesage_protocol::stat_cache::CachedFileHash;
-use codesage_protocol::work::{StopReason, WorkControl};
+use codesage_protocol::work::{StopReason, WorkControl, answer_budget};
 use codesage_storage::Database;
 use codesage_storage::db::StructuralOverlayFile;
 use serde::Serialize;
@@ -66,7 +66,8 @@ impl WorkingTreeOverlayCache {
         generation: Option<u64>,
         excludes: &[String],
     ) -> OverlayReport {
-        self.apply_with_options(root, db, generation, PREPARATION_BUDGET, excludes)
+        let budget = answer_budget(PREPARATION_BUDGET);
+        self.apply_with_options(root, db, generation, budget, excludes)
     }
 
     #[cfg(test)]

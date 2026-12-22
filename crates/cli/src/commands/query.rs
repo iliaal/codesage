@@ -904,7 +904,7 @@ pub(crate) fn cmd_brief(file: &str, json: bool, session: Option<&str>) -> Result
     let overlap = codesage_graph::branch_overlap::branch_overlap(
         &root,
         &[rel.to_string()],
-        std::time::Duration::from_millis(100),
+        codesage_protocol::work::answer_budget(std::time::Duration::from_millis(100)),
     );
     brief.empty &= overlap.branches.is_empty();
     brief.branch_overlap = Some(overlap);

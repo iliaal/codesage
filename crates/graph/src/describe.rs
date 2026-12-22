@@ -4,7 +4,7 @@ use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use codesage_protocol::work::{StopReason, WorkControl};
+use codesage_protocol::work::{StopReason, WorkControl, answer_budget};
 use codesage_protocol::{
     DescribeCard, DescribeCost, DescribeDetail, DescribeExpansion, DescribeIncomplete,
     DescribeResult, DescribeSection, FeatureFileRole, FeatureRecord, FileCategory, Handle,
@@ -57,8 +57,8 @@ impl Default for DescribeOptions {
         Self {
             detail: DescribeDetail::Compact,
             sections: None,
-            section_budget: SECTION_BUDGET,
-            risk_budget: RISK_BUDGET,
+            section_budget: answer_budget(SECTION_BUDGET),
+            risk_budget: answer_budget(RISK_BUDGET),
         }
     }
 }
