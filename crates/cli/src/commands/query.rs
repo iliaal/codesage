@@ -998,9 +998,9 @@ fn render_brief(brief: &codesage_protocol::EditBrief) -> String {
     out
 }
 
-/// Without a match, a check stopped by its time limit would read as "no overlap".
-/// `direct` also names the refs left out by number, which a hook would repeat for
-/// every edit.
+/// Without a match, a check that is not complete would read as "no overlap". A
+/// hook gets only the time limit, which can pass; the other reasons hold for every
+/// edit and are said in `direct` calls.
 fn render_unfinished_overlap(brief: &codesage_protocol::EditBrief, direct: bool) -> String {
     let Some(overlap) = brief
         .branch_overlap
@@ -1010,12 +1010,21 @@ fn render_unfinished_overlap(brief: &codesage_protocol::EditBrief, direct: bool)
         return String::new();
     };
     if !overlap.timed_out {
+        if !direct {
+            return String::new();
+        }
+        if !codesage_graph::branch_overlap::is_compared(&brief.file_path) {
+            return "branch overlap: not checked for manifest, lock, generated, or vendored files\n"
+                .to_string();
+        }
+        let note = overlap.note.as_deref().unwrap_or_default();
         return match overlap.total_refs {
-            Some(total) if direct && overlap.scanned_refs < total => format!(
-                "branch overlap: none among the {} newest of {total} refs\n",
+            _ if overlap.complete => String::new(),
+            Some(total) => format!(
+                "branch overlap: no match in {} of {total} refs. {note}\n",
                 overlap.scanned_refs
             ),
-            _ => String::new(),
+            None => format!("branch overlap: not checked. {note}\n"),
         };
     }
     match (overlap.scanned_refs, overlap.total_refs) {
@@ -1031,30 +1040,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_overlap_check_cut_short_says_how_far_it_got() {
-        let brief = |scanned_refs, timed_out| codesage_protocol::EditBrief {
-            branch_overlap: Some(codesage_protocol::BranchOverlapReport {
-                scanned_refs,
-                total_refs: Some(40),
-                timed_out,
+    fn an_overlap_check_without_a_match_says_when_it_is_not_complete() {
+        let render = |file: &str, direct, overlap: codesage_protocol::BranchOverlapReport| {
+            let brief = codesage_protocol::EditBrief {
+                file_path: file.to_string(),
+                branch_overlap: Some(overlap),
                 ..Default::default()
-            }),
+            };
+            render_unfinished_overlap(&brief, direct)
+        };
+        let report = |scanned_refs, note: Option<&str>| codesage_protocol::BranchOverlapReport {
+            scanned_refs,
+            total_refs: Some(40),
+            complete: note.is_none(),
+            note: note.map(str::to_string),
             ..Default::default()
         };
-        assert_eq!(render_unfinished_overlap(&brief(40, false), true), "");
-        assert_eq!(render_unfinished_overlap(&brief(30, false), false), "");
+        assert_eq!(render("a.rs", true, report(40, None)), "");
         assert_eq!(
-            render_unfinished_overlap(&brief(30, false), true),
-            "branch overlap: none among the 30 newest of 40 refs\n"
+            render("a.rs", true, report(30, Some("Only 30."))),
+            "branch overlap: no match in 30 of 40 refs. Only 30.\n"
         );
+        assert_eq!(render("a.rs", false, report(30, Some("Only 30."))), "");
         assert_eq!(
-            render_unfinished_overlap(&brief(0, true), false),
-            "branch overlap: not checked, time limit reached\n"
+            render("Cargo.toml", true, report(40, None)),
+            "branch overlap: not checked for manifest, lock, generated, or vendored files\n"
         );
+        let failed = codesage_protocol::BranchOverlapReport {
+            note: Some("Git failed.".to_string()),
+            ..Default::default()
+        };
         assert_eq!(
-            render_unfinished_overlap(&brief(12, true), true),
-            "branch overlap: 12 of 40 refs checked without a match, time limit reached\n"
+            render("a.rs", true, failed),
+            "branch overlap: not checked. Git failed.\n"
         );
+        for direct in [true, false] {
+            let stopped = |scanned_refs| codesage_protocol::BranchOverlapReport {
+                timed_out: true,
+                ..report(scanned_refs, Some("time budget exhausted"))
+            };
+            assert_eq!(
+                render("a.rs", direct, stopped(0)),
+                "branch overlap: not checked, time limit reached\n"
+            );
+            assert_eq!(
+                render("a.rs", direct, stopped(12)),
+                "branch overlap: 12 of 40 refs checked without a match, time limit reached\n"
+            );
+        }
     }
 
     fn paths_owned(paths: &[&str]) -> Vec<String> {

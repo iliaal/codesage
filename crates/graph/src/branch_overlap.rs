@@ -152,7 +152,7 @@ fn tips_touching<'a>(
     targets: &BTreeSet<&str>,
     deadline: Instant,
 ) -> Result<Vec<&'a str>> {
-    if tips.is_empty() || targets.is_empty() {
+    if tips.is_empty() {
         return Ok(Vec::new());
     }
     if targets.len() > MAX_WALK_PATHS {
@@ -167,15 +167,20 @@ fn tips_touching<'a>(
     touching_args.extend(targets);
     let (graph, touching) = std::thread::scope(|scope| {
         let graph = scope.spawn(|| git(root, &graph_args, deadline));
-        let touching = git(root, &touching_args, deadline);
+        // Without a path the walk would list every commit. The graph still
+        // finds the tips that have no merge base.
+        let touching = if targets.is_empty() {
+            Ok(Vec::new())
+        } else {
+            git(root, &touching_args, deadline)
+        };
         let graph = graph
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         (graph, touching)
     });
-    let touching = touching?;
-    // Without the graph (its output can exceed the size limit) every tip stays.
-    let Ok(graph) = graph else {
+    // A walk that failed (its output can exceed the size limit) rules out nothing.
+    let (Ok(graph), Ok(touching)) = (graph, touching) else {
         return Ok(tips.to_vec());
     };
     let graph = std::str::from_utf8(&graph)?;
@@ -375,6 +380,12 @@ fn probe_refs(root: &Path, head: &str, shas: &[&str], deadline: Instant) -> Vec<
         .into_iter()
         .map(|slot| slot.unwrap_or_else(|| Err(anyhow!("ref was not probed"))))
         .collect()
+}
+
+/// Whether overlap on `path` is reported at all. Manifests, lock files, and
+/// generated or vendored files change on most branches.
+pub fn is_compared(path: &str) -> bool {
+    !noise_path(path)
 }
 
 fn noise_path(path: &str) -> bool {
@@ -775,13 +786,12 @@ mod tests {
                 ".",
             ],
         );
-        let report = branch_overlap(
-            clone.path(),
-            &["current.rs".into()],
-            Duration::from_secs(60),
-        );
-        assert!(!report.complete, "{report:?}");
-        assert!(report.note.unwrap().contains("no unique merge base"));
+        // Cargo.toml is never compared, but the missing history still counts.
+        for file in ["current.rs", "Cargo.toml"] {
+            let report = branch_overlap(clone.path(), &[file.into()], Duration::from_secs(60));
+            assert!(!report.complete, "{file}: {report:?}");
+            assert!(report.note.unwrap().contains("no unique merge base"));
+        }
     }
 
     #[test]
