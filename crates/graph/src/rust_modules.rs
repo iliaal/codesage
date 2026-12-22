@@ -8,6 +8,7 @@ use codesage_storage::Database;
 use crate::bundle::rust_crate_layout;
 
 mod external;
+mod paths;
 
 #[cfg(test)]
 thread_local! {
@@ -60,6 +61,7 @@ pub(crate) struct RustModules {
     candidates: Mutex<CandidateCache>,
     reexports: Mutex<HashMap<String, Arc<HashSet<String>>>>,
     alias_sources: Mutex<AliasSources>,
+    paths: Mutex<paths::RustPaths>,
 }
 
 /// [`RustModules::shadowed_reference_files`] for a request that holds no
@@ -104,6 +106,65 @@ pub(crate) struct RustImportEvidence {
 }
 
 impl RustModules {
+    /// Definitions a type use, a value use, a qualified call, or a method call
+    /// with a declared receiver names; `None` when `row` has to resolve by name instead.
+    pub(crate) fn declared_targets(
+        &self,
+        db: &Database,
+        row: &Reference,
+    ) -> Result<Option<Vec<Symbol>>> {
+        if !row.from_file.ends_with(".rs") {
+            return Ok(None);
+        }
+        let mut paths = self
+            .paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let found = paths::RustScope {
+            paths: &mut paths,
+            modules: &self.modules,
+        }
+        .declared_targets(db, row)?;
+        if found.as_ref().is_some_and(|found| !found.is_empty())
+            && self.macro_shadowed(db, &row.from_file, &row.to_name)?
+        {
+            return Ok(Some(Vec::new()));
+        }
+        Ok(found)
+    }
+
+    /// Definitions the path of an import or an implemented trait in `caller`
+    /// reaches through indexed modules, for a row no other rule binds.
+    pub(crate) fn path_targets(
+        &self,
+        db: &Database,
+        caller: &str,
+        spelling: &str,
+        kind: Option<ReferenceKind>,
+    ) -> Result<Vec<Symbol>> {
+        let by_path = matches!(
+            kind,
+            None | Some(ReferenceKind::Import | ReferenceKind::Inheritance)
+        );
+        if !by_path
+            || !caller.ends_with(".rs")
+            || spelling.starts_with("./")
+            || spelling.ends_with('*')
+            || self.macro_shadowed(db, caller, spelling)?
+        {
+            return Ok(Vec::new());
+        }
+        let mut paths = self
+            .paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        paths::RustScope {
+            paths: &mut paths,
+            modules: &self.modules,
+        }
+        .path_targets(db, caller, spelling)
+    }
+
     pub(crate) fn import_evidence(
         &self,
         db: &Database,

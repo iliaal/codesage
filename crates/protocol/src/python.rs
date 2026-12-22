@@ -1,7 +1,7 @@
 use crate::ReferenceKind;
 
 pub const BINDING_INTERPRETATION: &str =
-    "codesage/structural/v1;parser-queries=16;extraction=33;trust-boundaries=10";
+    "codesage/structural/v1;parser-queries=17;extraction=34;trust-boundaries=10";
 
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -83,21 +83,33 @@ pub struct PythonBindingTarget {
 }
 
 impl PythonBindingTarget {
+    /// Candidates one receiver may have. Each nests in the one before it, so a
+    /// parameter with thousands of bounds would overflow the stack.
+    pub const MAX_RECEIVERS: usize = 16;
+
     /// The declared receiver of a Rust or Go method call, as
     /// `(module, name)` candidates tried in order (the bounds of a type
     /// parameter give several); `None` without a candidate.
     ///
     /// `module` is the import path or qualifier the first segment of `name`
     /// comes from, `None` when the file itself declares or sees it. `name` is
-    /// a dotted path: `Type` is a type, `callee()` the declared result of a
-    /// call, `callee()[1]` one result of several, and the last segment the
-    /// method. `r, err := chi.Open(); r.Use()` gives
+    /// a dotted path: `Type` is a type, a plain segment after it a field,
+    /// `callee()` the declared result of a call, `callee()[1]` one result of
+    /// several, and the last segment the method. `r, err := chi.Open(); r.Use()` gives
     /// `(Some("github.com/go-chi/chi/v5"), "Open()[0].Use")`.
+    ///
+    /// `None` also for more than [`Self::MAX_RECEIVERS`] candidates.
     pub fn receiver<I>(candidates: I) -> Option<Self>
     where
         I: IntoIterator<Item = (Option<String>, String)>,
-        I::IntoIter: DoubleEndedIterator,
     {
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .take(Self::MAX_RECEIVERS + 1)
+            .collect();
+        if candidates.len() > Self::MAX_RECEIVERS {
+            return None;
+        }
         candidates
             .into_iter()
             .rev()

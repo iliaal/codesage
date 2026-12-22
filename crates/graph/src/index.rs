@@ -15,7 +15,7 @@ use codesage_parser::discover::{DiscoveryReport, discover_files_report_with_cont
 use codesage_parser::extract::{extract_symbols, file_is_test_by_syntax};
 use codesage_parser::fingerprint::{FunctionFingerprint, file_fingerprints_cancellable};
 use codesage_parser::parse::{ParsedTree, parse_file_tolerant};
-use codesage_parser::references::extract_references;
+use codesage_parser::references::extract_references_and_bindings;
 use codesage_parser::source::read_indexable_file;
 
 #[derive(Debug, Clone)]
@@ -73,14 +73,15 @@ pub(crate) fn parse_source(
         }
     }
     codesage_protocol::work::checkpoint()?;
-    let mut refs = extract_references(&tree, source, info.language, &info.path)
-        .with_context(|| format!("extracting references from {}", info.path))?;
+    let (mut refs, bindings) =
+        extract_references_and_bindings(&tree, source, info.language, &info.path)
+            .with_context(|| format!("extracting references from {}", info.path))?;
     dedupe_refs(&mut refs);
     populate_from_symbol(&symbols, &mut refs)?;
     let python_bindings = if info.language == codesage_protocol::Language::Python {
         codesage_parser::python_bindings::extract_python_bindings(&tree, source, &refs, &symbols)
     } else {
-        PythonBindings::default()
+        bindings
     };
     let php_names = if info.language == codesage_protocol::Language::Php {
         codesage_parser::php_names::extract_php_names(&tree.root_node(), source)

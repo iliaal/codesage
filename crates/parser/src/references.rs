@@ -1,6 +1,7 @@
 use std::sync::LazyLock;
 
 use anyhow::Result;
+use codesage_protocol::python::PythonBindings;
 use codesage_protocol::{Language, Reference, ReferenceKind};
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Node, Query, QueryCursor, Tree};
@@ -842,12 +843,23 @@ pub fn extract_references(
     language: Language,
     file_path: &str,
 ) -> Result<Vec<Reference>> {
+    Ok(extract_references_and_bindings(tree, source, language, file_path)?.0)
+}
+
+/// The references in `tree`, with the declared receivers of its method calls
+/// for Rust. Python bindings need the symbols too; see
+/// [`crate::python_bindings`].
+pub fn extract_references_and_bindings(
+    tree: &Tree,
+    source: &[u8],
+    language: Language,
+    file_path: &str,
+) -> Result<(Vec<Reference>, PythonBindings)> {
     let dead = crate::preproc::DeadRegions::scan(tree.root_node(), source, language);
     let mut refs = tree_references(tree, source, language, file_path, &dead)?;
+    let mut bindings = PythonBindings::default();
     if language == Language::Rust {
         let before = refs.len();
-        let mut parser = tree_sitter::Parser::new();
-        parser.set_language(&crate::parse::ts_language(Language::Rust))?;
         let shadows = RustStdMacroShadows::scan(tree.root_node(), source);
         rust_macro_argument_refs(
             tree.root_node(),
@@ -855,9 +867,12 @@ pub fn extract_references(
             file_path,
             0,
             &shadows,
-            &mut parser,
+            &mut RustFragments::new()?,
             &mut refs,
         )?;
+        let (uses, found) = crate::rust_uses::rust_uses(tree, source, file_path, &shadows)?;
+        refs.extend(uses);
+        bindings = found;
         if refs.len() > before {
             refs.sort_by_key(|r| (r.line, r.col));
         }
@@ -888,7 +903,7 @@ pub fn extract_references(
             refs.sort_by_key(|r| (r.line, r.col));
         }
     }
-    Ok(refs)
+    Ok((refs, bindings))
 }
 
 /// Nesting levels of std expression macros whose arguments are read; a
@@ -938,7 +953,7 @@ fn rust_std_expression_macro(name: &str) -> Option<RustMacroArguments> {
     }
 }
 
-fn is_std_root(segment: &str) -> bool {
+pub(crate) fn is_std_root(segment: &str) -> bool {
     matches!(segment, "std" | "core" | "alloc")
 }
 
@@ -1347,17 +1362,132 @@ fn rust_fragment_is_one_expression(tree: &Tree, fragment_len: usize) -> bool {
         && expression.end_byte() == RUST_FRAGMENT_PREFIX.len() + fragment_len + 2
 }
 
-/// Calls written inside the arguments of std expression macros, whose token
-/// trees the grammar leaves unparsed. Each argument is re-parsed on its own
-/// and read only when it is one error-free expression; rows keep their
-/// original line and column.
+/// One argument of a std expression macro, parsed on its own.
+pub(crate) struct RustFragment {
+    tree: Tree,
+    pub(crate) source: Vec<u8>,
+    /// The argument's start in the source around it, and the bytes of
+    /// `source` before it.
+    pub(crate) row: u32,
+    pub(crate) column: u32,
+    pub(crate) prefix: u32,
+    /// `Reference::macro_mask` bit of the macro.
+    pub(crate) mask: u16,
+}
+
+impl RustFragment {
+    /// The argument, in its parentheses.
+    pub(crate) fn expression(&self) -> Option<Node<'_>> {
+        self.tree
+            .root_node()
+            .named_child(0)?
+            .child_by_field_name("body")?
+            .named_child(0)?
+            .named_child(0)
+    }
+
+    /// `outer` with the names the argument itself rebinds.
+    pub(crate) fn shadows(&self, outer: &RustStdMacroShadows) -> RustStdMacroShadows {
+        let mut shadows = outer.clone();
+        shadows.scan_into(self.tree.root_node(), &self.source);
+        shadows
+    }
+}
+
+/// Reads the arguments of std expression macros, whose token trees the
+/// grammar leaves unparsed. Each argument is re-parsed on its own and read
+/// only when it is one error-free expression.
+pub(crate) struct RustFragments(tree_sitter::Parser);
+
+impl RustFragments {
+    pub(crate) fn new() -> Result<Self> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&crate::parse::ts_language(Language::Rust))?;
+        Ok(Self(parser))
+    }
+
+    /// The arguments of `invocation`, itself inside `depth` such macros, that
+    /// `wanted` accepts by their source.
+    pub(crate) fn parse(
+        &mut self,
+        invocation: Node,
+        source: &[u8],
+        shadows: &RustStdMacroShadows,
+        depth: usize,
+        wanted: impl Fn(&[u8]) -> bool,
+    ) -> Result<Vec<RustFragment>> {
+        codesage_protocol::work::checkpoint()?;
+        let mut fragments = Vec::new();
+        if depth >= RUST_MACRO_ARGUMENT_DEPTH {
+            return Ok(fragments);
+        }
+        let Some(mode) = rust_invocation_arguments(invocation, source, shadows) else {
+            return Ok(fragments);
+        };
+        let mask = invocation
+            .child_by_field_name("macro")
+            .filter(|path| path.kind() == "identifier")
+            .map_or(0, |path| {
+                rust_std_macro_bit(&crate::parse::node_text_lossy(&path, source))
+            });
+        let mut cursor = invocation.walk();
+        let Some(token_tree) = invocation
+            .named_children(&mut cursor)
+            .find(|child| child.kind() == "token_tree")
+        else {
+            return Ok(fragments);
+        };
+        let mut column_mark: Option<(usize, usize, u32)> = None;
+        for (start, end, row) in rust_macro_argument_ranges(token_tree, mode) {
+            let fragment = &source[start..end];
+            if !wanted(fragment) {
+                continue;
+            }
+            let mut wrapped = Vec::with_capacity(
+                RUST_FRAGMENT_PREFIX.len() + fragment.len() + RUST_FRAGMENT_SUFFIX.len(),
+            );
+            wrapped.extend_from_slice(RUST_FRAGMENT_PREFIX.as_bytes());
+            wrapped.extend_from_slice(fragment);
+            wrapped.extend_from_slice(RUST_FRAGMENT_SUFFIX.as_bytes());
+            let Some(tree) = self.0.parse(&wrapped, None) else {
+                continue;
+            };
+            if !rust_fragment_is_one_expression(&tree, fragment.len()) {
+                continue;
+            }
+            let column = match column_mark {
+                Some((mark_row, mark_byte, mark_col)) if mark_row == row => {
+                    let between = &source[mark_byte..start];
+                    mark_col
+                        + std::str::from_utf8(between)
+                            .map_or(between.len(), |text| text.chars().count())
+                            as u32
+                }
+                _ => crate::position::utf8_column_for_byte(source, start),
+            };
+            column_mark = Some((row, start, column));
+            fragments.push(RustFragment {
+                tree,
+                source: wrapped,
+                row: row as u32,
+                column,
+                prefix: RUST_FRAGMENT_PREFIX.len() as u32,
+                mask,
+            });
+        }
+        Ok(fragments)
+    }
+}
+
+/// Calls written inside the arguments of std expression macros; rows keep
+/// their original line and column.
 fn rust_macro_argument_refs(
     root: Node,
     source: &[u8],
     file_path: &str,
     depth: usize,
     shadows: &RustStdMacroShadows,
-    parser: &mut tree_sitter::Parser,
+    fragments: &mut RustFragments,
     refs: &mut Vec<Reference>,
 ) -> Result<()> {
     if depth >= RUST_MACRO_ARGUMENT_DEPTH {
@@ -1384,83 +1514,33 @@ fn rust_macro_argument_refs(
             }
         }
     }
-    let prefix_cols = RUST_FRAGMENT_PREFIX.len() as u32;
+    let calls = |fragment: &[u8]| fragment.iter().any(|&b| b == b'(' || b == b'!');
     for invocation in invocations {
-        codesage_protocol::work::checkpoint()?;
-        let Some(mode) = rust_invocation_arguments(invocation, source, shadows) else {
-            continue;
-        };
-        let bit = invocation
-            .child_by_field_name("macro")
-            .filter(|path| path.kind() == "identifier")
-            .map_or(0, |path| {
-                rust_std_macro_bit(&crate::parse::node_text_lossy(&path, source))
-            });
-        let mut cursor = invocation.walk();
-        let Some(token_tree) = invocation
-            .named_children(&mut cursor)
-            .find(|child| child.kind() == "token_tree")
-        else {
-            continue;
-        };
-        let mut column_mark: Option<(usize, usize, u32)> = None;
-        for (start, end, row) in rust_macro_argument_ranges(token_tree, mode) {
-            let fragment = &source[start..end];
-            if !fragment.iter().any(|&b| b == b'(' || b == b'!') {
-                continue;
-            }
-            let mut wrapped = Vec::with_capacity(
-                RUST_FRAGMENT_PREFIX.len() + fragment.len() + RUST_FRAGMENT_SUFFIX.len(),
-            );
-            wrapped.extend_from_slice(RUST_FRAGMENT_PREFIX.as_bytes());
-            wrapped.extend_from_slice(fragment);
-            wrapped.extend_from_slice(RUST_FRAGMENT_SUFFIX.as_bytes());
-            let Some(tree) = parser.parse(&wrapped, None) else {
-                continue;
-            };
-            if !rust_fragment_is_one_expression(&tree, fragment.len()) {
-                continue;
-            }
-            let mut inner_shadows = shadows.clone();
-            inner_shadows.scan_into(tree.root_node(), &wrapped);
+        for fragment in fragments.parse(invocation, source, shadows, depth, calls)? {
+            let inner_shadows = fragment.shadows(shadows);
             let mut rows = tree_references(
-                &tree,
-                &wrapped,
+                &fragment.tree,
+                &fragment.source,
                 Language::Rust,
                 file_path,
                 &crate::preproc::DeadRegions::default(),
             )?;
             rust_macro_argument_refs(
-                tree.root_node(),
-                &wrapped,
+                fragment.tree.root_node(),
+                &fragment.source,
                 file_path,
                 depth + 1,
                 &inner_shadows,
-                parser,
+                fragments,
                 &mut rows,
             )?;
             rows.retain(|row| matches!(row.kind, ReferenceKind::Call | ReferenceKind::MacroCall));
-            if rows.is_empty() {
-                continue;
-            }
-            let col = match column_mark {
-                Some((mark_row, mark_byte, mark_col)) if mark_row == row => {
-                    let between = &source[mark_byte..start];
-                    mark_col
-                        + std::str::from_utf8(between)
-                            .map_or(between.len(), |text| text.chars().count())
-                            as u32
-                }
-                _ => crate::position::utf8_column_for_byte(source, start),
-            };
-            column_mark = Some((row, start, col));
-            let row_offset = row as u32;
             refs.extend(rows.into_iter().map(|mut reference| {
                 if reference.line == 1 {
-                    reference.col = col + reference.col.saturating_sub(prefix_cols);
+                    reference.col = fragment.column + reference.col.saturating_sub(fragment.prefix);
                 }
-                reference.line += row_offset;
-                reference.macro_mask |= bit;
+                reference.line += fragment.row;
+                reference.macro_mask |= fragment.mask;
                 reference
             }));
         }
@@ -2293,7 +2373,9 @@ function later() { (function* () { require('./nested'); })().next(); }
     #[test]
     fn rust_function_local_use_stays_eager() {
         let src = "use crate::top::A;\nfn f() {\n    use crate::inner::B;\n    let c = || { use crate::closure::C; C::new() };\n    B::new(); c()\n}\n";
-        let refs = refs_from_source(src, Language::Rust);
+        let mut refs = refs_from_source(src, Language::Rust);
+        // A use of `B` is recorded by the same path as its import.
+        refs.retain(|row| row.kind == ReferenceKind::Import);
         assert_eq!(lazy_flags(&refs, "crate::top::A"), vec![false]);
         assert_eq!(lazy_flags(&refs, "crate::inner::B"), vec![false]);
         assert_eq!(lazy_flags(&refs, "crate::closure::C"), vec![false]);

@@ -444,7 +444,11 @@ impl WalkCache {
         );
         self.symbols_named = named;
         self.header_includes = header_includes;
-        resolved
+        let resolved = resolved?;
+        if resolved.is_empty() && caller_file.ends_with(".rs") {
+            return modules.path_targets(db, caller_file, spelling, kind);
+        }
+        Ok(resolved)
     }
 
     pub(crate) fn resolve_reference(
@@ -461,6 +465,14 @@ impl WalkCache {
         row: &Reference,
         target: Option<&DefinitionKey>,
     ) -> Result<Vec<Symbol>> {
+        if row.from_file.ends_with(".rs")
+            && let Some(mut resolved) = self.rust_modules(db)?.declared_targets(db, row)?
+        {
+            if let Some(target) = target {
+                resolved.retain(|candidate| symbol_identity_key(candidate) == *target);
+            }
+            return Ok(resolved);
+        }
         if let Some(mut resolved) = self.go_package_resolution(db, row)?.into_targets() {
             if let Some(target) = target {
                 resolved.retain(|candidate| symbol_identity_key(candidate) == *target);
@@ -1848,7 +1860,10 @@ pub(crate) fn needs_reference_resolution(row: &Reference) -> bool {
             ReferenceKind::Instantiation | ReferenceKind::FunctionValue | ReferenceKind::ValueUse
         )
         || (row.from_file.ends_with(".rs")
-            && matches!(row.kind, ReferenceKind::Call | ReferenceKind::MacroCall))
+            && matches!(
+                row.kind,
+                ReferenceKind::Call | ReferenceKind::MacroCall | ReferenceKind::TypeHint
+            ))
 }
 
 fn resolved_definition_keys(

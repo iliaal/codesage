@@ -14,6 +14,7 @@ mod preproc_arms;
 pub mod python_bindings;
 pub mod rationale;
 pub mod references;
+pub mod rust_uses;
 pub mod signature;
 pub mod source;
 mod test_marks;

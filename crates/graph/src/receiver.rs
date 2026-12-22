@@ -10,7 +10,7 @@ use codesage_protocol::python::PythonBindingTarget;
 use codesage_storage::Database;
 
 /// Longest path a receiver binding walks.
-const MAX_SEGMENTS: usize = 16;
+const MAX_SEGMENTS: usize = 64;
 
 /// The type a walk has reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +56,16 @@ pub trait ReceiverScope {
         result: Option<usize>,
     ) -> Result<Option<Receiver>>;
 
+    /// The declared type of `owner`'s field `name`.
+    fn field(
+        &mut self,
+        _db: &Database,
+        _owner: &Receiver,
+        _name: &str,
+    ) -> Result<Option<Receiver>> {
+        Ok(None)
+    }
+
     /// The result of calling `name` on a type that defines no such method,
     /// where the language fixes it.
     fn undeclared_result(&self, _owner: &Receiver, _name: &str) -> Option<Receiver> {
@@ -65,7 +75,8 @@ pub trait ReceiverScope {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Segment<'a> {
-    Type(&'a str),
+    /// A type at the start of the path, a field of what precedes it after.
+    Name(&'a str),
     Call(&'a str, Option<usize>),
 }
 
@@ -79,7 +90,7 @@ fn split_receiver(name: &str) -> Option<(Vec<Segment<'_>>, &str)> {
     for part in path.split('.') {
         segments.push(match part.split_once("()") {
             None if part.is_empty() => return None,
-            None => Segment::Type(part),
+            None => Segment::Name(part),
             Some((callee, "")) => Segment::Call(callee, None),
             Some((callee, result)) => Segment::Call(
                 callee,
@@ -125,8 +136,8 @@ fn walk(
     for segment in segments {
         codesage_protocol::work::checkpoint()?;
         reached = match (segment, &reached) {
-            (Segment::Type(name), None) => scope.named_type(db, file, module, name)?,
-            (Segment::Type(_), Some(_)) => None,
+            (Segment::Name(name), None) => scope.named_type(db, file, module, name)?,
+            (Segment::Name(name), Some(owner)) => scope.field(db, owner, name)?,
             (Segment::Call(name, result), None) => match scope.function(db, file, module, name)? {
                 Some(callee) => scope.result_type(db, &callee, None, *result)?,
                 None => None,

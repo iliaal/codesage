@@ -562,7 +562,7 @@ fn rust_turbofish_call_resolves_like_its_inferred_form() {
     assert_eq!(impact[0].file_path, "src/lib.rs");
     let mut lines: Vec<_> = impact[0].reasons.iter().map(|reason| reason.line).collect();
     lines.sort_unstable();
-    assert_eq!(lines, [2, 3]);
+    assert_eq!(lines, [2, 3, 4]);
 }
 
 #[test]
