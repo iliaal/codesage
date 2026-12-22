@@ -4354,41 +4354,32 @@ mod tests {
 
     #[test]
     fn slot_loader_runs_per_key_in_parallel() {
+        use std::sync::mpsc;
+
         let map: Arc<ModelMap<u32>> = Arc::new(Mutex::new(HashMap::new()));
-        let start = Arc::new(std::sync::Barrier::new(2));
-
-        let t0 = std::time::Instant::now();
-        let h1 = {
-            let map = map.clone();
-            let start = start.clone();
+        let (started_1, sees_1) = mpsc::channel();
+        let (started_2, sees_2) = mpsc::channel();
+        // Each load finishes only once the other one has started, so a loader
+        // that serialized them could finish neither.
+        let load = |key: &str, value: u32, started: mpsc::Sender<()>, other: mpsc::Receiver<()>| {
+            let (map, key) = (map.clone(), key.to_string());
             std::thread::spawn(move || {
-                start.wait();
-                get_or_load_slot(&map, "k1".to_string(), || {
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                    Ok::<u32, anyhow::Error>(1)
+                get_or_load_slot(&map, key, || {
+                    started.send(())?;
+                    other.recv_timeout(std::time::Duration::from_secs(30))?;
+                    Ok::<u32, anyhow::Error>(value)
                 })
             })
         };
-        let h2 = {
-            let map = map.clone();
-            let start = start.clone();
-            std::thread::spawn(move || {
-                start.wait();
-                get_or_load_slot(&map, "k2".to_string(), || {
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                    Ok::<u32, anyhow::Error>(2)
-                })
-            })
-        };
-        h1.join().unwrap().unwrap();
-        h2.join().unwrap().unwrap();
-        let elapsed = t0.elapsed();
-
-        assert!(
-            elapsed < std::time::Duration::from_millis(140),
-            "distinct keys must load in parallel; elapsed {:?} suggests serialization",
-            elapsed
-        );
+        let h1 = load("k1", 1, started_1, sees_2);
+        let h2 = load("k2", 2, started_2, sees_1);
+        for (handle, value) in [(h1, 1), (h2, 2)] {
+            let slot = handle
+                .join()
+                .unwrap()
+                .expect("distinct keys must load in parallel");
+            assert_eq!(*slot.lock(), value);
+        }
     }
 
     #[test]
