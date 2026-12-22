@@ -140,9 +140,11 @@ fn scan(
 
 /// The `tips` that have a commit outside HEAD touching one of `targets`, in
 /// input order. One path-limited walk over all tips replaces a merge base and a
-/// diff per tip. Merge commits are left out: merging the base branch into a tip
-/// touches files that the tip did not edit. A commit that a later one reverts
-/// still counts, so the caller compares each returned tip exactly.
+/// diff per tip. It proves that a tip left a file alone only when the tip's own
+/// commits form one line down to HEAD's history. A merge can change a file
+/// without any other commit touching it, and a line that ends in a root or at a
+/// shallow clone's boundary has no merge base, so tips with such commits are
+/// always returned. The caller compares each returned tip exactly.
 fn tips_touching<'a>(
     root: &Path,
     head: &str,
@@ -172,17 +174,17 @@ fn tips_touching<'a>(
         (graph, touching)
     });
     let touching = touching?;
-    if touching.is_empty() {
-        return Ok(Vec::new());
-    }
     // Without the graph (its output can exceed the size limit) every tip stays.
     let Ok(graph) = graph else {
         return Ok(tips.to_vec());
     };
-    let reaching = descendants(
-        std::str::from_utf8(&graph)?,
-        std::str::from_utf8(&touching)?,
-    );
+    let graph = std::str::from_utf8(&graph)?;
+    let without_single_parent = graph
+        .lines()
+        .filter(|line| line.split(' ').count() != 2)
+        .filter_map(|line| line.split(' ').next());
+    let touching = std::str::from_utf8(&touching)?.lines();
+    let reaching = descendants(graph, touching.chain(without_single_parent));
     Ok(tips
         .iter()
         .copied()
@@ -190,9 +192,9 @@ fn tips_touching<'a>(
         .collect())
 }
 
-/// The commits in `commits` and everything built on them, by `graph`, the
-/// output of `git rev-list --parents`.
-fn descendants<'a>(graph: &'a str, commits: &'a str) -> HashSet<&'a str> {
+/// `commits` and everything built on them, by `graph`, the output of
+/// `git rev-list --parents`.
+fn descendants<'a>(graph: &'a str, commits: impl Iterator<Item = &'a str>) -> HashSet<&'a str> {
     let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
     for line in graph.lines() {
         let mut shas = line.split(' ');
@@ -201,7 +203,7 @@ fn descendants<'a>(graph: &'a str, commits: &'a str) -> HashSet<&'a str> {
             children.entry(parent).or_default().push(commit);
         }
     }
-    let mut found: HashSet<&str> = commits.lines().collect();
+    let mut found: HashSet<&str> = commits.collect();
     let mut pending: Vec<&str> = found.iter().copied().collect();
     while let Some(commit) = pending.pop() {
         for child in children.get(commit).into_iter().flatten() {
@@ -701,9 +703,9 @@ mod tests {
             let targets = targets.iter().copied().collect();
             tips_touching(root, &head, &tip_refs, &targets, deadline).unwrap()
         };
+        // `merger` has a merge commit, so the walk never rules it out.
         assert_eq!(touching(&["own.rs"]), [tips[1].as_str()]);
-        assert_eq!(touching(&["absent.rs"]), [""; 0]);
-        // `merger` contains the upstream commit, `undone` its own.
+        assert_eq!(touching(&["absent.rs"]), [tips[1].as_str()]);
         assert_eq!(touching(&["shared.rs"]), tip_refs);
 
         let report = branch_overlap(root, &["shared.rs".into()], Duration::from_secs(60));
@@ -717,6 +719,69 @@ mod tests {
         assert_eq!(matching, ["refs/heads/merger", "refs/heads/upstream"]);
         assert_eq!(report.scanned_refs, 4);
         assert_eq!(tips[0], edit);
+    }
+
+    #[test]
+    fn a_file_placed_by_a_merge_resolution_is_overlap() {
+        let (dir, base, _) = fixture();
+        let root = dir.path();
+        let add = |branch: &str, start: &str, file: &str| {
+            command(root, &["checkout", "-b", branch, start]);
+            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            std::fs::write(root.join(file), format!("{branch}\n")).unwrap();
+            command(root, &["add", "."]);
+            command(root, &["commit", "-m", branch]);
+        };
+        add("start", &base, "old/base.rs");
+        add("upstream", "start", "old/shared.rs");
+        command(root, &["checkout", "-b", "merger", "start"]);
+        command(root, &["mv", "old", "new"]);
+        command(root, &["commit", "-m", "rename the directory"]);
+        // Git reports a "file location" conflict and suggests new/shared.rs.
+        let merge = Command::new("git")
+            .current_dir(root)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(["-c", "merge.directoryRenames=conflict"])
+            .args(["merge", "--no-edit", "upstream"])
+            .output()
+            .unwrap();
+        assert!(!merge.status.success(), "{merge:?}");
+        assert!(root.join("new/shared.rs").exists(), "{merge:?}");
+        command(root, &["add", "-A"]);
+        command(root, &["commit", "-m", "merge upstream"]);
+        add("mine", "start", "new/shared.rs");
+
+        let report = branch_overlap(root, &["new/shared.rs".into()], Duration::from_secs(60));
+        assert!(report.complete, "{report:?}");
+        assert_eq!(report.matching_branches, 1, "{report:?}");
+        assert_eq!(report.branches[0].branch, "refs/heads/merger");
+    }
+
+    #[test]
+    fn refs_without_a_merge_base_in_a_shallow_clone_are_not_reported_as_checked() {
+        let (dir, base, _) = fixture();
+        side(dir.path(), &base, "sibling", &["shared.rs"]);
+        let clone = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", dir.path().display());
+        command(
+            clone.path(),
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                "--no-single-branch",
+                &url,
+                ".",
+            ],
+        );
+        let report = branch_overlap(
+            clone.path(),
+            &["current.rs".into()],
+            Duration::from_secs(60),
+        );
+        assert!(!report.complete, "{report:?}");
+        assert!(report.note.unwrap().contains("no unique merge base"));
     }
 
     #[test]
