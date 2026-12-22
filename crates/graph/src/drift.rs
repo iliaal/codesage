@@ -815,7 +815,12 @@ fn fmt_ts(unix: i64) -> String {
 
 /// Compare the recorded structural-index commit with the current HEAD.
 pub fn check_drift(project_root: &Path, db: &Database) -> DriftReport {
-    check_drift_within(project_root, db, GIT_COMMAND_BUDGET, DRIFT_CONTENT_BUDGET)
+    check_drift_within(
+        project_root,
+        db,
+        GIT_COMMAND_BUDGET,
+        codesage_protocol::work::answer_budget(DRIFT_CONTENT_BUDGET),
+    )
 }
 
 fn check_drift_within(

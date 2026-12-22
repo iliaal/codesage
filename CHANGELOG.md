@@ -2,7 +2,14 @@
 
 ### Changed
 
-- `impact` and `tests-for` open `python_memo_scope()` per walk (reusing outer scopes; over-budget entries still read SQLite). On Django (`bench/impact_memo_bench.py`, 5-run median): `impact --depth 2` took -95.1% time on `functional.py` (29,870 to 1,466 ms) and -86.2% on `http/request.py` (10,805 to 1,491 ms), identical; `tests-for` took -95.1% (28,594 to 1,410 ms; 75 to 84 tests).
+- `search` ranks better when a reranker is configured. On 752 queries over 16 public repositories, the right file came first for 64.5% instead of 62.1%, and MRR rose from 0.712 to 0.730 with recall@10 unchanged (0.870 and 0.869). Displayed scores, `confidence`, `margin_pct`, and `cliff_at` shift, and `CODESAGE_ADAPTIVE_RERANK` no longer has any effect. No reindexing is needed.
+- `impact` and `tests-for` run faster on Python projects. On Django, `impact --depth 2` fell from 29,870 to 1,466 ms for `functional.py` and from 10,805 to 1,491 ms for `http/request.py`, with identical results. `tests-for functional.py` fell from 28,594 to 1,410 ms and lists 84 instead of 75 test files, because the search gets further before it stops. All times are medians of five runs.
+- `codesage brief` and `rehearse` look for parallel work on the 200 newest branches instead of 50. In `brief`, this check used to stop after 100 ms, too short for repositories with hundreds of branches, and then printed nothing. It now has 2 seconds and says when it could not check everything.
+- When an MCP tool cannot find a target because edited files could not be read in time, the error says so and suggests repeating the call or running `codesage index`. A repeated call continues where the last one stopped. With 20 edited files, it finished by the third call; 0.61.0 did not in 12 calls.
+
+### Fixed
+
+- Searching and indexing work in containers whose overlay filesystem made CodeSage reject its own ONNX Runtime as already resident.
 
 ### Fixed
 

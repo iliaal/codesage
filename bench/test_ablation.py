@@ -34,7 +34,6 @@ class AblationEnvironmentTests(unittest.TestCase):
             "CODESAGE_DIR_SATURATION",
             "CODESAGE_DIR_SATURATION_THRESHOLD",
             "CODESAGE_DIR_SATURATION_DECAY",
-            "CODESAGE_ADAPTIVE_RERANK",
             "CODESAGE_VERSION_DEMOTE",
             "CODESAGE_PLATFORM_DEMOTE",
             "CODESAGE_PHP_DECLARATION_DEMOTE",

@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -28,6 +28,32 @@ impl StopReason {
             Self::Incomplete => "incomplete",
         }
     }
+}
+
+/// Multiplies the limits behind [`answer_budget`] in debug builds.
+/// `.cargo/config.toml` sets it for every `cargo test`.
+const ANSWER_BUDGET_FACTOR_ENV: &str = "CODESAGE_TEST_ANSWER_BUDGET_FACTOR";
+
+/// The wall-clock limit after which an optional part of an answer is dropped.
+/// Release builds use `limit` as it is. Debug builds stretch it, because a test
+/// that starts the real binary cannot pass a limit of its own and would
+/// otherwise fail on a busy machine. Factor 0 expires every such limit at once,
+/// for tests of what a caller is told then.
+pub fn answer_budget(limit: Duration) -> Duration {
+    stretched(
+        limit,
+        std::env::var(ANSWER_BUDGET_FACTOR_ENV).ok().as_deref(),
+        cfg!(debug_assertions),
+    )
+}
+
+/// Takes the build guard as a parameter so a debug test covers the release path.
+fn stretched(limit: Duration, factor: Option<&str>, honored: bool) -> Duration {
+    let factor = factor
+        .filter(|_| honored)
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .unwrap_or(1);
+    limit.saturating_mul(factor)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +242,19 @@ pub fn checkpoint() -> Result<(), WorkStopped> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn answer_budgets_stretch_only_in_debug_builds_with_a_valid_factor() {
+        let limit = Duration::from_millis(100);
+        assert_eq!(stretched(limit, Some("60"), true), Duration::from_secs(6));
+        assert_eq!(stretched(limit, Some("0"), true), Duration::ZERO);
+        for factor in ["60", "0"] {
+            assert_eq!(stretched(limit, Some(factor), false), limit, "{factor}");
+        }
+        for factor in [None, Some(""), Some("-2"), Some("fast")] {
+            assert_eq!(stretched(limit, factor, true), limit, "{factor:?}");
+        }
+    }
 
     #[test]
     fn cancellation_is_sticky_and_callbacks_unregister() {

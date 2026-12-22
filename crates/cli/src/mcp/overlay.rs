@@ -10,6 +10,7 @@ use rmcp::model::CallToolResult;
 use serde_json::json;
 
 use super::CodeSageServer;
+use super::error::Remedy;
 
 type CacheSlot = Arc<Mutex<WorkingTreeOverlayCache>>;
 
@@ -63,6 +64,28 @@ pub(super) fn clear() {
     REPORT.with(|report| report.replace(None));
 }
 
+/// What a missing target owes the caller when the lookup ran without the edits
+/// since the last index run: the target may exist in one of them.
+pub(super) fn unread_edits() -> Option<(String, Remedy)> {
+    let report = current().filter(|report| report.state == OverlayState::Dirty)?;
+    if report.timed_out {
+        return Some((
+            "the time limit for reading edited files was reached, so only the saved index was \
+             searched; repeat the call, or run `codesage index`"
+                .to_owned(),
+            Remedy::retry(),
+        ));
+    }
+    let reason = report.reason.as_deref().unwrap_or("reason unknown");
+    Some((
+        format!(
+            "edited files were not read ({reason}), so only the saved index was searched; run \
+             `codesage index`"
+        ),
+        Remedy::command("codesage index"),
+    ))
+}
+
 pub(super) fn annotate(
     mut result: CallToolResult,
     report: Option<OverlayReport>,
@@ -104,6 +127,7 @@ impl CodeSageServer {
                 )),
                 checked_all: false,
                 elapsed_ms: 0,
+                timed_out: false,
             },
         };
         let active = report.state == OverlayState::Overlay;

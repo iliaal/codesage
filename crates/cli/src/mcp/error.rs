@@ -427,8 +427,21 @@ pub(crate) fn render_error(
     arguments: Option<&Map<String, Value>>,
     error: &anyhow::Error,
 ) -> CallToolResult {
-    let Classified { code, remedy } = classify(error);
-    let message = format!("{error:#}");
+    let Classified { code, mut remedy } = classify(error);
+    let mut message = format!("{error:#}");
+    let missing_target = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<TargetError>(),
+            Some(TargetError::NotFound { .. })
+        )
+    });
+    if code == ErrorCode::NotFound
+        && missing_target
+        && let Some((note, retry)) = super::overlay::unread_edits()
+    {
+        message = format!("{message}; {note}");
+        remedy = remedy.or(Some(retry));
+    }
     let mut failure = json!({
         "code": code.as_str(),
         "message": message,

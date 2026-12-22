@@ -1149,12 +1149,85 @@ fn verify_mapped_addr_matches_inode(
     )
 }
 
+/// A one-byte read-only mapping of an open file, never dereferenced.
+#[cfg(target_os = "linux")]
+struct ProbeMapping(std::ptr::NonNull<std::ffi::c_void>);
+
+#[cfg(target_os = "linux")]
+impl ProbeMapping {
+    fn new(file: &std::fs::File) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a null hint without MAP_FIXED lets the kernel pick an unused
+        // range, so no existing mapping is replaced; `file` keeps the descriptor
+        // open for the call.
+        let addr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                1,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if addr == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error()).context("mapping the file");
+        }
+        std::ptr::NonNull::new(addr)
+            .map(Self)
+            .context("the file was mapped at address zero")
+    }
+
+    fn addr(&self) -> usize {
+        self.0.as_ptr() as usize
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ProbeMapping {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` came from the successful one-byte `mmap` in `new`, no
+        // reference into it is ever created, and it is unmapped only here.
+        unsafe { libc::munmap(self.0.as_ptr(), 1) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mapped_dev_ino_at(maps: &[u8], addr: usize) -> Option<FileDevIno> {
+    maps.split(|&b| b == b'\n')
+        .filter_map(parse_maps_line_fields)
+        .find(|(lo, hi, ..)| (*lo..*hi).contains(&addr))
+        .map(|(_, _, dev_ino, _)| dev_ino)
+}
+
+/// The device and inode `/proc/self/maps` shows for a mapping of `path`. On
+/// overlayfs the kernel can name the underlying filesystem there, so `stat` and
+/// `maps` disagree about one file.
+#[cfg(target_os = "linux")]
+fn maps_dev_ino(path: &Path, stat: FileDevIno) -> Result<FileDevIno> {
+    let context = || format!("identifying ONNX Runtime shared library {}", path.display());
+    let file = std::fs::File::open(path).with_context(context)?;
+    let opened = dev_ino_from_metadata(&file.metadata().with_context(context)?);
+    ensure!(
+        opened == stat,
+        "ONNX Runtime shared library {} was replaced on disk while it was being verified; \
+         restart the process or daemon before loading new sessions",
+        path.display()
+    );
+    let probe = ProbeMapping::new(&file).with_context(context)?;
+    let maps = std::fs::read("/proc/self/maps").with_context(context)?;
+    mapped_dev_ino_at(&maps, probe.addr())
+        .context("its probe mapping is missing from /proc/self/maps")
+        .with_context(context)
+}
+
 #[cfg(target_os = "linux")]
 fn verify_resident_ort_mapping(
     path: &Path,
     expected: FileDevIno,
     resident_mapped_path: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    let expected = maps_dev_ino(path, expected)?;
     let maps = std::fs::read("/proc/self/maps")
         .context("reading /proc/self/maps to verify resident ONNX Runtime library")?;
     let api_addr = ort::api() as *const ort::sys::OrtApi as usize;
@@ -1163,6 +1236,7 @@ fn verify_resident_ort_mapping(
 
 #[cfg(target_os = "linux")]
 fn reject_preloaded_conflicting_inode(path: &Path, expected: FileDevIno) -> Result<()> {
+    let expected = maps_dev_ino(path, expected)?;
     let maps = std::fs::read("/proc/self/maps")
         .context("reading /proc/self/maps before initializing ONNX Runtime library")?;
     verify_no_conflicting_preloaded_inode(&maps, expected, path)
@@ -11463,6 +11537,44 @@ pub(crate) mod tests {
             7,
             "returned tokenizer must come from the reloaded portable artifacts"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ort_identity_follows_the_maps_label_and_stays_strict_about_the_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("libonnxruntime.so");
+        std::fs::write(&path, b"library").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let stat = dev_ino_from_metadata(&file.metadata().unwrap());
+
+        // Whatever filesystem holds the file, its label finds a real mapping of it.
+        let label = maps_dev_ino(&path, stat).unwrap();
+        let resident = ProbeMapping::new(&file).unwrap();
+        let maps = std::fs::read("/proc/self/maps").unwrap();
+        verify_mapped_addr_matches_inode(&maps, resident.addr(), label, &path, None).unwrap();
+
+        let replaced = FileDevIno {
+            ino: stat.ino + 1,
+            ..stat
+        };
+        let error = maps_dev_ino(&path, replaced).unwrap_err();
+        assert!(error.to_string().contains("was replaced"), "{error:#}");
+
+        // Overlayfs: `stat` says 0:30, the kernel labels both mappings 7:0.
+        let maps = b"10000000-10001000 r--p 00000000 07:00 42 /opt/ort.so\n\
+                     20000000-20005000 r-xp 00000000 07:00 42 /opt/ort.so\n\
+                     30000000-30005000 r-xp 00000000 08:01 42 /opt/ort.so\n";
+        let label = mapped_dev_ino_at(maps, 0x1000_0000).unwrap();
+        let verify = |addr, expected| {
+            verify_mapped_addr_matches_inode(maps, addr, expected, Path::new("/opt/ort.so"), None)
+        };
+        verify(0x2000_1000, label).unwrap();
+        assert!(
+            verify(0x3000_1000, label).is_err(),
+            "same inode, other device"
+        );
+        assert_eq!(mapped_dev_ino_at(maps, 0x1000_1000), None);
     }
 
     #[cfg(not(target_vendor = "apple"))]

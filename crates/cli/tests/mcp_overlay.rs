@@ -25,8 +25,13 @@ impl Drop for Server {
 
 impl Server {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    fn start_with(env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_codesage"))
             .args(["mcp", "--direct"])
+            .envs(env.iter().copied())
             .env("CODESAGE_WATCH", "0")
             .env("CODESAGE_BUNDLE_LINE_NUMBERS", "1")
             .env_remove("CODESAGE_ENVELOPE")
@@ -91,6 +96,66 @@ impl Server {
         assert_ne!(result["isError"], true, "{tool}: {result}");
         result["structuredContent"].clone()
     }
+}
+
+/// The readable cause and the contract block of a refused call.
+fn refusal(server: &mut Server, root: &Path, tool: &str, target: &str) -> (String, Value) {
+    let result = server.request(
+        "tools/call",
+        json!({"name":tool, "arguments":{"project":root, "target":target}}),
+    );
+    assert_eq!(result["isError"], true, "{result}");
+    let text = |i: usize| result["content"][i]["text"].as_str().unwrap().to_owned();
+    (text(0), serde_json::from_str(&text(1)).unwrap())
+}
+
+#[test]
+fn a_target_in_an_unread_edit_is_refused_with_the_reason_and_a_remedy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for i in 0..51 {
+        std::fs::write(
+            root.join(format!("m{i}.py")),
+            format!("def f{i}():\n    pass\n"),
+        )
+        .unwrap();
+    }
+    cli(root, &["init"]);
+    cli(root, &["index", "--no-semantic"]);
+    std::fs::write(
+        root.join("m0.py"),
+        "def f0():\n    pass\n\ndef added():\n    pass\n",
+    )
+    .unwrap();
+    let target = "sym:m0.py#added";
+
+    let mut server = Server::start_with(&[("CODESAGE_TEST_ANSWER_BUDGET_FACTOR", "0")]);
+    let (cause, block) = refusal(&mut server, root, "bundle", target);
+    assert!(
+        cause.contains("time limit for reading edited files") && cause.contains("saved index"),
+        "{cause}"
+    );
+    assert_eq!(block["error"]["code"], "E_NOT_FOUND");
+    assert_eq!(block["error"]["message"], cause);
+    assert_eq!(block["error"]["remedy"]["tool"], "bundle", "{block}");
+    assert_eq!(block["error"]["remedy"]["arguments"]["target"], target);
+
+    let mut server = Server::start();
+    assert_overlay(&server.call(root, "bundle", json!({"target":target})));
+    let (cause, block) = refusal(&mut server, root, "bundle", "sym:m0.py#absent");
+    assert!(!cause.contains("saved index"), "{cause}");
+    assert_eq!(block["error"]["remedy"], Value::Null, "{block}");
+
+    for i in 0..51 {
+        std::fs::write(root.join(format!("m{i}.py")), "def added():\n    pass\n").unwrap();
+    }
+    let (cause, block) = refusal(&mut server, root, "bundle", target);
+    assert!(cause.contains("exceeds 50 changed files"), "{cause}");
+    assert_eq!(
+        block["error"]["remedy"],
+        json!({"command":"codesage index"}),
+        "{block}"
+    );
 }
 
 fn cli(root: &Path, args: &[&str]) {

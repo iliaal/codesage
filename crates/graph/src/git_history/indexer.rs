@@ -3414,6 +3414,8 @@ fn is_excluded(set: &GlobSet, path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
 
     #[test]
@@ -4701,6 +4703,27 @@ mod tests {
         dir
     }
 
+    /// Stretches `limits` by how slowly this machine fingerprints `root` right
+    /// now, so git keeps the share of the budget that the limits leave it.
+    fn scaled_to_this_machine(root: &Path, limits: WalkLimits) -> WalkLimits {
+        const QUIET_MACHINE_MS: u128 = 100;
+        let slowest = (0..3)
+            .map(|_| {
+                let started = Instant::now();
+                fingerprint_now(root);
+                started.elapsed()
+            })
+            .max()
+            .unwrap_or_default();
+        let factor = slowest.as_millis().div_ceil(QUIET_MACHINE_MS).clamp(1, 5) as u32;
+        WalkLimits {
+            budget: limits.budget * factor,
+            environment_delay: limits.environment_delay * factor,
+            max_recheck_allowance: limits.max_recheck_allowance * factor,
+            ..limits
+        }
+    }
+
     fn fingerprint_now(root: &Path) -> String {
         let budget = Duration::from_secs(60);
         numstat_environment_fingerprint(root, Instant::now() + budget, budget).unwrap()
@@ -5262,12 +5285,15 @@ mod tests {
         advance_main(root);
         let db = Database::open_in_memory().unwrap();
         // 11 s of a 20 s budget, scaled down.
-        let slow = WalkLimits {
-            budget: Duration::from_millis(2_000),
-            environment_delay: Duration::from_millis(1_100),
-            max_recheck_allowance: Duration::from_millis(500),
-            ..sliced(512, None)
-        };
+        let slow = scaled_to_this_machine(
+            root,
+            WalkLimits {
+                budget: Duration::from_millis(2_000),
+                environment_delay: Duration::from_millis(1_100),
+                max_recheck_allowance: Duration::from_millis(500),
+                ..sliced(512, None)
+            },
+        );
         for _ in 0..2 {
             let message = format!(
                 "{:#}",
@@ -5288,7 +5314,7 @@ mod tests {
         }
         // The budget it names finishes the rebuild.
         let named = WalkLimits {
-            budget: Duration::from_millis(5_000),
+            budget: slow.budget * 5 / 2,
             ..slow
         };
         index_history(&db, root, &[], IndexMode::Auto, named).unwrap();
@@ -5305,12 +5331,15 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         // About 7 s of a 20 s budget with the 5 s cap, scaled down, leaving
         // the fingerprint's own git children room under a loaded test run.
-        let slow = WalkLimits {
-            budget: Duration::from_millis(4_000),
-            environment_delay: Duration::from_millis(1_400),
-            max_recheck_allowance: Duration::from_millis(1_000),
-            ..sliced(1, None)
-        };
+        let slow = scaled_to_this_machine(
+            root,
+            WalkLimits {
+                budget: Duration::from_millis(4_000),
+                environment_delay: Duration::from_millis(1_400),
+                max_recheck_allowance: Duration::from_millis(1_000),
+                ..sliced(1, None)
+            },
+        );
         let mut saved = 0;
         for run in 0..12 {
             match index_history(&db, root, &[], IndexMode::Auto, slow) {
@@ -5757,8 +5786,12 @@ mod tests {
 
     /// A slice whose process takes past the run's deadline to finish.
     fn finish_past_the_deadline(_: &Path) {
-        std::thread::sleep(Duration::from_millis(1_100));
+        std::thread::sleep(Duration::from_millis(LATE_SLICE_MS.load(Ordering::SeqCst)));
     }
+
+    /// Set by the one test that installs [`finish_past_the_deadline`], whose
+    /// hook type cannot carry the scaled budget.
+    static LATE_SLICE_MS: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn a_slice_finished_past_the_deadline_is_rechecked_within_its_own_allowance() {
@@ -5766,11 +5799,16 @@ mod tests {
         let root = dir.path();
         advance_main(root);
         let db = Database::open_in_memory().unwrap();
-        let late = WalkLimits {
-            budget: Duration::from_millis(1_000),
-            before_recheck: Some(finish_past_the_deadline),
-            ..sliced(1, None)
-        };
+        let late = scaled_to_this_machine(
+            root,
+            WalkLimits {
+                budget: Duration::from_millis(1_000),
+                before_recheck: Some(finish_past_the_deadline),
+                ..sliced(1, None)
+            },
+        );
+        let sleep = late.budget + Duration::from_millis(100);
+        LATE_SLICE_MS.store(sleep.as_millis() as u64, Ordering::SeqCst);
         let progress = match stage_main(&db, root, late) {
             Staged::Incomplete(progress) => progress,
             Staged::Complete { .. } => panic!("one slice finished the rebuild"),

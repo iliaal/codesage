@@ -981,30 +981,13 @@ pub fn search_page_with_rerank_defaults(
         "Disabled or no matching qualified name",
     );
 
-    if definition_boost_enabled() {
-        apply_definition_boost(&mut results, &req.query);
-    }
-    finish_trace_stage(
-        &mut results,
-        "definition_boost",
-        "Disabled or no eligible declaration match",
-    );
-
     let use_fused_rerank = resolve_fused_rerank(rerank_defaults.fused);
     let include_headers = resolve_rerank_headers(rerank_defaults.headers);
-    // Fused reranking uses a reduced weight so BM25 signal is preserved.
     // A gated query with no BM25 hits still follows the ordinary reranker path.
     if let Some(mut rerank) = rerank
         && (!fused || use_fused_rerank)
     {
-        let weight_override = fused.then_some(RERANK_WEIGHT_SHORT_ID);
-        apply_reranking_with_options(
-            &mut rerank,
-            &req.query,
-            &mut results,
-            weight_override,
-            include_headers,
-        )?;
+        apply_reranking_with_options(&mut rerank, &req.query, &mut results, include_headers)?;
     }
     finish_trace_stage(
         &mut results,
@@ -1016,6 +999,17 @@ pub fn search_page_with_rerank_defaults(
         } else {
             "Cross-encoder returned no score for this candidate"
         },
+    );
+
+    // Boost declarations after blending: the boost is several times the top score,
+    // and scaling the scores for the blend would flatten it to 1.0.
+    if definition_boost_enabled() {
+        apply_definition_boost(&mut results, &req.query);
+    }
+    finish_trace_stage(
+        &mut results,
+        "definition_boost",
+        "Disabled or no eligible declaration match",
     );
 
     // Apply penalties after blending; before it, their strength shrinks by 1 - w.
@@ -1147,23 +1141,6 @@ fn looks_like_identifier(s: &str) -> bool {
     s.contains('_')
         || s.chars().any(|c| c.is_uppercase())
         || s.chars().all(|c| c.is_alphanumeric() || c == '_') && s.len() >= 4
-}
-
-/// Unlike looks_like_identifier, this has no symbol-table check. Require explicit
-/// identifier syntax so long lowercase English words do not get SHORT_ID weight.
-fn looks_like_short_identifier(s: &str) -> bool {
-    let first = match s.chars().next() {
-        Some(c) => c,
-        None => return false,
-    };
-    if !first.is_alphabetic() && first != '_' {
-        return false;
-    }
-    s.contains('_')
-        || s.contains('-')
-        || s.contains("::")
-        || s.chars().any(|c| c.is_uppercase())
-        || s.chars().any(|c| c.is_ascii_digit())
 }
 
 fn apply_symbol_boost(results: &mut [SearchResult], known_symbols: &[String]) {
@@ -1549,7 +1526,6 @@ mod tuning {
     pub(super) const DIR_SATURATION: &str = "CODESAGE_DIR_SATURATION";
     pub(super) const DIR_SATURATION_THRESHOLD: &str = "CODESAGE_DIR_SATURATION_THRESHOLD";
     pub(super) const DIR_SATURATION_DECAY: &str = "CODESAGE_DIR_SATURATION_DECAY";
-    pub(super) const ADAPTIVE_RERANK: &str = "CODESAGE_ADAPTIVE_RERANK";
     pub(super) const VERSION_DEMOTE: &str = "CODESAGE_VERSION_DEMOTE";
     pub(super) const PLATFORM_DEMOTE: &str = "CODESAGE_PLATFORM_DEMOTE";
     pub(super) const PHP_DECLARATION_DEMOTE: &str = "CODESAGE_PHP_DECLARATION_DEMOTE";
@@ -2669,38 +2645,26 @@ fn mention_anchor_enabled() -> bool {
     *MENTION_ANCHOR_ENABLED.get_or_init(|| env_default_on(tuning::MENTION_ANCHOR))
 }
 
-const RERANK_WEIGHT_DEFAULT: f32 = 0.5;
-const RERANK_WEIGHT_SHORT_ID: f32 = 0.35;
-const RERANK_WEIGHT_NATLANG: f32 = 0.6;
+/// Cross-encoder share of the blend. Both scores are scaled to 0..=1 within the
+/// candidate set first: raw dense scores span about 0.2 there, so an unscaled
+/// blend leaves the order almost entirely to the cross-encoder.
+const RERANK_WEIGHT: f32 = 0.7;
 
-/// Use 0.35 for a single identifier, 0.6 for at least three alphabetic words,
-/// and 0.5 otherwise. Opt-in fused reranking overrides this with 0.35.
-fn adaptive_rerank_weight(query: &str) -> f32 {
-    if !adaptive_rerank_weight_enabled() {
-        return RERANK_WEIGHT_DEFAULT;
-    }
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return RERANK_WEIGHT_DEFAULT;
-    }
-    let single_token = !trimmed.chars().any(char::is_whitespace);
-    if single_token && looks_like_short_identifier(trimmed) {
-        return RERANK_WEIGHT_SHORT_ID;
-    }
-    let alpha_words: Vec<&str> = trimmed
-        .split(|c: char| c.is_whitespace() || c == ',' || c == '.' || c == ';')
-        .filter(|s| s.chars().all(|c| c.is_alphabetic()) && s.len() >= 2)
-        .collect();
-    if alpha_words.len() >= 3 {
-        return RERANK_WEIGHT_NATLANG;
-    }
-    RERANK_WEIGHT_DEFAULT
-}
-
-static ADAPTIVE_RERANK_ENABLED: OnceLock<bool> = OnceLock::new();
-
-fn adaptive_rerank_weight_enabled() -> bool {
-    *ADAPTIVE_RERANK_ENABLED.get_or_init(|| env_default_on(tuning::ADAPTIVE_RERANK))
+/// Scale scores to 0..=1; a single score or equal scores become 0.5.
+fn min_max_scaled(scores: &[f32]) -> Vec<f32> {
+    let min = scores.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let range = max - min;
+    scores
+        .iter()
+        .map(|score| {
+            if range > 1e-6 {
+                (score - min) / range
+            } else {
+                0.5
+            }
+        })
+        .collect()
 }
 
 /// Format `# <file_path>` and overlapping symbol lines before `content` for
@@ -2738,28 +2702,19 @@ fn rerank_document_text(result: &SearchResult) -> std::borrow::Cow<'_, str> {
 
 /// Return whether reranking succeeded; failures retain scores/order and warn.
 /// A stopped request is an error, not a degraded ranking.
-/// weight_override bypasses query-shape weighting for opt-in fused reranking.
 #[cfg(test)]
 fn apply_reranking(
     rerank: &mut RerankFn<'_>,
     query: &str,
     results: &mut [SearchResult],
-    weight_override: Option<f32>,
 ) -> Result<bool> {
-    apply_reranking_with_options(
-        rerank,
-        query,
-        results,
-        weight_override,
-        resolve_rerank_headers(false),
-    )
+    apply_reranking_with_options(rerank, query, results, resolve_rerank_headers(false))
 }
 
 fn apply_reranking_with_options(
     rerank: &mut RerankFn<'_>,
     query: &str,
     results: &mut [SearchResult],
-    weight_override: Option<f32>,
     include_headers: bool,
 ) -> Result<bool> {
     if results.is_empty() {
@@ -2798,30 +2753,30 @@ fn apply_reranking_with_options(
         }
     };
 
-    let ce_min = ce_scores.iter().cloned().fold(f32::INFINITY, f32::min);
-    let ce_max = ce_scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let ce_range = ce_max - ce_min;
-
-    let weight = weight_override.unwrap_or_else(|| adaptive_rerank_weight(query));
-    for (result, &ce_raw) in results.iter_mut().zip(ce_scores.iter()) {
-        let ce_norm = if ce_range > 1e-6 {
-            (ce_raw - ce_min) / ce_range
-        } else {
-            0.5
-        };
+    let prior: Vec<f32> = results.iter().map(|r| r.score).collect();
+    let prior_min = prior.iter().copied().fold(f32::INFINITY, f32::min);
+    // Scaling puts the weakest candidate at zero, which relevance_cliff reads as a
+    // 100% drop. Keep the share of the prior score an unscaled blend would leave.
+    let floor = (1.0 - RERANK_WEIGHT) * prior_min.clamp(0.0, 1.0);
+    let scaled = min_max_scaled(&prior)
+        .into_iter()
+        .zip(min_max_scaled(&ce_scores));
+    for ((result, &ce_raw), (prior_norm, ce_norm)) in
+        results.iter_mut().zip(ce_scores.iter()).zip(scaled)
+    {
         let before = result.score;
-        result.score = (1.0 - weight) * result.score + weight * ce_norm;
+        let blend = (1.0 - RERANK_WEIGHT) * prior_norm + RERANK_WEIGHT * ce_norm;
+        result.score = floor + (1.0 - floor) * blend;
         if let Some(trace) = &mut result.trace {
             trace.push(SearchTrace {
                 stage: "rerank_blend".into(),
                 before: Some(before),
                 after: result.score,
-                reason: "Blend of pre-rerank score and min-max normalized cross-encoder score"
-                    .into(),
+                reason: "Blend of min-max normalized pre-rerank and cross-encoder scores".into(),
                 signals: Some(SearchScoreSignals {
                     reranker_raw: Some(ce_raw),
                     reranker_normalized: Some(ce_norm),
-                    reranker_weight: Some(weight),
+                    reranker_weight: Some(RERANK_WEIGHT),
                     ..Default::default()
                 }),
             });
@@ -2946,8 +2901,7 @@ mod hybrid_tests {
                     Ok(vec![1.0])
                 });
             assert!(
-                apply_reranking_with_options(&mut raw_fn, "socket", &mut results, None, false)
-                    .unwrap()
+                apply_reranking_with_options(&mut raw_fn, "socket", &mut results, false).unwrap()
             );
         }
         assert_eq!(seen_raw, vec!["int connect_socket(void) { return 0; }"]);
@@ -2960,8 +2914,7 @@ mod hybrid_tests {
                     Ok(vec![1.0])
                 });
             assert!(
-                apply_reranking_with_options(&mut hdr_fn, "socket", &mut results, None, true)
-                    .unwrap()
+                apply_reranking_with_options(&mut hdr_fn, "socket", &mut results, true).unwrap()
             );
         }
         assert_eq!(
@@ -3600,64 +3553,6 @@ mod hybrid_tests {
         assert_eq!(parse_env_bool_override(Some("false")), Some(false));
         assert_eq!(parse_env_bool_override(Some("1")), Some(true));
         assert_eq!(parse_env_bool_override(Some("true")), Some(true));
-    }
-
-    #[test]
-    fn reduced_fused_weight_protects_a_win_that_the_natlang_weight_would_lose() {
-        // A hostile cross-encoder requires a lead > w/(1-w): ~0.54 at 0.35,
-        // 1.5 at 0.6. This 0.60 lead survives only the reduced weight;
-        // narrower fused wins can still flip.
-        use super::{RERANK_WEIGHT_NATLANG, RERANK_WEIGHT_SHORT_ID, apply_reranking};
-
-        let mk = |file: &str, score: f32| SearchResult {
-            trace: None,
-            file_path: file.to_string(),
-            language: codesage_protocol::Language::Rust,
-            content: file.to_string(),
-            start_line: 1,
-            end_line: 10,
-            score,
-            symbols: Vec::new(),
-        };
-        // Cross-encoder ranks the fused winner last.
-        let ce = |_q: &str, docs: &[&str]| {
-            Ok(docs
-                .iter()
-                .map(|d| if d.contains("reg.rs") { 0.0 } else { 1.0 })
-                .collect())
-        };
-
-        let mut kept = vec![mk("src/reg.rs", 0.95), mk("src/lib.rs", 0.35)];
-        let mut rerank: RerankFn = Box::new(ce);
-        assert!(
-            apply_reranking(
-                &mut rerank,
-                "ColdFusion::register",
-                &mut kept,
-                Some(RERANK_WEIGHT_SHORT_ID),
-            )
-            .unwrap()
-        );
-        assert_eq!(
-            kept[0].file_path, "src/reg.rs",
-            "fused winner should survive at the SHORT_ID weight"
-        );
-
-        let mut lost = vec![mk("src/reg.rs", 0.95), mk("src/lib.rs", 0.35)];
-        let mut rerank: RerankFn = Box::new(ce);
-        assert!(
-            apply_reranking(
-                &mut rerank,
-                "ColdFusion::register",
-                &mut lost,
-                Some(RERANK_WEIGHT_NATLANG),
-            )
-            .unwrap()
-        );
-        assert_eq!(
-            lost[0].file_path, "src/lib.rs",
-            "same disagreement should flip the order at the natural-language weight"
-        );
     }
 
     #[test]
@@ -4662,72 +4557,8 @@ mod stem_scan_tests {
 }
 
 #[cfg(test)]
-mod adaptive_rerank_tests {
-    use super::{
-        RERANK_WEIGHT_DEFAULT, RERANK_WEIGHT_NATLANG, RERANK_WEIGHT_SHORT_ID,
-        adaptive_rerank_weight,
-    };
-
-    #[test]
-    fn short_identifier_leans_semantic() {
-        assert_eq!(adaptive_rerank_weight("FooBar"), RERANK_WEIGHT_SHORT_ID);
-        assert_eq!(
-            adaptive_rerank_weight("parse_config"),
-            RERANK_WEIGHT_SHORT_ID
-        );
-        assert_eq!(adaptive_rerank_weight("Middleware"), RERANK_WEIGHT_SHORT_ID);
-    }
-
-    #[test]
-    fn natural_language_leans_reranker() {
-        assert_eq!(
-            adaptive_rerank_weight("queue connection resolution and connectors"),
-            RERANK_WEIGHT_NATLANG
-        );
-        assert_eq!(
-            adaptive_rerank_weight("where does authentication happen"),
-            RERANK_WEIGHT_NATLANG
-        );
-    }
-
-    #[test]
-    fn mixed_short_queries_use_default() {
-        assert_eq!(adaptive_rerank_weight("http server"), RERANK_WEIGHT_DEFAULT);
-        assert_eq!(
-            adaptive_rerank_weight("FooBar BarBaz"),
-            RERANK_WEIGHT_DEFAULT
-        );
-    }
-
-    #[test]
-    fn empty_query_uses_default() {
-        assert_eq!(adaptive_rerank_weight(""), RERANK_WEIGHT_DEFAULT);
-        assert_eq!(adaptive_rerank_weight("   "), RERANK_WEIGHT_DEFAULT);
-    }
-
-    #[test]
-    fn plain_english_word_is_not_a_short_identifier() {
-        assert_eq!(
-            adaptive_rerank_weight("authentication"),
-            RERANK_WEIGHT_DEFAULT
-        );
-        assert_eq!(adaptive_rerank_weight("middleware"), RERANK_WEIGHT_DEFAULT);
-    }
-
-    #[test]
-    fn kebab_snake_and_camel_identifiers_lean_semantic() {
-        assert_eq!(adaptive_rerank_weight("foo-bar"), RERANK_WEIGHT_SHORT_ID);
-        assert_eq!(
-            adaptive_rerank_weight("getUserById"),
-            RERANK_WEIGHT_SHORT_ID
-        );
-        assert_eq!(adaptive_rerank_weight("user_id"), RERANK_WEIGHT_SHORT_ID);
-    }
-}
-
-#[cfg(test)]
 mod rerank_blend_tests {
-    use super::{RERANK_WEIGHT_NATLANG, RerankFn, SearchResult, apply_reranking};
+    use super::{RERANK_WEIGHT, RerankFn, SearchResult, apply_reranking, relevance_cliff};
 
     fn mk(file: &str, content: &str, score: f32) -> SearchResult {
         SearchResult {
@@ -4742,71 +4573,114 @@ mod rerank_blend_tests {
         }
     }
 
-    // Natural-language query (≥3 alphabetic words) → adaptive weight 0.6.
     const QUERY: &str = "where does authentication happen";
 
-    #[test]
-    fn blended_ordering_matches_expected_arithmetic() {
-        // CE raw scores 0.0 / 10.0 min-max normalize to 0.0 / 1.0. Blend:
-        //   a: 0.4 * 0.9 + 0.6 * 0.0 = 0.36
-        //   b: 0.4 * 0.5 + 0.6 * 1.0 = 0.80
-        // so the cross-encoder flips the semantic order.
-        let mut results = vec![mk("a.rs", "doc a", 0.9), mk("b.rs", "doc b", 0.5)];
-        let mut rerank: RerankFn = Box::new(|_q, docs| {
+    fn rerank_with(results: &mut [SearchResult], ce: &'static [(&'static str, f32)]) {
+        let mut rerank: RerankFn = Box::new(move |_q, docs| {
             Ok(docs
                 .iter()
-                .map(|d| if *d == "doc b" { 10.0 } else { 0.0 })
+                .map(|d| ce.iter().find(|(doc, _)| doc == d).unwrap().1)
                 .collect())
         });
-        assert!(apply_reranking(&mut rerank, QUERY, &mut results, None).unwrap());
+        assert!(apply_reranking(&mut rerank, QUERY, results).unwrap());
+    }
 
-        let w = RERANK_WEIGHT_NATLANG;
-        assert_eq!(results[0].file_path, "b.rs");
-        assert!(
-            (results[0].score - ((1.0 - w) * 0.5 + w)).abs() < 1e-6,
-            "b: {}",
-            results[0].score
-        );
-        assert_eq!(results[1].file_path, "a.rs");
-        assert!(
-            (results[1].score - (1.0 - w) * 0.9).abs() < 1e-6,
-            "a: {}",
-            results[1].score
-        );
+    fn order(results: &[SearchResult]) -> Vec<&str> {
+        results.iter().map(|r| r.file_path.as_str()).collect()
     }
 
     #[test]
-    fn equal_ce_scores_fall_back_to_half_and_preserve_semantic_order() {
-        // Degenerate CE range (all equal) → every ce_norm = 0.5. The blend
-        // is then monotone in the semantic score, so ordering is unchanged.
+    fn blended_ordering_matches_expected_arithmetic() {
+        // Prior 0.9 / 0.7 / 0.5 scales to 1.0 / 0.5 / 0.0, and the cross-encoder's
+        // 0 / 10 / 5 to 0.0 / 1.0 / 0.5. The floor is (1 - w) * 0.5.
+        let mut results = vec![
+            mk("a.rs", "doc a", 0.9),
+            mk("b.rs", "doc b", 0.7),
+            mk("c.rs", "doc c", 0.5),
+        ];
+        rerank_with(
+            &mut results,
+            &[("doc a", 0.0), ("doc b", 10.0), ("doc c", 5.0)],
+        );
+
+        assert_eq!(order(&results), ["b.rs", "c.rs", "a.rs"]);
+        let w = RERANK_WEIGHT;
+        let floor = (1.0 - w) * 0.5;
+        for (result, blend) in results.iter().zip([(1.0 - w) * 0.5 + w, w * 0.5, 1.0 - w]) {
+            let expected = floor + (1.0 - floor) * blend;
+            assert!(
+                (result.score - expected).abs() < 1e-6,
+                "{}: {} != {expected}",
+                result.file_path,
+                result.score
+            );
+        }
+    }
+
+    #[test]
+    fn a_narrow_prior_spread_still_counts() {
+        // The cross-encoder barely separates a and b; the prior prefers a. An
+        // unscaled blend gives a's 0.02 lead no weight and puts b first.
+        let mut results = vec![
+            mk("a.rs", "doc a", 0.56),
+            mk("b.rs", "doc b", 0.54),
+            mk("c.rs", "doc c", 0.53),
+        ];
+        rerank_with(
+            &mut results,
+            &[("doc a", 4.0), ("doc b", 4.5), ("doc c", -6.0)],
+        );
+        assert_eq!(order(&results), ["a.rs", "b.rs", "c.rs"]);
+    }
+
+    #[test]
+    fn equal_ce_scores_preserve_semantic_order() {
         let mut results = vec![
             mk("a.rs", "doc a", 0.9),
             mk("b.rs", "doc b", 0.5),
             mk("c.rs", "doc c", 0.1),
         ];
-        let mut rerank: RerankFn = Box::new(|_q, docs| Ok(vec![3.25; docs.len()]));
-        assert!(apply_reranking(&mut rerank, QUERY, &mut results, None).unwrap());
+        rerank_with(
+            &mut results,
+            &[("doc a", 3.25), ("doc b", 3.25), ("doc c", 3.25)],
+        );
+        assert_eq!(order(&results), ["a.rs", "b.rs", "c.rs"]);
+    }
 
-        let order: Vec<&str> = results.iter().map(|r| r.file_path.as_str()).collect();
-        assert_eq!(order, ["a.rs", "b.rs", "c.rs"]);
-        let w = RERANK_WEIGHT_NATLANG;
-        assert!(
-            (results[0].score - ((1.0 - w) * 0.9 + w * 0.5)).abs() < 1e-6,
-            "a: {}",
-            results[0].score
+    #[test]
+    fn equal_prior_scores_and_a_single_result_stay_finite() {
+        let mut equal = vec![mk("a.rs", "doc a", 0.6), mk("b.rs", "doc b", 0.6)];
+        rerank_with(&mut equal, &[("doc a", -1.0), ("doc b", 2.0)]);
+        assert_eq!(order(&equal), ["b.rs", "a.rs"]);
+        assert!(equal.iter().all(|r| r.score > 0.0 && r.score <= 1.0));
+
+        let mut single = vec![mk("a.rs", "doc a", 0.6)];
+        rerank_with(&mut single, &[("doc a", -1.0)]);
+        assert!(single[0].score > 0.0 && single[0].score <= 1.0);
+    }
+
+    #[test]
+    fn the_weakest_candidate_does_not_fake_a_relevance_cliff() {
+        // c is last on both signals. A zero there would be a 100% drop and move
+        // the cliff from behind a, where the scores fall off, to the page end.
+        let mut results = vec![
+            mk("a.rs", "doc a", 0.60),
+            mk("b.rs", "doc b", 0.52),
+            mk("c.rs", "doc c", 0.50),
+        ];
+        rerank_with(
+            &mut results,
+            &[("doc a", 5.0), ("doc b", -4.0), ("doc c", -5.0)],
         );
-        assert!(
-            (results[2].score - ((1.0 - w) * 0.1 + w * 0.5)).abs() < 1e-6,
-            "c: {}",
-            results[2].score
-        );
+        let scores: Vec<f32> = results.iter().map(|r| r.score).collect();
+        assert_eq!(relevance_cliff(&scores).cut, 1, "{scores:?}");
     }
 
     #[test]
     fn rerank_error_leaves_results_untouched() {
         let mut results = vec![mk("a.rs", "doc a", 0.9), mk("b.rs", "doc b", 0.5)];
         let mut rerank: RerankFn = Box::new(|_q, _docs| anyhow::bail!("ORT unavailable"));
-        assert!(!apply_reranking(&mut rerank, QUERY, &mut results, None).unwrap());
+        assert!(!apply_reranking(&mut rerank, QUERY, &mut results).unwrap());
         assert_eq!(results[0].file_path, "a.rs");
         assert!((results[0].score - 0.9).abs() < 1e-6);
         assert!((results[1].score - 0.5).abs() < 1e-6);
@@ -4823,7 +4697,7 @@ mod rerank_blend_tests {
             })
             .context("native inference stopped"))
         });
-        let error = apply_reranking(&mut rerank, QUERY, &mut results, None).unwrap_err();
+        let error = apply_reranking(&mut rerank, QUERY, &mut results).unwrap_err();
         assert_eq!(
             error.downcast_ref::<WorkStopped>().unwrap().reason,
             StopReason::DeadlineExceeded
@@ -6363,6 +6237,49 @@ mod explanation_tests {
     }
 
     #[test]
+    fn a_declaration_in_a_test_file_still_leads_after_reranking() {
+        let db = Database::open_in_memory().unwrap();
+        for (path, text, value) in [
+            ("src/session.rs", "let probe = open(session);", 0.50),
+            ("src/client.rs", "fn connect() {}", 0.55),
+            ("src/server.rs", "fn listen() {}", 0.60),
+            ("tests/session.rs", "struct SessionProbe {}", 0.45),
+        ] {
+            db.insert_chunks(path, "rust", &[(text, 1, 4, embedding(value).as_slice())])
+                .unwrap();
+        }
+        let rerank: RerankFn<'_> = Box::new(|_, docs| {
+            Ok(docs
+                .iter()
+                .map(|text| match () {
+                    _ if text.contains("SessionProbe") => 6.0,
+                    _ if text.contains("session") => -1.0,
+                    _ => -2.0,
+                })
+                .collect())
+        });
+        let defaults = RerankDefaults {
+            fused: true,
+            ..RerankDefaults::default()
+        };
+        let mut req = request("SessionProbe");
+        req.explain = true;
+        let page =
+            search_page_with_rerank_defaults(&db, &embedding(0.0), Some(rerank), defaults, &req)
+                .unwrap();
+        let scores: Vec<_> = page
+            .results
+            .iter()
+            .map(|r| (r.file_path.as_str(), r.score))
+            .collect();
+        assert_eq!(scores[0].0, "tests/session.rs", "{scores:?}");
+        let trace = page.results[0].trace.as_ref().unwrap();
+        let blend = trace.iter().find(|t| t.stage == "rerank_blend").unwrap();
+        assert!(blend.signals.is_some(), "the reranker must have run");
+        page.results.iter().for_each(assert_chain);
+    }
+
+    #[test]
     fn lexical_fallback_controls_distinguish_fusion_from_successful_zero_matches() {
         for populated in [false, true] {
             let db = Database::open_in_memory().unwrap();
@@ -6565,15 +6482,15 @@ mod explanation_tests {
     fn reranker_trace_keeps_raw_normalized_and_blend_weight() {
         let mut rows = vec![row("a.rs", "a", 0.8), row("b.rs", "b", 0.4)];
         let mut rerank: RerankFn<'_> = Box::new(|_, _| Ok(vec![-4.0, 6.0]));
-        apply_reranking(&mut rerank, "auth", &mut rows, Some(0.25)).unwrap();
+        apply_reranking(&mut rerank, "auth", &mut rows).unwrap();
         let a = rows.iter().find(|r| r.file_path == "a.rs").unwrap();
         let trace = a.trace.as_ref().unwrap().last().unwrap();
         assert_eq!(trace.before, Some(0.8));
-        assert_eq!(trace.after, 0.75 * 0.8);
+        assert_eq!(trace.after, a.score);
         let signals = trace.signals.as_ref().unwrap();
         assert_eq!(signals.reranker_raw, Some(-4.0));
         assert_eq!(signals.reranker_normalized, Some(0.0));
-        assert_eq!(signals.reranker_weight, Some(0.25));
+        assert_eq!(signals.reranker_weight, Some(super::RERANK_WEIGHT));
         for row in &rows {
             assert_chain(row);
         }
@@ -6583,7 +6500,7 @@ mod explanation_tests {
     fn reranker_failure_explains_why_scores_are_retained() {
         let mut rows = vec![row("a.rs", "a", 0.8)];
         let mut rerank: RerankFn<'_> = Box::new(|_, _| anyhow::bail!("inference unavailable"));
-        assert!(!apply_reranking(&mut rerank, "auth", &mut rows, None).unwrap());
+        assert!(!apply_reranking(&mut rerank, "auth", &mut rows).unwrap());
         let trace = rows[0].trace.as_ref().unwrap().last().unwrap();
         assert_eq!(trace.stage, "rerank_blend");
         assert!(trace.reason.contains("failed"));

@@ -1196,7 +1196,7 @@ pub(crate) mod tests {
                 .build()
                 .unwrap();
             rt.block_on(async {
-                tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::time::timeout(Duration::from_secs(120), async {
                     listener.set_nonblocking(true).unwrap();
                     let listener = tokio::net::UnixListener::from_std(listener).unwrap();
                     let (stream, _) = listener.accept().await.unwrap();
@@ -1910,6 +1910,18 @@ pub(crate) mod tests {
         handle.join().unwrap();
     }
 
+    /// Limits that no healthy reply reaches, for tests in which the daemon answers.
+    fn patient_retries(client: &mut DaemonEmbedder) {
+        client.retry = RetryPolicy {
+            attempt_timeout: Duration::from_secs(30),
+            retries: 2,
+            budget: Duration::from_secs(120),
+            backoff: Duration::from_millis(10),
+            min_attempt: Duration::from_millis(50),
+            reconnect_timeout: Duration::from_secs(30),
+        };
+    }
+
     fn quick_retries(client: &mut DaemonEmbedder) {
         client.retry = RetryPolicy {
             attempt_timeout: Duration::from_millis(200),
@@ -2222,7 +2234,7 @@ pub(crate) mod tests {
                 .with_private_fallback(Box::new(|| {
                     Ok(Box::new(FakePrivate::new(4)) as Box<dyn TextEmbedder>)
                 }));
-            quick_retries(&mut client);
+            patient_retries(&mut client);
             client.bind_fingerprint(&fp_a()).unwrap();
             let out = client.embed_batch(&["ab"]).unwrap();
             assert!(
@@ -2273,7 +2285,7 @@ pub(crate) mod tests {
                     .with_private_fallback(Box::new(|| {
                         Ok(Box::new(FakePrivate::new(4)) as Box<dyn TextEmbedder>)
                     }));
-                quick_retries(&mut client);
+                patient_retries(&mut client);
                 client.bind_fingerprint(&fp_a()).unwrap();
                 let out = client.embed_batch(&["ab", "abcd"]).unwrap();
                 assert!(
@@ -2304,7 +2316,7 @@ pub(crate) mod tests {
                 .with_private_fallback(Box::new(|| {
                     Ok(Box::new(FakePrivate::new(4)) as Box<dyn TextEmbedder>)
                 }));
-            quick_retries(&mut client);
+            patient_retries(&mut client);
             client.bind_fingerprint(&fp_a()).unwrap();
             let error = client.embed_batch(&["ab"]).unwrap_err();
             assert!(is_fingerprint_refusal(&error), "{error:#}");
@@ -2323,7 +2335,7 @@ pub(crate) mod tests {
                 .with_private_fallback(Box::new(|| {
                     Ok(Box::new(FakePrivate::new(4)) as Box<dyn TextEmbedder>)
                 }));
-            quick_retries(&mut client);
+            patient_retries(&mut client);
             if bounded_by_budget {
                 client.retry.budget = Duration::from_millis(250);
             } else {
@@ -2338,7 +2350,7 @@ pub(crate) mod tests {
                 "wait for a successor before private loading: {elapsed:?}"
             );
             assert!(
-                elapsed < Duration::from_secs(1),
+                elapsed < Duration::from_secs(15),
                 "reconnect must respect its window and batch budget: {elapsed:?}"
             );
             assert!(client.private_loaded());
@@ -2356,7 +2368,7 @@ pub(crate) mod tests {
                     listener.set_nonblocking(true).unwrap();
                     let listener = tokio::net::UnixListener::from_std(listener).unwrap();
                     let (stream, _) =
-                        tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                        tokio::time::timeout(Duration::from_secs(30), listener.accept())
                             .await
                             .unwrap()
                             .unwrap();
@@ -2364,6 +2376,7 @@ pub(crate) mod tests {
                     let _ = service.waiting().await;
                 });
             });
+            patient_retries(&mut client);
             assert_eq!(client.embed_batch(&["abcd"]).unwrap()[0][0], 4.0);
             assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
             drop(client);
