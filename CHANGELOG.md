@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.61.0] - 2026-12-22
+
 ### Added
 
 - `find-references`, `impact`, and MCP `find_references` report Rust and Go constants, statics, variables, and functions used without a call as `value_use` references. Older versions cannot read those rows until you reindex with the older binary.
@@ -1697,5 +1699,7 @@ Initial public release.
 
 [0.59.0]: https://github.com/iliaal/codesage/releases/tag/v0.59.0
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.60.0...HEAD
 [0.60.0]: https://github.com/iliaal/codesage/releases/tag/v0.60.0
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.61.0...HEAD
+[0.61.0]: https://github.com/iliaal/codesage/releases/tag/v0.61.0
