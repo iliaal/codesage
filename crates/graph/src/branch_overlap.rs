@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -9,13 +9,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, ensure};
 use codesage_protocol::{BranchOverlap, BranchOverlapReport, ReviewObjection, ReviewSeverity};
 
-const MAX_REFS: usize = 50;
+/// Newest refs considered. In a busy repository the newest 50 can all be from
+/// the same day; one walk covers this many for little more than that.
+const MAX_REFS: usize = 200;
 const MAX_ROWS: usize = 3;
 const MAX_FILES: usize = 5;
 const MAX_GIT_BYTES: usize = 4 * 1024 * 1024;
+/// With more files than this, compare every tip instead of passing the files
+/// to the walk: large patches overlap with most branches anyway.
+const MAX_WALK_PATHS: usize = 200;
 /// Refs probed concurrently. Each independent probe is a `merge-base` history walk, and
 /// without a commit-graph a walk over a long history costs hundreds of
-/// milliseconds, so a serial scan of [`MAX_REFS`] refs runs for many seconds.
+/// milliseconds, and a file that most branches touch leaves many refs to probe.
 /// The walks are independent; a few workers cut the scan without letting one
 /// rehearsal saturate a shared machine.
 const GIT_JOBS: usize = 4;
@@ -75,10 +80,12 @@ fn scan(
         .map(|(sha, _)| *sha)
         .filter(|sha| seen.insert(*sha))
         .collect();
-    let mut probes = probe_refs(root, head, &unique, deadline).into_iter();
+    let candidates = tips_touching(root, head, &unique, &targets, deadline)?;
+    let candidate_set: HashSet<&str> = candidates.iter().copied().collect();
+    let mut probes = probe_refs(root, head, &candidates, deadline).into_iter();
     let mut seen = BTreeSet::new();
     for (sha, branch) in considered {
-        if !seen.insert(*sha) {
+        if !seen.insert(*sha) || !candidate_set.contains(sha) {
             report.scanned_refs += 1;
             continue;
         }
@@ -126,9 +133,84 @@ fn scan(
         if !note.is_empty() {
             note.push(' ');
         }
-        note.push_str("Only the newest 50 refs were considered.");
+        note.push_str(&format!("Only the newest {MAX_REFS} refs were considered."));
     }
     Ok(())
+}
+
+/// The `tips` that have a commit outside HEAD touching one of `targets`, in
+/// input order. One path-limited walk over all tips replaces a merge base and a
+/// diff per tip. Merge commits are left out: merging the base branch into a tip
+/// touches files that the tip did not edit. A commit that a later one reverts
+/// still counts, so the caller compares each returned tip exactly.
+fn tips_touching<'a>(
+    root: &Path,
+    head: &str,
+    tips: &[&'a str],
+    targets: &BTreeSet<&str>,
+    deadline: Instant,
+) -> Result<Vec<&'a str>> {
+    if tips.is_empty() || targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    if targets.len() > MAX_WALK_PATHS {
+        return Ok(tips.to_vec());
+    }
+    let not_head = format!("^{head}");
+    let mut graph_args = vec!["rev-list", "--parents", &not_head];
+    graph_args.extend_from_slice(tips);
+    let mut touching_args = vec!["rev-list", "--no-merges", &not_head];
+    touching_args.extend_from_slice(tips);
+    touching_args.push("--");
+    touching_args.extend(targets);
+    let (graph, touching) = std::thread::scope(|scope| {
+        let graph = scope.spawn(|| git(root, &graph_args, deadline));
+        let touching = git(root, &touching_args, deadline);
+        let graph = graph
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (graph, touching)
+    });
+    let touching = touching?;
+    if touching.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Without the graph (its output can exceed the size limit) every tip stays.
+    let Ok(graph) = graph else {
+        return Ok(tips.to_vec());
+    };
+    let reaching = descendants(
+        std::str::from_utf8(&graph)?,
+        std::str::from_utf8(&touching)?,
+    );
+    Ok(tips
+        .iter()
+        .copied()
+        .filter(|tip| reaching.contains(*tip))
+        .collect())
+}
+
+/// The commits in `commits` and everything built on them, by `graph`, the
+/// output of `git rev-list --parents`.
+fn descendants<'a>(graph: &'a str, commits: &'a str) -> HashSet<&'a str> {
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for line in graph.lines() {
+        let mut shas = line.split(' ');
+        let Some(commit) = shas.next() else { continue };
+        for parent in shas {
+            children.entry(parent).or_default().push(commit);
+        }
+    }
+    let mut found: HashSet<&str> = commits.lines().collect();
+    let mut pending: Vec<&str> = found.iter().copied().collect();
+    while let Some(commit) = pending.pop() {
+        for child in children.get(commit).into_iter().flatten() {
+            if found.insert(child) {
+                pending.push(child);
+            }
+        }
+    }
+    found
 }
 
 /// One ref's merge bases with HEAD and, when it has a single base that is
@@ -174,7 +256,7 @@ fn sibling_groups(
     deadline: Instant,
 ) -> BTreeMap<String, Arc<Siblings>> {
     let mut groups = BTreeMap::new();
-    // Preserve the short budget of brief for its first individual probes.
+    // Grouping pays off only when there is time left to use the groups.
     if shas.len() <= GIT_JOBS
         || deadline.saturating_duration_since(Instant::now()) <= Duration::from_millis(100)
     {
@@ -585,6 +667,74 @@ mod tests {
         sha
     }
 
+    fn aliases(root: &Path, prefix: &str, sha: &str, count: usize) {
+        for i in 0..count {
+            let path = root.join(format!(".git/refs/heads/{prefix}-{i:03}"));
+            std::fs::write(path, format!("{sha}\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_edit_merged_into_a_branch_is_overlap_and_a_reverted_one_is_not() {
+        let (dir, base, _) = fixture();
+        let root = dir.path();
+        // The base branch edits shared.rs; `merger` only merges it in.
+        let edit = side(root, &base, "upstream", &["shared.rs"]);
+        side(root, &base, "merger", &["own.rs"]);
+        command(root, &["checkout", "merger"]);
+        command(
+            root,
+            &["merge", "--no-ff", "-m", "merge upstream", "upstream"],
+        );
+        command(root, &["checkout", "current"]);
+        // `undone` edits shared.rs and takes it back.
+        side(root, &base, "undone", &["shared.rs"]);
+        command(root, &["checkout", "undone"]);
+        command(root, &["revert", "--no-edit", "HEAD"]);
+        command(root, &["checkout", "current"]);
+
+        let tips = ["upstream", "merger", "undone"].map(|name| command(root, &["rev-parse", name]));
+        let tip_refs: Vec<&str> = tips.iter().map(String::as_str).collect();
+        let head = command(root, &["rev-parse", "HEAD"]);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let touching = |targets: &[&str]| {
+            let targets = targets.iter().copied().collect();
+            tips_touching(root, &head, &tip_refs, &targets, deadline).unwrap()
+        };
+        assert_eq!(touching(&["own.rs"]), [tips[1].as_str()]);
+        assert_eq!(touching(&["absent.rs"]), [""; 0]);
+        // `merger` contains the upstream commit, `undone` its own.
+        assert_eq!(touching(&["shared.rs"]), tip_refs);
+
+        let report = branch_overlap(root, &["shared.rs".into()], Duration::from_secs(60));
+        assert!(report.complete, "{report:?}");
+        let mut matching: Vec<&str> = report
+            .branches
+            .iter()
+            .map(|row| row.branch.as_str())
+            .collect();
+        matching.sort_unstable();
+        assert_eq!(matching, ["refs/heads/merger", "refs/heads/upstream"]);
+        assert_eq!(report.scanned_refs, 4);
+        assert_eq!(tips[0], edit);
+    }
+
+    #[test]
+    fn a_large_patch_gets_the_same_answer_without_the_walk() {
+        let (dir, base, _) = fixture();
+        side(dir.path(), &base, "sibling", &["shared.rs"]);
+        side(dir.path(), &base, "other", &["other.rs"]);
+        let mut files = vec!["shared.rs".to_string()];
+        let few = branch_overlap(dir.path(), &files, Duration::from_secs(60));
+        files.extend((0..MAX_WALK_PATHS).map(|i| format!("absent-{i}.rs")));
+        let many = branch_overlap(dir.path(), &files, Duration::from_secs(60));
+        for report in [&few, &many] {
+            assert!(report.complete, "{report:?}");
+            assert_eq!(report.matching_branches, 1, "{report:?}");
+            assert_eq!(report.branches[0].branch, "refs/heads/sibling");
+        }
+    }
+
     #[test]
     fn sibling_tips_share_history_but_keep_individual_diffs_and_merged_status() {
         let (dir, base, head) = fixture();
@@ -700,21 +850,16 @@ mod tests {
     }
 
     #[test]
-    fn newest_fifty_ref_limit_and_timeout_disclose_incomplete_evidence() {
+    fn newest_ref_limit_and_timeout_disclose_incomplete_evidence() {
         let (dir, base, _) = fixture();
         let side = side(dir.path(), &base, "sibling", &["shared.rs"]);
-        for i in 0..60 {
-            command(
-                dir.path(),
-                &["update-ref", &format!("refs/heads/alias-{i:02}"), &side],
-            );
-        }
+        aliases(dir.path(), "alias", &side, 210);
         let report = branch_overlap(dir.path(), &["shared.rs".into()], Duration::from_secs(5));
-        assert_eq!(report.scanned_refs, 50);
-        assert_eq!(report.total_refs, Some(62));
+        assert_eq!(report.scanned_refs, 200);
+        assert_eq!(report.total_refs, Some(212));
         assert!(!report.complete);
         assert!(!report.timed_out);
-        assert!(report.note.unwrap().contains("newest 50"));
+        assert!(report.note.unwrap().contains("newest 200"));
         let expired = branch_overlap(dir.path(), &["shared.rs".into()], Duration::ZERO);
         assert_eq!(expired.scanned_refs, 0);
         assert_eq!(expired.total_refs, None);
@@ -727,12 +872,7 @@ mod tests {
     fn newest_commit_precedes_alphabetically_earlier_refs() {
         let (dir, base, _) = fixture();
         let old = side(dir.path(), &base, "old", &["shared.rs"]);
-        for i in 0..60 {
-            command(
-                dir.path(),
-                &["update-ref", &format!("refs/heads/aaa-{i:02}"), &old],
-            );
-        }
+        aliases(dir.path(), "aaa", &old, 210);
         side(dir.path(), &base, "zzz-newest", &["new.rs"]);
         let tree = command(dir.path(), &["rev-parse", "zzz-newest^{tree}"]);
         let output = Command::new("git")
@@ -752,7 +892,7 @@ mod tests {
             &["update-ref", "refs/heads/zzz-newest", sha.trim()],
         );
         let report = branch_overlap(dir.path(), &["new.rs".into()], Duration::from_secs(5));
-        assert_eq!(report.scanned_refs, 50);
+        assert_eq!(report.scanned_refs, 200);
         assert_eq!(report.branches[0].branch, "refs/heads/zzz-newest");
         assert_eq!(report.branches[0].files, ["new.rs"]);
     }

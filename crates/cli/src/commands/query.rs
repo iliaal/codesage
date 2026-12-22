@@ -857,6 +857,10 @@ fn print_result_block(r: &codesage_protocol::SearchResult) {
     println!();
 }
 
+/// The whole branch check took up to 2 s at lowest priority in a repository with
+/// 1,400 branches, and a median of 0.75 s.
+const BRIEF_BRANCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Hook failures return success without a payload to avoid agent-context noise.
 /// Record failures in the fire log; CODESAGE_BRIEF_DEBUG exposes causes on stderr.
 pub(crate) fn cmd_brief(file: &str, json: bool, session: Option<&str>) -> Result<()> {
@@ -904,13 +908,13 @@ pub(crate) fn cmd_brief(file: &str, json: bool, session: Option<&str>) -> Result
     let overlap = codesage_graph::branch_overlap::branch_overlap(
         &root,
         &[rel.to_string()],
-        codesage_protocol::work::answer_budget(std::time::Duration::from_millis(100)),
+        codesage_protocol::work::answer_budget(BRIEF_BRANCH_LIMIT),
     );
     brief.empty &= overlap.branches.is_empty();
     brief.branch_overlap = Some(overlap);
 
     let mut rendered = render_brief(&brief);
-    let mut unfinished = render_unfinished_overlap(&brief);
+    let mut unfinished = render_unfinished_overlap(&brief, session.is_none());
 
     if let Some(session) = session {
         // Session gating applies to both formats; hash rendered text so format changes
@@ -995,14 +999,25 @@ fn render_brief(brief: &codesage_protocol::EditBrief) -> String {
 }
 
 /// Without a match, a check stopped by its time limit would read as "no overlap".
-fn render_unfinished_overlap(brief: &codesage_protocol::EditBrief) -> String {
+/// `direct` also names the refs left out by number, which a hook would repeat for
+/// every edit.
+fn render_unfinished_overlap(brief: &codesage_protocol::EditBrief, direct: bool) -> String {
     let Some(overlap) = brief
         .branch_overlap
         .as_ref()
-        .filter(|overlap| overlap.timed_out && overlap.branches.is_empty())
+        .filter(|overlap| overlap.branches.is_empty())
     else {
         return String::new();
     };
+    if !overlap.timed_out {
+        return match overlap.total_refs {
+            Some(total) if direct && overlap.scanned_refs < total => format!(
+                "branch overlap: none among the {} newest of {total} refs\n",
+                overlap.scanned_refs
+            ),
+            _ => String::new(),
+        };
+    }
     match (overlap.scanned_refs, overlap.total_refs) {
         (scanned, Some(total)) if scanned > 0 => format!(
             "branch overlap: {scanned} of {total} refs checked without a match, time limit reached\n"
@@ -1026,13 +1041,18 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(render_unfinished_overlap(&brief(40, false)), "");
+        assert_eq!(render_unfinished_overlap(&brief(40, false), true), "");
+        assert_eq!(render_unfinished_overlap(&brief(30, false), false), "");
         assert_eq!(
-            render_unfinished_overlap(&brief(0, true)),
+            render_unfinished_overlap(&brief(30, false), true),
+            "branch overlap: none among the 30 newest of 40 refs\n"
+        );
+        assert_eq!(
+            render_unfinished_overlap(&brief(0, true), false),
             "branch overlap: not checked, time limit reached\n"
         );
         assert_eq!(
-            render_unfinished_overlap(&brief(12, true)),
+            render_unfinished_overlap(&brief(12, true), true),
             "branch overlap: 12 of 40 refs checked without a match, time limit reached\n"
         );
     }
