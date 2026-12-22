@@ -61,6 +61,7 @@ or are later removed. Never repeatedly import old prose over newer evidence.
    `~/ai/codesage_ref/` and, during bootstrap, every classified landscape repo.
    Preserve canonical upstream URLs and classification context. Clone missing
    mirrors only from verified URLs; do not infer a remote from a display name.
+   Do not re-clone a mirror the tracker records as removed.
 2. Run `rtk proxy bash ~/ai/codesage_ref/pull-all.sh`. Inspect per-repository
    failures as well as exit status. Preserve local edits and divergent branches;
    do not reset or clean mirrors. Record inspected HEADs and last commit dates.
@@ -71,7 +72,8 @@ or are later removed. Never repeatedly import old prose over newer evidence.
    full-history/current-code inspection to establish relevance. Pin analysis
    to captured HEADs even if mirrors subsequently move.
 4. Classify each mirror as material, non-material, or no change; independently
-   flag stalled if its last commit is at least 90 days old. Record count, range,
+   flag stalled if `pull-all.sh` lists it (no commit on any upstream branch or
+   tag for 60 days) and propose removing the mirror. Record count, range,
    and evidence. Material means CodeSage should change what it borrows,
    benchmarks, or avoids. Dependency bumps, CI churn, docs edits, and cosmetics
    alone are not material. Read specific commits/code when headlines are
