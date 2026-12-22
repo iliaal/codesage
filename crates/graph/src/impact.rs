@@ -660,7 +660,7 @@ impl WalkCache {
     }
 
     /// Whether `row` names `sym` through more than a shared bare name: a
-    /// Python binding, a qualified spelling, the same file, or one of the
+    /// Python binding, a Go scope, a qualified spelling, the same file, or one of the
     /// caller's imports naming `sym` or its owner.
     /// Without any of these, resolution rests on the name being unique.
     pub(crate) fn binding_evidence(
@@ -672,6 +672,10 @@ impl WalkCache {
         if codesage_protocol::python::is_python_path(&row.from_file)
             || is_qualified_symbol_name(&row.to_name)
             || row.from_file == sym.file_path
+            || !matches!(
+                self.go_calls.resolve(db, row)?,
+                crate::go_modules::GoResolution::Unrelated
+            )
         {
             return Ok(true);
         }
@@ -959,8 +963,8 @@ impl FileImports {
 /// in [`WalkCache`], for lookups that recur once per frontier file or per
 /// same-named definition and would otherwise compete for the shared entry
 /// cap. An answer that does not fit is computed again on each lookup.
-struct BudgetedMemo<K, V, const MAX_BYTES: usize> {
-    rows: HashMap<K, Arc<V>>,
+pub(crate) struct BudgetedMemo<K, V, const MAX_BYTES: usize> {
+    pub(crate) rows: HashMap<K, Arc<V>>,
     bytes: usize,
 }
 
@@ -974,7 +978,7 @@ impl<K, V, const MAX_BYTES: usize> Default for BudgetedMemo<K, V, MAX_BYTES> {
 }
 
 impl<K: std::hash::Hash + Eq, V, const MAX_BYTES: usize> BudgetedMemo<K, V, MAX_BYTES> {
-    fn admit(&mut self, key: K, value: &Arc<V>, bytes: usize) {
+    pub(crate) fn admit(&mut self, key: K, value: &Arc<V>, bytes: usize) {
         if bytes <= MAX_BYTES.saturating_sub(self.bytes) {
             self.bytes += bytes;
             self.rows.insert(key, Arc::clone(value));
@@ -1821,7 +1825,9 @@ fn resolve_references_to_symbol(
     let identity = symbol_identity_key(sym);
     for r in raw {
         codesage_protocol::work::checkpoint()?;
-        if !crate::go_modules::selector_may_target(&r, sym) {
+        if !crate::go_modules::selector_may_target(&r, sym)
+            && !(sym.kind == SymbolKind::Method && db.python_reference_binding(&r)?.is_some())
+        {
             continue;
         }
         if needs_reference_resolution(&r) {
@@ -1854,7 +1860,7 @@ fn resolve_references_to_symbol(
 
 pub(crate) fn needs_reference_resolution(row: &Reference) -> bool {
     codesage_protocol::python::is_python_path(&row.from_file)
-        || crate::go_modules::selector_call(row)
+        || crate::go_modules::scoped_reference(row)
         || matches!(
             row.kind,
             ReferenceKind::Instantiation | ReferenceKind::FunctionValue | ReferenceKind::ValueUse

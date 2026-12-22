@@ -64,9 +64,23 @@ fn digits(bytes: &mut impl Iterator<Item = u8>, count: usize, radix: u32) -> Opt
     })
 }
 
+/// The package clause of a Go file and the constraints above it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageHeader {
+    pub package: String,
+    /// The file is an ignored generator or belongs to a documentation package.
+    pub excluded: bool,
+}
+
 /// Decide whether the source declares an ignored generator or documentation package.
 /// A truncated or unrecognized header leaves the membership unknown.
 pub fn package_header_excluded(bytes: &[u8], complete: bool) -> Option<bool> {
+    package_header(bytes, complete).map(|header| header.excluded)
+}
+
+/// Read the header of a Go source or of a prefix of one; `None` when it is
+/// truncated or unrecognized.
+pub fn package_header(bytes: &[u8], complete: bool) -> Option<PackageHeader> {
     let source = match str::from_utf8(bytes) {
         Ok(source) => source,
         Err(err) => str::from_utf8(&bytes[..err.valid_up_to()]).ok()?,
@@ -113,7 +127,10 @@ pub fn package_header_excluded(bytes: &[u8], complete: bool) -> Option<bool> {
                 || clause.starts_with("/*")
             {
                 let package = header_package_name(clause, complete)?;
-                return Some(modern.unwrap_or(legacy) || package == "documentation");
+                return Some(PackageHeader {
+                    package: package.to_owned(),
+                    excluded: modern.unwrap_or(legacy) || package == "documentation",
+                });
             }
             return None;
         }

@@ -847,7 +847,7 @@ pub fn extract_references(
 }
 
 /// The references in `tree`, with the declared receivers of its method calls
-/// for Rust. Python bindings need the symbols too; see
+/// for Rust and Go. Python bindings need the symbols too; see
 /// [`crate::python_bindings`].
 pub fn extract_references_and_bindings(
     tree: &Tree,
@@ -858,6 +858,12 @@ pub fn extract_references_and_bindings(
     let dead = crate::preproc::DeadRegions::scan(tree.root_node(), source, language);
     let mut refs = tree_references(tree, source, language, file_path, &dead)?;
     let mut bindings = PythonBindings::default();
+    if language == Language::Go {
+        let (uses, found) = crate::go_uses::go_uses(tree, source, file_path)?;
+        refs.extend(uses);
+        refs.sort_by_key(|r| (r.line, r.col));
+        bindings = found;
+    }
     if language == Language::Rust {
         let before = refs.len();
         let shadows = RustStdMacroShadows::scan(tree.root_node(), source);
@@ -1770,7 +1776,7 @@ fn tree_references(
             Language::Go
                 if kind == ReferenceKind::Call && ref_node.kind() == "selector_expression" =>
             {
-                simple_go_selector(ref_node, source).unwrap_or_else(|| stripped.to_string())
+                go_call_name(ref_node, source)
             }
             Language::Rust if p.pattern == 13 => {
                 if rust_module_has_path_attribute(ref_node.parent(), source) {
@@ -1928,6 +1934,11 @@ fn rust_module_has_path_attribute(node: Option<tree_sitter::Node<'_>>, source: &
         previous = attribute.prev_named_sibling();
     }
     false
+}
+
+/// The `to_name` of a call whose callee is the selector `node`.
+pub(crate) fn go_call_name(node: tree_sitter::Node<'_>, source: &[u8]) -> String {
+    simple_go_selector(node, source).unwrap_or_else(|| crate::parse::node_text_lossy(&node, source))
 }
 
 fn simple_go_selector(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {

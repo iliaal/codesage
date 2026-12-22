@@ -445,7 +445,7 @@ fn attach_handles(
         // Trivially same-file: the sole definition, spelled as it is defined.
         if let Some(only) = sole_definition
             && only.file_path == row.from_file
-            && !crate::go_modules::selector_call(row)
+            && !crate::go_modules::scoped_reference(row)
             && !(row.from_file.ends_with(".rs")
                 && caches
                     .modules(db)?
@@ -518,7 +518,7 @@ fn attach_handles(
             capped |= modules.capped();
             continue;
         }
-        if crate::go_modules::selector_call(row) {
+        if crate::go_modules::scoped_reference(row) {
             let definitions = go_calls.resolve(db, row)?.into_targets();
             capped |= go_calls.capped();
             if let Some(definitions) = definitions {
@@ -735,7 +735,7 @@ fn redirectable_rows(
             if codesage_protocol::python::is_python_path(&row.from_file) {
                 return true;
             }
-            if crate::go_modules::selector_call(row) {
+            if crate::go_modules::scoped_reference(row) {
                 return true;
             }
             if row.from_file.ends_with(".rs")

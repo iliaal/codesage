@@ -3,6 +3,7 @@
 ### Fixed
 
 - After reindexing, `find-references` and `impact` include Rust types, constants, and functions used without a call, as `type_hint` and new `value_use` references, and bind Rust method calls by the declared type of the receiver (`x.is_none()` on an `Option` no longer links to a project method). Older versions cannot read `value_use` rows until you reindex with the older binary.
+- After reindexing, `find-references` and `impact` include Go types, constants, variables, and functions used without a call, as `type_hint` and new `value_use` references, bind Go method calls by the declared type of the receiver, and bind a bare Go name only inside its own package. Older versions cannot read `value_use` rows until you reindex with the older binary.
 - After reindexing, `find-references`, `impact`, and `trace` follow Python method calls on parameters and variables with a declared or constructed class (`def f(x: Box)`, `x = Box()`), and calls to methods inherited from indexed base classes.
 - After reindexing, `find-references` and `impact` include Python classes named in annotations, `except` clauses, and arguments such as `isinstance(x, core.Box)`.
 

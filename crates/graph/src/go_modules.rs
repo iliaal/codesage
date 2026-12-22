@@ -7,15 +7,22 @@ use std::time::Instant;
 
 use anyhow::Result;
 use codesage_parser::discover::{content_hash, discover_go_manifests};
-use codesage_parser::go_imports::{decode_import_path, package_header_excluded};
+use codesage_parser::go_imports::{
+    PackageHeader, decode_import_path, package_header, package_header_excluded,
+};
+use codesage_parser::go_uses::{ALIASED, DOT_IMPORT, declared_results, import_name};
 use codesage_parser::parse::parse_file_tolerant;
 use codesage_parser::position::Utf8Columns;
 use codesage_parser::references::simple_go_selector_parts;
 use codesage_parser::source::{read_indexable_file_bounded, read_indexable_file_prefix};
+use codesage_protocol::python::PythonBindingTarget;
 use codesage_protocol::work::checkpoint;
 use codesage_protocol::{Language, Reference, ReferenceKind, Symbol, SymbolKind};
 use codesage_storage::Database;
 use tree_sitter::Node;
+
+use crate::impact::BudgetedMemo;
+use crate::receiver::{Receiver, ReceiverScope, bind_method};
 
 #[derive(Debug, Default)]
 pub(crate) struct GoModules {
@@ -309,8 +316,14 @@ fn valid_import_path(path: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
-pub(crate) fn selector_call(row: &Reference) -> bool {
-    call_selector(row).is_some()
+/// Whether `row` names something by Go's scope rules, which
+/// [`GoCalls::resolve`] decides.
+pub(crate) fn scoped_reference(row: &Reference) -> bool {
+    row.from_file.ends_with(".go")
+        && matches!(
+            row.kind,
+            ReferenceKind::Call | ReferenceKind::TypeHint | ReferenceKind::ValueUse
+        )
 }
 
 pub(crate) fn selector_may_target(row: &Reference, symbol: &Symbol) -> bool {
@@ -318,9 +331,9 @@ pub(crate) fn selector_may_target(row: &Reference, symbol: &Symbol) -> bool {
         return true;
     };
     // Go's generic resolver can only match the dotted spelling exactly.
-    // Package selection can additionally match an exported free function.
+    // Package selection can additionally match an exported package-level item.
     (row.to_name == symbol.qualified_name && same_package_directory(row, symbol))
-        || (symbol.kind == SymbolKind::Function
+        || (symbol.kind != SymbolKind::Method
             && symbol.file_path.ends_with(".go")
             && symbol.name == member
             && member.starts_with(char::is_uppercase))
@@ -361,25 +374,41 @@ const MAX_MEMBER_ENTRIES: usize = 256;
 const MAX_MEMBER_BYTES: usize = 512 * 1024;
 const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_HEADER_FILES: usize = 4096;
+const MAX_SCOPE_BYTES: usize = 8 * 1024 * 1024;
+/// Levels of embedded structs searched for a promoted method.
+const MAX_EMBEDDING: usize = 6;
 
 #[derive(Default)]
 pub(crate) struct GoFileHeaders {
-    ignored: HashMap<String, Option<bool>>,
+    headers: HashMap<String, Option<PackageHeader>>,
     pub(crate) capped: bool,
 }
 
 impl GoFileHeaders {
     pub(crate) fn excludes(&mut self, db: &Database, path: &str) -> Result<bool> {
-        if let Some(ignored) = self.ignored.get(path) {
-            return Ok(*ignored == Some(true));
+        Ok(self.header(db, path)?.is_some_and(|header| header.excluded))
+    }
+
+    fn package(&mut self, db: &Database, path: &str) -> Result<Option<&str>> {
+        Ok(self.header(db, path)?.map(|header| header.package.as_str()))
+    }
+
+    fn header(&mut self, db: &Database, path: &str) -> Result<Option<&PackageHeader>> {
+        if !self.headers.contains_key(path) {
+            if self.headers.len() == MAX_HEADER_FILES {
+                self.capped = true;
+                return Ok(None);
+            }
+            let header = Self::read(db, path)?;
+            self.headers.insert(path.to_owned(), header);
         }
-        if self.ignored.len() == MAX_HEADER_FILES {
-            self.capped = true;
-            return Ok(false);
-        }
+        Ok(self.headers[path].as_ref())
+    }
+
+    fn read(db: &Database, path: &str) -> Result<Option<PackageHeader>> {
         checkpoint()?;
-        let ignored = match db.overlay_source(path)? {
-            Some(Some(source)) => package_header_excluded(
+        Ok(match db.overlay_source(path)? {
+            Some(Some(source)) => package_header(
                 &source.as_bytes()[..source.len().min(MAX_HEADER_BYTES)],
                 source.len() <= MAX_HEADER_BYTES,
             ),
@@ -390,12 +419,8 @@ impl GoFileHeaders {
                         .ok()
                         .flatten()
                 })
-                .and_then(|prefix| {
-                    package_header_excluded(&prefix, prefix.len() < MAX_HEADER_BYTES)
-                }),
-        };
-        self.ignored.insert(path.to_owned(), ignored);
-        Ok(ignored == Some(true))
+                .and_then(|prefix| package_header(&prefix, prefix.len() < MAX_HEADER_BYTES)),
+        })
     }
 }
 
@@ -403,13 +428,29 @@ impl GoFileHeaders {
 pub(crate) struct GoCalls {
     modules: Option<Arc<GoModules>>,
     sources: HashMap<String, Option<Arc<Surface>>>,
-    members: HashMap<String, HashMap<String, Option<Symbol>>>,
+    members: HashMap<String, HashMap<String, Vec<Symbol>>>,
     member_entries: usize,
     member_bytes: usize,
     bytes: usize,
     capped: bool,
     deadline: Option<Instant>,
+    headers: GoFileHeaders,
+    /// Package-level definitions by (package view, name).
+    items: ScopeMemo<(String, String), Symbol>,
+    /// Methods a receiver path reaches, by (package view, path).
+    bound: ScopeMemo<(String, String), Symbol>,
+    /// Spans of the functions in a file.
+    functions: ScopeMemo<String, BindingScope>,
+    imports: ScopeMemo<String, String>,
+    embedded: Option<Embedded>,
+    /// A limit kept the current row from being decided.
+    undecided: bool,
 }
+
+type ScopeMemo<K, V> = BudgetedMemo<K, Vec<V>, MAX_SCOPE_BYTES>;
+
+/// The types each struct embeds, by (file, struct, line of its definition).
+type Embedded = HashMap<(String, String, u32), Vec<PythonBindingTarget>>;
 
 #[derive(Default)]
 struct Surface {
@@ -417,6 +458,17 @@ struct Surface {
     imports: Vec<(Option<String>, String)>,
     shadows: HashMap<String, Vec<BindingScope>>,
     normalized_selectors: HashSet<Position>,
+}
+
+impl Surface {
+    /// Whether a local declaration hides the package-level `name` at `position`.
+    fn shadowed(&self, name: &str, position: Position) -> bool {
+        self.shadows.get(name).is_some_and(|scopes| {
+            scopes
+                .iter()
+                .any(|&(start, end)| start <= position && position < end)
+        })
+    }
 }
 
 pub(crate) enum GoResolution {
@@ -452,9 +504,269 @@ impl GoCalls {
         self.capped |= modules.capped;
     }
 
+    /// The definitions `row` names. `Unrelated` leaves the row to name-based
+    /// resolution: a method call whose receiver has no declared type, or a
+    /// name only a dot import can supply.
     pub(crate) fn resolve(&mut self, db: &Database, row: &Reference) -> Result<GoResolution> {
         use GoResolution::{Proven, Unknown, Unrelated};
-        let Some((receiver, member)) = call_selector(row) else {
+        if !scoped_reference(row) {
+            return Ok(Unrelated);
+        }
+        self.undecided = expired(self.deadline);
+        if self.undecided {
+            self.capped = true;
+            return Ok(Unknown);
+        }
+        let Some(targets) = self.scoped_targets(db, row)? else {
+            return Ok(match self.resolve_selector(db, row)? {
+                // A qualified type or value is never a method of the package.
+                Unrelated if row.kind != ReferenceKind::Call && row.to_name.contains('.') => {
+                    Proven(Vec::new())
+                }
+                resolved => resolved,
+            });
+        };
+        self.capped |= self.headers.capped | self.undecided;
+        Ok(if self.undecided {
+            Unknown
+        } else {
+            Proven(targets)
+        })
+    }
+
+    /// Targets decided without parsing a source: a call bound by its declared
+    /// receiver, a bare name of the caller's package, or a name qualified by
+    /// an import path.
+    fn scoped_targets(&mut self, db: &Database, row: &Reference) -> Result<Option<Vec<Symbol>>> {
+        let file = row.from_file.as_str();
+        if row.kind == ReferenceKind::Call
+            && let Some(target) = db.python_reference_binding(row)?
+        {
+            return Ok(Some(self.bound_methods(db, file, &target)?));
+        }
+        let Some((path, name)) = row.to_name.rsplit_once('.') else {
+            let items = self.package_items(db, file, &row.to_name)?;
+            if items.is_empty() && db.python_export_binding(file, DOT_IMPORT)?.is_some() {
+                return Ok(None);
+            }
+            return Ok(Some(items.as_ref().clone()));
+        };
+        // Only an import path holds a slash; a path without one can also be
+        // the package name of an import whose path does not suggest it.
+        if row.kind != ReferenceKind::Call
+            && (path.contains('/') || self.imports(db, file)?.iter().any(|import| import == path))
+        {
+            return Ok(Some(self.imported_items(db, file, path, name)?));
+        }
+        Ok(None)
+    }
+
+    fn imports(&mut self, db: &Database, file: &str) -> Result<Arc<Vec<String>>> {
+        if let Some(imports) = self.imports.rows.get(file) {
+            return Ok(Arc::clone(imports));
+        }
+        let mut imports = Vec::new();
+        if let Some(id) = db.file_id_for_path(file)? {
+            for (name, kind) in db.refs_outgoing_for_file_id(id)? {
+                if kind == ReferenceKind::Import {
+                    imports.push(name);
+                }
+            }
+        }
+        let bytes = imports.iter().map(|path| path.len() + 24).sum::<usize>() + file.len();
+        let imports = Arc::new(imports);
+        self.imports.admit(file.to_owned(), &imports, bytes);
+        Ok(imports)
+    }
+
+    /// The directory of `file` and the part of its package it sees: a test
+    /// file also sees the test files that declare the same package.
+    fn package_view(&mut self, db: &Database, file: &str) -> Result<String> {
+        let dir = directory(file);
+        if !file.ends_with("_test.go") {
+            return Ok(format!("{dir}\0"));
+        }
+        let package = self.headers.package(db, file)?.unwrap_or(file);
+        Ok(format!("{dir}\0{package}"))
+    }
+
+    /// Whether two files of one directory belong to one package.
+    fn same_package(&mut self, db: &Database, a: &str, b: &str) -> Result<bool> {
+        if a == b || !(a.ends_with("_test.go") || b.ends_with("_test.go")) {
+            return Ok(true);
+        }
+        let Some(package) = self.headers.package(db, a)?.map(str::to_owned) else {
+            return Ok(false);
+        };
+        Ok(self.headers.package(db, b)? == Some(package.as_str()))
+    }
+
+    /// The package-level definitions of `name` that `file` sees in its own
+    /// package.
+    fn package_items(&mut self, db: &Database, file: &str, name: &str) -> Result<Arc<Vec<Symbol>>> {
+        let key = (self.package_view(db, file)?, name.to_owned());
+        if let Some(items) = self.items.rows.get(&key) {
+            return Ok(Arc::clone(items));
+        }
+        let mut items = Vec::new();
+        for symbol in db.find_symbols(name, None)? {
+            checkpoint()?;
+            let path = symbol.file_path.as_str();
+            if symbol.kind != SymbolKind::Method
+                && path.ends_with(".go")
+                && directory(path) == directory(file)
+                && (file.ends_with("_test.go") || !path.ends_with("_test.go"))
+                && self.same_package(db, file, path)?
+                && self.package_level(db, &symbol)?
+            {
+                items.push(symbol);
+            }
+        }
+        let bytes = codesage_protocol::symbols_heap_bytes(&items) + key.0.len() + key.1.len() + 48;
+        let items = Arc::new(items);
+        self.items.admit(key, &items, bytes);
+        Ok(items)
+    }
+
+    /// The definitions of `name` in the package `file` imports as `import`.
+    fn imported_items(
+        &mut self,
+        db: &Database,
+        file: &str,
+        import: &str,
+        name: &str,
+    ) -> Result<Vec<Symbol>> {
+        self.load_modules(db)?;
+        let modules = Arc::clone(self.modules.as_ref().expect("modules loaded"));
+        if modules.capped {
+            self.undecided = true;
+            return Ok(Vec::new());
+        }
+        let files = modules.targets(file, import);
+        let Some(member) = files.first() else {
+            return Ok(Vec::new());
+        };
+        let mut items = Vec::new();
+        for symbol in self.package_items(db, member, name)?.iter() {
+            if files.binary_search(&symbol.file_path).is_ok()
+                && !self.headers.excludes(db, &symbol.file_path)?
+            {
+                items.push(symbol.clone());
+            }
+        }
+        Ok(items)
+    }
+
+    /// Types and constants declared inside a function are indexed too, but no
+    /// other scope can name them.
+    fn package_level(&mut self, db: &Database, symbol: &Symbol) -> Result<bool> {
+        if symbol.kind == SymbolKind::Function {
+            return Ok(true);
+        }
+        let file = symbol.file_path.as_str();
+        let functions = match self.functions.rows.get(file) {
+            Some(functions) => Arc::clone(functions),
+            None => {
+                let functions: Arc<Vec<BindingScope>> = Arc::new(
+                    db.symbols_for_file(file)?
+                        .iter()
+                        .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+                        .map(|s| ((s.line_start, s.col_start), (s.line_end, s.col_end)))
+                        .collect(),
+                );
+                let bytes = std::mem::size_of_val(functions.as_slice()) + file.len();
+                self.functions.admit(file.to_owned(), &functions, bytes);
+                functions
+            }
+        };
+        let position = (symbol.line_start, symbol.col_start);
+        Ok(!functions
+            .iter()
+            .any(|&(start, end)| start <= position && position < end))
+    }
+
+    fn bound_methods(
+        &mut self,
+        db: &Database,
+        file: &str,
+        target: &PythonBindingTarget,
+    ) -> Result<Vec<Symbol>> {
+        if target.name.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key = (
+            self.package_view(db, file)?,
+            std::iter::successors(Some(target), |target| target.fallback.as_deref())
+                .map(|target| {
+                    let module = target.module.as_deref().unwrap_or_default();
+                    format!("{module}\0{}\0", target.name)
+                })
+                .collect::<String>(),
+        );
+        if let Some(methods) = self.bound.rows.get(&key) {
+            return Ok(methods.as_ref().clone());
+        }
+        let methods = Arc::new(bind_method(db, self, file, target)?);
+        if !self.undecided {
+            let bytes =
+                codesage_protocol::symbols_heap_bytes(&methods) + key.0.len() + key.1.len() + 48;
+            self.bound.admit(key, &methods, bytes);
+        }
+        Ok(methods.as_ref().clone())
+    }
+
+    /// The types the struct `owner` embeds.
+    fn embedded(&mut self, db: &Database, owner: &Symbol) -> Result<Vec<Receiver>> {
+        if self.embedded.is_none() {
+            let mut embedded = Embedded::new();
+            for (file, member, line, target) in db.class_member_bindings(Language::Go)? {
+                if let Some((owner, name)) = member.split_once('.')
+                    && name != ALIASED
+                {
+                    embedded
+                        .entry((file, owner.to_owned(), line))
+                        .or_default()
+                        .push(target);
+                }
+            }
+            self.embedded = Some(embedded);
+        }
+        let key = (
+            owner.file_path.clone(),
+            owner.name.clone(),
+            owner.line_start,
+        );
+        let targets = self
+            .embedded
+            .as_ref()
+            .and_then(|embedded| embedded.get(&key))
+            .cloned()
+            .unwrap_or_default();
+        let mut types = Vec::with_capacity(targets.len());
+        for target in targets {
+            let module = target.module.as_deref();
+            types.extend(self.named_type(db, &owner.file_path, module, &target.name)?);
+        }
+        Ok(types)
+    }
+
+    fn load_modules(&mut self, db: &Database) -> Result<()> {
+        if self.modules.is_none() {
+            let paths = db.all_file_paths()?;
+            let modules =
+                GoModules::load_until(db, paths.iter().map(String::as_str), self.deadline)?
+                    .unwrap_or(GoModules {
+                        capped: true,
+                        ..GoModules::default()
+                    });
+            self.use_modules(&Arc::new(modules));
+        }
+        Ok(())
+    }
+
+    fn resolve_selector(&mut self, db: &Database, row: &Reference) -> Result<GoResolution> {
+        use GoResolution::{Proven, Unknown, Unrelated};
+        let Some((receiver, member)) = selector(&row.to_name) else {
             return Ok(Unrelated);
         };
         let caller = &row.from_file;
@@ -469,16 +781,7 @@ impl GoCalls {
         if source.imports.is_empty() {
             return Ok(without_package);
         }
-        if self.modules.is_none() {
-            let paths = db.all_file_paths()?;
-            let modules =
-                GoModules::load_until(db, paths.iter().map(String::as_str), self.deadline)?
-                    .unwrap_or(GoModules {
-                        capped: true,
-                        ..GoModules::default()
-                    });
-            self.use_modules(&Arc::new(modules));
-        }
+        self.load_modules(db)?;
         if self.modules.as_ref().expect("modules loaded").capped {
             return Ok(Unknown);
         }
@@ -503,12 +806,7 @@ impl GoCalls {
                 without_package
             });
         };
-        if source.shadows.get(receiver).is_some_and(|scopes| {
-            let position = (row.line, row.col);
-            scopes
-                .iter()
-                .any(|&(start, end)| start <= position && position < end)
-        }) || !member.starts_with(char::is_uppercase)
+        if source.shadowed(receiver, (row.line, row.col)) || !member.starts_with(char::is_uppercase)
         {
             return Ok(Proven(Vec::new()));
         }
@@ -528,13 +826,21 @@ impl GoCalls {
         row: &Reference,
         targets: &mut Vec<Symbol>,
     ) -> Result<()> {
-        if targets.is_empty() || call_selector(row).is_none() {
+        if targets.is_empty() {
             return Ok(());
         }
+        let Some((receiver, _)) = call_selector(row) else {
+            return Ok(());
+        };
         let Some(caller) = self.surface(db, &row.from_file)? else {
             targets.clear();
             return Ok(());
         };
+        // The dotted spelling names a method only as `Type.Method`.
+        if caller.shadowed(receiver, (row.line, row.col)) {
+            targets.clear();
+            return Ok(());
+        }
         // Without a verified package import, exact method spellings are only
         // evidence in the caller's own package. An external package's name
         // need not resemble its import path.
@@ -577,37 +883,34 @@ impl GoCalls {
             .get(dir)
             .and_then(|members| members.get(member))
         {
-            return Ok(GoResolution::Proven(cached.iter().cloned().collect()));
+            return Ok(GoResolution::Proven(cached.clone()));
         }
         let dir = dir.to_owned();
         let candidates = db
-            .find_symbols(member, Some(SymbolKind::Function))?
+            .find_symbols(member, None)?
             .into_iter()
-            .filter(|symbol| files.binary_search(&symbol.file_path).is_ok())
+            .filter(|symbol| {
+                symbol.kind != SymbolKind::Method && files.binary_search(&symbol.file_path).is_ok()
+            })
             .collect::<Vec<_>>();
-        let mut found = None;
+        let mut found = Vec::new();
         for symbol in candidates {
             checkpoint()?;
             if self
                 .surface(db, &symbol.file_path)?
                 .is_none_or(|file| file.package != package)
+                || !self.package_level(db, &symbol)?
             {
                 continue;
             }
-            if found.is_some() {
-                found = None;
-                break;
-            }
-            found = Some(symbol);
+            found.push(symbol);
         }
         self.capped |= expired(self.deadline);
         if self.capped {
             return Ok(GoResolution::Unknown);
         }
-        let bytes = found
-            .as_ref()
-            .map_or(0, Symbol::heap_bytes)
-            .saturating_add(std::mem::size_of::<(String, Option<Symbol>)>())
+        let bytes = codesage_protocol::symbols_heap_bytes(&found)
+            .saturating_add(std::mem::size_of::<(String, Vec<Symbol>)>())
             .saturating_add(dir.len())
             .saturating_add(member.len());
         if self.member_entries < MAX_MEMBER_ENTRIES
@@ -620,7 +923,7 @@ impl GoCalls {
                 .or_default()
                 .insert(member.to_owned(), found.clone());
         }
-        Ok(GoResolution::Proven(found.into_iter().collect()))
+        Ok(GoResolution::Proven(found))
     }
 
     fn package_surface(
@@ -788,6 +1091,196 @@ impl GoCalls {
         }
         Ok(Some(result))
     }
+}
+
+impl ReceiverScope for GoCalls {
+    fn named_type(
+        &mut self,
+        db: &Database,
+        file: &str,
+        module: Option<&str>,
+        name: &str,
+    ) -> Result<Option<Receiver>> {
+        let (mut file, mut module, mut name) =
+            (file.to_owned(), module.map(str::to_owned), name.to_owned());
+        for _ in 0..MAX_EMBEDDING {
+            let Some(found) = self
+                .items_in(db, &file, module.as_deref(), &name)?
+                .into_iter()
+                .find(|symbol| symbol.kind != SymbolKind::Function)
+            else {
+                return Ok(Some(Receiver::Outside(name)));
+            };
+            let aliased = match found.kind {
+                SymbolKind::Constant => self.alias_target(db, &found)?,
+                _ => None,
+            };
+            let Some(target) = aliased else {
+                return Ok(Some(Receiver::Type(Box::new(found))));
+            };
+            (file, module, name) = (found.file_path, target.module, target.name);
+        }
+        Ok(None)
+    }
+
+    fn function(
+        &mut self,
+        db: &Database,
+        file: &str,
+        module: Option<&str>,
+        name: &str,
+    ) -> Result<Option<Symbol>> {
+        let mut found = self.items_in(db, file, module, name)?.into_iter();
+        let Some(first) = found.next() else {
+            return Ok(None);
+        };
+        let returns = |symbol: &Symbol| symbol.signature.as_ref().and_then(|s| s.returns.clone());
+        Ok(found
+            .all(|other| returns(&other) == returns(&first))
+            .then_some(first))
+    }
+
+    fn methods(&mut self, db: &Database, owner: &Receiver, name: &str) -> Result<Vec<Symbol>> {
+        let Receiver::Type(owner) = owner else {
+            return Ok(Vec::new());
+        };
+        let candidates = db.find_symbols(name, Some(SymbolKind::Method))?;
+        let mut level = vec![owner.as_ref().clone()];
+        let mut seen = HashSet::new();
+        // The method at the shallowest depth is the one selected; two at that
+        // depth are ambiguous, and Go rejects the call.
+        for _ in 0..MAX_EMBEDDING {
+            let mut providers = 0;
+            let mut found = Vec::new();
+            for ty in &level {
+                checkpoint()?;
+                let before = found.len();
+                for method in &candidates {
+                    if directory(&method.file_path) == directory(&ty.file_path)
+                        && method.file_path.ends_with(".go")
+                        && receiver_name(method) == Some(ty.name.as_str())
+                        && self.same_package(db, &ty.file_path, &method.file_path)?
+                    {
+                        found.push(method.clone());
+                    }
+                }
+                providers += usize::from(found.len() > before);
+            }
+            if providers > 0 {
+                return Ok(if providers == 1 { found } else { Vec::new() });
+            }
+            let mut next = Vec::new();
+            for ty in &level {
+                for embedded in self.embedded(db, ty)? {
+                    if let Receiver::Type(embedded) = embedded
+                        && seen.insert((embedded.file_path.clone(), embedded.name.clone()))
+                    {
+                        next.push(*embedded);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            level = next;
+        }
+        Ok(Vec::new())
+    }
+
+    fn result_type(
+        &mut self,
+        db: &Database,
+        callee: &Symbol,
+        _owner: Option<&Receiver>,
+        result: Option<usize>,
+    ) -> Result<Option<Receiver>> {
+        let Some(signature) = &callee.signature else {
+            // `Type(value)` spells a conversion like a call.
+            return if result.is_none() && callee.kind != SymbolKind::Function {
+                self.named_type(db, &callee.file_path, None, &callee.name)
+            } else {
+                Ok(None)
+            };
+        };
+        let mut results = declared_results(&signature.declaration);
+        let declared = match result {
+            None if results.len() == 1 => results.pop(),
+            Some(index) if index < results.len() => Some(results.swap_remove(index)),
+            _ => None,
+        };
+        let Some((qualifier, name)) = declared.flatten() else {
+            return Ok(None);
+        };
+        let Some(qualifier) = qualifier else {
+            return self.named_type(db, &callee.file_path, None, &name);
+        };
+        let Some(module) = signature_import(db, callee, &qualifier, &name)? else {
+            return Ok(None);
+        };
+        self.named_type(db, &callee.file_path, Some(&module), &name)
+    }
+}
+
+impl GoCalls {
+    fn items_in(
+        &mut self,
+        db: &Database,
+        file: &str,
+        module: Option<&str>,
+        name: &str,
+    ) -> Result<Vec<Symbol>> {
+        match module {
+            Some(module) => self.imported_items(db, file, module, name),
+            None => Ok(self.package_items(db, file, name)?.as_ref().clone()),
+        }
+    }
+
+    /// What the alias `symbol` stands for; `None` for any other constant.
+    fn alias_target(
+        &mut self,
+        db: &Database,
+        symbol: &Symbol,
+    ) -> Result<Option<PythonBindingTarget>> {
+        db.python_class_binding(&symbol.file_path, &symbol.name, symbol.line_start, ALIASED)
+    }
+}
+
+/// The import path behind `qualifier` in `callee`'s result type. The type uses
+/// recorded in its declaration carry the path the file's imports give it.
+fn signature_import(
+    db: &Database,
+    callee: &Symbol,
+    qualifier: &str,
+    name: &str,
+) -> Result<Option<String>> {
+    let mut paths: Vec<String> = db
+        .references_in_file_range(&callee.file_path, callee.line_start, callee.line_end)?
+        .into_iter()
+        .filter(|row| row.kind == ReferenceKind::TypeHint)
+        .filter_map(|row| {
+            let (path, tail) = row.to_name.rsplit_once('.')?;
+            (tail == name).then(|| path.to_owned())
+        })
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    if paths.len() > 1 {
+        paths.retain(|path| import_name(path) == qualifier);
+    }
+    Ok(if paths.len() == 1 { paths.pop() } else { None })
+}
+
+fn directory(file: &str) -> &str {
+    file.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// `List` for the method `List[T].Push`.
+fn receiver_name(method: &Symbol) -> Option<&str> {
+    let receiver = method
+        .qualified_name
+        .strip_suffix(method.name.as_str())?
+        .strip_suffix('.')?;
+    Some(receiver.split('[').next().unwrap_or(receiver).trim())
 }
 
 fn text<'a>(node: Node<'_>, bytes: &'a [u8]) -> Option<&'a str> {
