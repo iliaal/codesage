@@ -198,7 +198,10 @@ fn unrelated_packages_and_shadowed_receivers_do_not_gain_symbol_edges() {
     }
     let rows = refs(&db, "New");
     assert_eq!(rows.len(), 4, "{rows:?}");
-    assert!(rows.iter().all(|row| row.to.is_none()), "{rows:?}");
+    for row in &rows {
+        let local = (row.from_file == "cmd/shadow.go").then_some("sym:cmd/shadow.go#Local.New");
+        assert_eq!(row.to.as_deref(), local, "{row:?}");
+    }
     assert!(
         list_dependencies(&db, "nested/pkg/errors/errors.go")
             .unwrap()
@@ -257,9 +260,15 @@ func main() { _ = Imported(); _ = Shadow(local{}); _ = Initializer() }
         .map(|(line, _, edge)| (line, edge))
         .collect();
     let target = "sym:wire/wire.go#Join";
+    let shadow = "sym:cmd/main.go#local.Join";
     assert_eq!(
         edges,
-        [(5, Some(target)), (6, None), (7, Some(target)), (7, None)]
+        [
+            (5, Some(target)),
+            (6, Some(shadow)),
+            (7, Some(target)),
+            (7, Some(shadow))
+        ]
     );
     assert!(reaches(&db, "sym:cmd/main.go#Imported", target));
     assert!(reaches(&db, "sym:cmd/main.go#Initializer", target));
@@ -459,7 +468,7 @@ fn commented_go_object_calls_do_not_reuse_plain_method_resolution() {
             .find(|row| row.from_symbol.as_deref() == Some("Commented"))
             .unwrap();
         assert_eq!(plain.to.as_deref(), Some(target));
-        assert!(trivia.to.is_none(), "{trivia:?}");
+        assert_eq!(trivia.to.as_deref(), Some("sym:methods.go#Other.Work"));
         assert!(reaches(&db, "sym:calls.go#Ordinary", target));
         assert!(!reaches(&db, "sym:calls.go#Commented", target));
         let impact = impact_analysis(

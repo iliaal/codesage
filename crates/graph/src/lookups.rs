@@ -424,13 +424,28 @@ fn attach_handles(
         if crate::bundle::is_package_import(row.kind, &row.from_file, &row.to_name) {
             continue;
         }
+        if row.from_file.ends_with(".rs")
+            && let Some(declared) = caches.modules(db)?.declared_targets(db, row)?
+        {
+            let pair = (row.from_file.clone(), row.to_name.clone());
+            if !resolved_pairs.contains(&pair) && resolved_pairs.len() >= MAX_TO_RESOLUTION_PAIRS {
+                capped = true;
+                continue;
+            }
+            if let [only] = declared.as_slice() {
+                row.to = caches.unique_handle(only)?;
+                resolved_targets[index] = Some(symbol_identity(only));
+            }
+            resolved_pairs.insert(pair);
+            continue;
+        }
         let rust_qualified_call = row.kind == ReferenceKind::Call
             && row.from_file.ends_with(".rs")
             && row.to_name.contains("::");
         // Trivially same-file: the sole definition, spelled as it is defined.
         if let Some(only) = sole_definition
             && only.file_path == row.from_file
-            && !crate::go_modules::selector_call(row)
+            && !crate::go_modules::scoped_reference(row)
             && !(row.from_file.ends_with(".rs")
                 && caches
                     .modules(db)?
@@ -503,7 +518,7 @@ fn attach_handles(
             capped |= modules.capped();
             continue;
         }
-        if crate::go_modules::selector_call(row) {
+        if crate::go_modules::scoped_reference(row) {
             let definitions = go_calls.resolve(db, row)?.into_targets();
             capped |= go_calls.capped();
             if let Some(definitions) = definitions {
@@ -637,10 +652,10 @@ const MAX_RENAME_SCREEN_FILES: usize = 32;
 const MAX_RENAME_SCREEN_READS: usize = 64;
 
 /// For a query no definition carries, which rows a binding can redirect:
-/// Python rows, and Rust call or macro rows whose file renames an import to
-/// the spelling's first segment or, for a bare spelling, imports it by a
-/// `crate::`, `self::`, or `super::` path (a re-export alias defined
-/// elsewhere). The import test is one indexed lookup per spelling head; the
+/// Python rows, Rust type and value uses by path, and Rust call or macro rows
+/// whose file renames an import to the spelling's first segment or, for a
+/// bare spelling, imports it by a `crate::`, `self::`, or `super::` path (a
+/// re-export alias defined elsewhere). The import test is one indexed lookup per spelling head; the
 /// rename test reads at most [`MAX_RENAME_SCREEN_FILES`] caller files per
 /// head and [`MAX_RENAME_SCREEN_READS`] per query, and reports `true` as
 /// capped when a head needs more. Its time counts against the caller's
@@ -720,8 +735,13 @@ fn redirectable_rows(
             if codesage_protocol::python::is_python_path(&row.from_file) {
                 return true;
             }
-            if crate::go_modules::selector_call(row) {
+            if crate::go_modules::scoped_reference(row) {
                 return true;
+            }
+            if row.from_file.ends_with(".rs")
+                && matches!(row.kind, ReferenceKind::TypeHint | ReferenceKind::ValueUse)
+            {
+                return row.to_name.contains("::");
             }
             if !rust_call(row) {
                 return false;

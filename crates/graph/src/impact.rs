@@ -451,7 +451,11 @@ impl WalkCache {
         );
         self.symbols_named = named;
         self.header_includes = header_includes;
-        resolved
+        let resolved = resolved?;
+        if resolved.is_empty() && caller_file.ends_with(".rs") {
+            return modules.path_targets(db, caller_file, spelling, kind);
+        }
+        Ok(resolved)
     }
 
     pub(crate) fn resolve_reference(
@@ -468,6 +472,14 @@ impl WalkCache {
         row: &Reference,
         target: Option<&DefinitionKey>,
     ) -> Result<Vec<Symbol>> {
+        if row.from_file.ends_with(".rs")
+            && let Some(mut resolved) = self.rust_modules(db)?.declared_targets(db, row)?
+        {
+            if let Some(target) = target {
+                resolved.retain(|candidate| symbol_identity_key(candidate) == *target);
+            }
+            return Ok(resolved);
+        }
         if let Some(mut resolved) = self.go_package_resolution(db, row)?.into_targets() {
             if let Some(target) = target {
                 resolved.retain(|candidate| symbol_identity_key(candidate) == *target);
@@ -655,7 +667,7 @@ impl WalkCache {
     }
 
     /// Whether `row` names `sym` through more than a shared bare name: a
-    /// Python binding, a qualified spelling, the same file, or one of the
+    /// Python binding, a Go scope, a qualified spelling, the same file, or one of the
     /// caller's imports naming `sym` or its owner.
     /// Without any of these, resolution rests on the name being unique.
     pub(crate) fn binding_evidence(
@@ -667,6 +679,10 @@ impl WalkCache {
         if codesage_protocol::python::is_python_path(&row.from_file)
             || is_qualified_symbol_name(&row.to_name)
             || row.from_file == sym.file_path
+            || !matches!(
+                self.go_calls.resolve(db, row)?,
+                crate::go_modules::GoResolution::Unrelated
+            )
         {
             return Ok(true);
         }
@@ -954,8 +970,8 @@ impl FileImports {
 /// in [`WalkCache`], for lookups that recur once per frontier file or per
 /// same-named definition and would otherwise compete for the shared entry
 /// cap. An answer that does not fit is computed again on each lookup.
-struct BudgetedMemo<K, V, const MAX_BYTES: usize> {
-    rows: HashMap<K, Arc<V>>,
+pub(crate) struct BudgetedMemo<K, V, const MAX_BYTES: usize> {
+    pub(crate) rows: HashMap<K, Arc<V>>,
     bytes: usize,
 }
 
@@ -969,7 +985,7 @@ impl<K, V, const MAX_BYTES: usize> Default for BudgetedMemo<K, V, MAX_BYTES> {
 }
 
 impl<K: std::hash::Hash + Eq, V, const MAX_BYTES: usize> BudgetedMemo<K, V, MAX_BYTES> {
-    fn admit(&mut self, key: K, value: &Arc<V>, bytes: usize) {
+    pub(crate) fn admit(&mut self, key: K, value: &Arc<V>, bytes: usize) {
         if bytes <= MAX_BYTES.saturating_sub(self.bytes) {
             self.bytes += bytes;
             self.rows.insert(key, Arc::clone(value));
@@ -1803,6 +1819,10 @@ pub(crate) fn references_for_symbol(db: &Database, sym: &Symbol) -> Result<Vec<R
     resolve_references_to_symbol(db, sym, raw, None)
 }
 
+/// Rows sharing a Go method's name from which reading the import graph is
+/// cheaper than binding each receiver.
+const GO_METHOD_ROWS_UNFILTERED: usize = 256;
+
 /// Second half of [`references_for_symbol`]: keep only the raw rows whose
 /// callsite actually resolves to `sym`.
 fn resolve_references_to_symbol(
@@ -1817,9 +1837,26 @@ fn resolve_references_to_symbol(
     let mut cache = HashMap::new();
     let mut local = WalkCache::default();
     let identity = symbol_identity_key(sym);
+    let go_method = sym.kind == SymbolKind::Method && sym.file_path.ends_with(".go");
+    let dependents = if go_method && raw.len() > GO_METHOD_ROWS_UNFILTERED {
+        shared
+            .as_deref_mut()
+            .unwrap_or(&mut local)
+            .go_calls
+            .dependent_packages(db, crate::go_modules::directory(&sym.file_path))?
+    } else {
+        None
+    };
     for r in raw {
         codesage_protocol::work::checkpoint()?;
-        if !crate::go_modules::selector_may_target(&r, sym) {
+        if let Some(dependents) = &dependents
+            && !dependents.contains(crate::go_modules::directory(&r.from_file))
+        {
+            continue;
+        }
+        if !crate::go_modules::selector_may_target(&r, sym)
+            && !(sym.kind == SymbolKind::Method && db.python_reference_binding(&r)?.is_some())
+        {
             continue;
         }
         if needs_reference_resolution(&r) {
@@ -1852,13 +1889,16 @@ fn resolve_references_to_symbol(
 
 pub(crate) fn needs_reference_resolution(row: &Reference) -> bool {
     codesage_protocol::python::is_python_path(&row.from_file)
-        || crate::go_modules::selector_call(row)
+        || crate::go_modules::scoped_reference(row)
         || matches!(
             row.kind,
-            ReferenceKind::Instantiation | ReferenceKind::FunctionValue
+            ReferenceKind::Instantiation | ReferenceKind::FunctionValue | ReferenceKind::ValueUse
         )
         || (row.from_file.ends_with(".rs")
-            && matches!(row.kind, ReferenceKind::Call | ReferenceKind::MacroCall))
+            && matches!(
+                row.kind,
+                ReferenceKind::Call | ReferenceKind::MacroCall | ReferenceKind::TypeHint
+            ))
 }
 
 fn resolved_definition_keys(

@@ -310,7 +310,7 @@ pub struct FindReferencesParams {
     #[schemars(description = SYMBOL_ONLY_TARGET_DESC)]
     pub target: Option<String>,
     #[schemars(
-        description = "Filter by reference kind: import, include, call, macro_call, function_value, instantiation, inheritance, trait_use, type_hint, route_handler"
+        description = "Filter by reference kind: import, include, call, macro_call, function_value, value_use, instantiation, inheritance, trait_use, type_hint, route_handler"
     )]
     pub kind: Option<ReferenceKind>,
 }
@@ -1072,6 +1072,7 @@ mod tests {
             "call",
             "macro_call",
             "function_value",
+            "value_use",
             "instantiation",
             "inheritance",
             "trait_use",

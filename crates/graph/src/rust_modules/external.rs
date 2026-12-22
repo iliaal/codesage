@@ -2407,7 +2407,7 @@ fn conventional_library(package: &str, manifest: &toml::Value) -> Option<String>
     Some(Path::new(package).join("src/lib.rs").to_str()?.into())
 }
 
-fn normalize(path: &Path) -> Option<String> {
+pub(super) fn normalize(path: &Path) -> Option<String> {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {

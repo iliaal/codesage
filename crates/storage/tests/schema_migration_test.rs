@@ -1263,6 +1263,7 @@ fn name_tail_handles_separators() {
     assert_eq!(name_tail("mod::sub::bar"), "bar");
     assert_eq!(name_tail("fmt.Println"), "Println");
     assert_eq!(name_tail("UserService.findAll"), "findAll");
+    assert_eq!(name_tail("NewRouter().\n\t\tRoute"), "Route");
     assert_eq!(name_tail("a/b/c"), "c");
     assert_eq!(name_tail("PlainName"), "PlainName");
     assert_eq!(name_tail(""), "");

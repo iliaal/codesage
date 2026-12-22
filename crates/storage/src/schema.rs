@@ -1399,6 +1399,7 @@ fn refuse_breaking_unknown_migrations(unknown: &[String]) -> rusqlite::Result<()
 
 /// Extract the trailing segment of a qualified name past the last `\`, `/`, `.`, or `::`.
 /// PHP `App\Http\Controllers\Foo` → `Foo`; Rust `mod::sub::bar` → `bar`; Go `fmt.Println` → `Println`.
+/// Go breaks a call chain after the dot, so whitespace may precede the segment.
 pub fn name_tail(s: &str) -> &str {
     let mut best: Option<usize> = None;
     if let Some(p) = s.rfind('\\') {
@@ -1414,7 +1415,7 @@ pub fn name_tail(s: &str) -> &str {
         best = Some(best.map_or(p + 2, |b| b.max(p + 2)));
     }
     match best {
-        Some(p) => &s[p..],
+        Some(p) => s[p..].trim_start(),
         None => s,
     }
 }

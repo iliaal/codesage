@@ -166,8 +166,8 @@ fn value_end(bytes: &[u8], start: usize) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use codesage_protocol::python::{
-        PythonBindingCapture, PythonBindingTarget, PythonBindings, PythonImportSite,
-        PythonReferenceBinding,
+        PythonBindingCapture, PythonBindingTarget, PythonBindings, PythonClassBinding,
+        PythonImportSite, PythonReferenceBinding,
     };
     use codesage_protocol::{FileInfo, Language, Reference, ReferenceKind};
     use rusqlite::params;
@@ -327,6 +327,59 @@ mod tests {
             assert!(!json.contains("\"import_sites\":[["), "{json}");
             assert!(json.contains("\"import_sites\":[]"), "{json}");
         }
+    }
+
+    #[test]
+    fn receiver_and_class_member_rows_are_read_back_for_their_language() {
+        let db = Database::open_in_memory().unwrap();
+        let receiver = PythonBindingTarget::receiver([
+            (Some("crate::a".to_string()), "Open()[0].patch".to_string()),
+            (None, "Box.patch".to_string()),
+        ])
+        .unwrap();
+        let member = PythonBindingTarget {
+            name: "Trait".into(),
+            ..Default::default()
+        };
+        for (path, language) in [("a.rs", Language::Rust), ("a.go", Language::Go)] {
+            let id = db
+                .upsert_file(&FileInfo {
+                    language,
+                    ..file(path)
+                })
+                .unwrap();
+            db.insert_python_bindings(
+                id,
+                &PythonBindings {
+                    references: vec![binding(4, &receiver)],
+                    exports: Vec::new(),
+                    classes: vec![PythonClassBinding {
+                        qualified_class: "Box".into(),
+                        definition_line: 7,
+                        name: "Trait".into(),
+                        target: member.clone(),
+                    }],
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            db.python_reference_binding(&reference("a.rs", 4)).unwrap(),
+            Some(receiver)
+        );
+        assert_eq!(
+            db.python_reference_binding(&reference("a.rs", 5)).unwrap(),
+            None
+        );
+        assert_eq!(
+            db.class_member_bindings(Language::Rust).unwrap(),
+            [("a.rs".to_string(), "Box.Trait".to_string(), 7, member)]
+        );
+        assert!(
+            db.class_member_bindings(Language::Python)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

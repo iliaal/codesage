@@ -589,6 +589,10 @@ pub enum ReferenceKind {
     MacroCall,
     /// A function used as a value, without evidence that it runs.
     FunctionValue,
+    /// A module- or package-level constant, static, variable, or function
+    /// used as a value, without evidence that it runs.
+    #[serde(alias = "valueuse")]
+    ValueUse,
     Instantiation,
     Inheritance,
     #[serde(alias = "traituse")]
@@ -617,6 +621,7 @@ str_enum!(ReferenceKind {
     Call => "call",
     MacroCall => "macro_call",
     FunctionValue => "function_value",
+    ValueUse => "value_use",
     Instantiation => "instantiation",
     Inheritance => "inheritance",
     TraitUse => "trait_use",

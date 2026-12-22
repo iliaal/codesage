@@ -15,7 +15,7 @@ use codesage_parser::discover::{DiscoveryReport, discover_files_report_with_cont
 use codesage_parser::extract::{extract_symbols, file_is_test_by_syntax};
 use codesage_parser::fingerprint::{FunctionFingerprint, file_fingerprints_cancellable};
 use codesage_parser::parse::{ParsedTree, parse_file_tolerant};
-use codesage_parser::references::extract_references;
+use codesage_parser::references::extract_references_and_bindings;
 use codesage_parser::source::read_indexable_file;
 
 #[derive(Debug, Clone)]
@@ -73,14 +73,15 @@ pub(crate) fn parse_source(
         }
     }
     codesage_protocol::work::checkpoint()?;
-    let mut refs = extract_references(&tree, source, info.language, &info.path)
-        .with_context(|| format!("extracting references from {}", info.path))?;
+    let (mut refs, bindings) =
+        extract_references_and_bindings(&tree, source, info.language, &info.path)
+            .with_context(|| format!("extracting references from {}", info.path))?;
     dedupe_refs(&mut refs);
     populate_from_symbol(&symbols, &mut refs)?;
     let python_bindings = if info.language == codesage_protocol::Language::Python {
         codesage_parser::python_bindings::extract_python_bindings(&tree, source, &refs, &symbols)
     } else {
-        PythonBindings::default()
+        bindings
     };
     let php_names = if info.language == codesage_protocol::Language::Php {
         codesage_parser::php_names::extract_php_names(&tree.root_node(), source)
@@ -135,25 +136,24 @@ fn populate_from_symbol(symbols: &[Symbol], refs: &mut [Reference]) -> Result<()
     if symbols.is_empty() {
         return Ok(());
     }
-    for r in refs.iter_mut() {
+    let start = |symbol: &Symbol| (symbol.line_start, symbol.col_start);
+    let end = |symbol: &Symbol| (symbol.line_end, symbol.col_end);
+    // Outer before inner; of two equal spans the first listed comes last.
+    let mut outer_first: Vec<&Symbol> = symbols.iter().rev().collect();
+    outer_first.sort_by_key(|symbol| (start(symbol), std::cmp::Reverse(end(symbol))));
+    let mut in_order: Vec<&mut Reference> = refs.iter_mut().collect();
+    in_order.sort_by_key(|r| (r.line, r.col));
+    let mut upcoming = outer_first.into_iter().peekable();
+    let mut open: Vec<&Symbol> = Vec::new();
+    for r in in_order {
         codesage_protocol::work::checkpoint()?;
         let position = (r.line, r.col);
-        let mut best: Option<&Symbol> = None;
-        for s in symbols {
-            let start = (s.line_start, s.col_start);
-            let end = (s.line_end, s.col_end);
-            if start <= position && position < end {
-                match best {
-                    Some(b)
-                        if (b.line_start, b.col_start) > start
-                            || ((b.line_start, b.col_start) == start
-                                && (b.line_end, b.col_end) <= end) => {}
-                    _ => best = Some(s),
-                }
-            }
+        while let Some(symbol) = upcoming.next_if(|symbol| start(symbol) <= position) {
+            open.push(symbol);
         }
-        if let Some(s) = best {
-            r.from_symbol = Some(s.qualified_name.clone());
+        while open.pop_if(|symbol| end(symbol) <= position).is_some() {}
+        if let Some(symbol) = open.last() {
+            r.from_symbol = Some(symbol.qualified_name.clone());
         }
     }
     Ok(())

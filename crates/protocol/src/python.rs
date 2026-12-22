@@ -1,7 +1,7 @@
 use crate::ReferenceKind;
 
 pub const BINDING_INTERPRETATION: &str =
-    "codesage/structural/v1;parser-queries=16;extraction=33;trust-boundaries=10";
+    "codesage/structural/v1;parser-queries=18;extraction=36;trust-boundaries=10";
 
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -42,36 +42,90 @@ pub struct PythonBindingCapture {
     pub import_sites: Vec<PythonImportSite>,
 }
 
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+/// Most candidates one receiver is tried as; see [`PythonBindingTarget::receiver`].
+pub const MAX_RECEIVER_CANDIDATES: usize = 16;
+
+/// Most segments before the method in the path of one receiver candidate, which
+/// covers the longest builder chains in use. No longer path is stored.
+pub const MAX_RECEIVER_SEGMENTS: usize = 32;
+
+/// What a name in source is bound to. Rust and Go rows use only `module`,
+/// `name`, and `fallback`; see [`PythonBindingTarget::receiver`]. The class
+/// row that lists what a Go type supplies also uses `export_names` and
+/// `wildcard`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PythonBindingTarget {
+    #[serde(default, skip_serializing_if = "is_default")]
     pub module: Option<String>,
     pub name: String,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub definition_line: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub wildcard: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub fallback: Option<Box<PythonBindingTarget>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub deleted: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub export_names: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub bound: bool,
     #[serde(default, serialize_with = "import_sites_as_arrays")]
     pub import_sites: Vec<PythonImportSite>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub module_binding: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub event_order: usize,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub captures: Vec<PythonBindingCapture>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub namespace: Option<Vec<(String, PythonBindingTarget)>>,
     /// Set when the name reaches a value built from, or annotated with, a class:
     /// that many trailing segments of `name` are members read off the instance,
     /// and the segments before them name the class.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<usize>,
+}
+
+impl PythonBindingTarget {
+    /// The declared receiver of a Rust or Go method call, as
+    /// `(module, name)` candidates tried in order (the bounds of a type
+    /// parameter give several); `None` without a candidate, and with more than
+    /// [`MAX_RECEIVER_CANDIDATES`], since the chain is walked recursively.
+    ///
+    /// `module` is the import path or qualifier the first segment of `name`
+    /// comes from, `None` when the file itself declares or sees it. `name` is
+    /// a dotted path: `Type` is a type, a plain segment after it a field,
+    /// `callee()` the declared result of a call, `callee()[1]` one result of
+    /// several, and the last segment the method. `r, err := chi.Open(); r.Use()` gives
+    /// `(Some("github.com/go-chi/chi/v5"), "Open()[0].Use")`.
+    pub fn receiver<I>(candidates: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = (Option<String>, String)>,
+    {
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .take(MAX_RECEIVER_CANDIDATES + 1)
+            .collect();
+        if candidates.len() > MAX_RECEIVER_CANDIDATES {
+            return None;
+        }
+        candidates
+            .into_iter()
+            .rev()
+            .fold(None, |fallback, (module, name)| {
+                Some(Self {
+                    module,
+                    name,
+                    fallback: fallback.map(Box::new),
+                    ..Self::default()
+                })
+            })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -272,6 +326,25 @@ pub struct PythonBindings {
     pub classes: Vec<PythonClassBinding>,
 }
 
+impl PythonBindings {
+    /// Keep the first row of each key the index stores rows under. Source can
+    /// repeat a declaration, or name two embedded types alike.
+    pub fn dedupe(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.references
+            .retain(|row| seen.insert((row.kind, row.to_name.clone(), row.line, row.col)));
+        let mut seen = std::collections::HashSet::new();
+        self.exports.retain(|(name, _)| seen.insert(name.clone()));
+        let mut seen = std::collections::HashSet::new();
+        self.classes.retain(|row| {
+            seen.insert((
+                format!("{}.{}", row.qualified_class, row.name),
+                row.definition_line,
+            ))
+        });
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PythonClassBinding {
     pub qualified_class: String,
@@ -468,6 +541,31 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<PythonBindingTarget>(&json).unwrap(),
             target
+        );
+    }
+
+    #[test]
+    fn receiver_candidates_chain_in_order_and_store_only_what_they_set() {
+        let target = PythonBindingTarget::receiver([
+            (None, "Read.go".to_string()),
+            (Some("a::b".to_string()), "Write.go".to_string()),
+        ])
+        .unwrap();
+        let json = serde_json::to_string(&target).unwrap();
+        assert_eq!(
+            json,
+            r#"{"name":"Read.go","fallback":{"module":"a::b","name":"Write.go","import_sites":[]},"import_sites":[]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<PythonBindingTarget>(&json).unwrap(),
+            target
+        );
+        assert_eq!(PythonBindingTarget::receiver([]), None);
+        let candidates = |count| (0..count).map(|n| (None, format!("A{n}.go")));
+        assert!(PythonBindingTarget::receiver(candidates(MAX_RECEIVER_CANDIDATES)).is_some());
+        assert_eq!(
+            PythonBindingTarget::receiver(candidates(MAX_RECEIVER_CANDIDATES + 1)),
+            None
         );
     }
 
