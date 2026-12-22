@@ -42,36 +42,74 @@ pub struct PythonBindingCapture {
     pub import_sites: Vec<PythonImportSite>,
 }
 
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+/// What a name in source is bound to. Rust and Go rows use only `module`,
+/// `name`, and `fallback`; see [`PythonBindingTarget::receiver`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PythonBindingTarget {
+    #[serde(default, skip_serializing_if = "is_default")]
     pub module: Option<String>,
     pub name: String,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub definition_line: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub wildcard: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub fallback: Option<Box<PythonBindingTarget>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub deleted: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub export_names: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub bound: bool,
     #[serde(default, serialize_with = "import_sites_as_arrays")]
     pub import_sites: Vec<PythonImportSite>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub module_binding: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub event_order: usize,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub captures: Vec<PythonBindingCapture>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub namespace: Option<Vec<(String, PythonBindingTarget)>>,
     /// Set when the name reaches a value built from, or annotated with, a class:
     /// that many trailing segments of `name` are members read off the instance,
     /// and the segments before them name the class.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<usize>,
+}
+
+impl PythonBindingTarget {
+    /// The declared receiver of a Rust or Go method call, as
+    /// `(module, name)` candidates tried in order (the bounds of a type
+    /// parameter give several); `None` without a candidate.
+    ///
+    /// `module` is the import path or qualifier the first segment of `name`
+    /// comes from, `None` when the file itself declares or sees it. `name` is
+    /// a dotted path: `Type` is a type, `callee()` the declared result of a
+    /// call, `callee()[1]` one result of several, and the last segment the
+    /// method. `r, err := chi.Open(); r.Use()` gives
+    /// `(Some("github.com/go-chi/chi/v5"), "Open()[0].Use")`.
+    pub fn receiver<I>(candidates: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = (Option<String>, String)>,
+        I::IntoIter: DoubleEndedIterator,
+    {
+        candidates
+            .into_iter()
+            .rev()
+            .fold(None, |fallback, (module, name)| {
+                Some(Self {
+                    module,
+                    name,
+                    fallback: fallback.map(Box::new),
+                    ..Self::default()
+                })
+            })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -469,6 +507,25 @@ mod tests {
             serde_json::from_str::<PythonBindingTarget>(&json).unwrap(),
             target
         );
+    }
+
+    #[test]
+    fn receiver_candidates_chain_in_order_and_store_only_what_they_set() {
+        let target = PythonBindingTarget::receiver([
+            (None, "Read.go".to_string()),
+            (Some("a::b".to_string()), "Write.go".to_string()),
+        ])
+        .unwrap();
+        let json = serde_json::to_string(&target).unwrap();
+        assert_eq!(
+            json,
+            r#"{"name":"Read.go","fallback":{"module":"a::b","name":"Write.go","import_sites":[]},"import_sites":[]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<PythonBindingTarget>(&json).unwrap(),
+            target
+        );
+        assert_eq!(PythonBindingTarget::receiver([]), None);
     }
 
     #[test]

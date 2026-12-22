@@ -1605,6 +1605,12 @@ pub(crate) fn reference_kind_admits(
             && symbol.kind == SymbolKind::Function
             && symbol.visibility == Some(Visibility::File);
     }
+    if kind == Some(ReferenceKind::ValueUse) {
+        return matches!(
+            symbol.kind,
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Constant
+        );
+    }
     if !caller_file.ends_with(".rs") {
         return true;
     }

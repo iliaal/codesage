@@ -20,6 +20,7 @@ mod lookups;
 pub mod overlay;
 mod overview;
 mod python_bindings;
+pub mod receiver;
 mod rehearsal;
 mod removed_definitions;
 pub mod resolver;

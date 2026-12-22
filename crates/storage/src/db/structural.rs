@@ -622,6 +622,10 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// `python_bindings` holds rows for three languages: every binding a
+    /// Python file resolves by, and for Rust and Go the declared receivers of
+    /// method calls ([`PythonBindingTarget::receiver`]) with the class rows
+    /// those receivers are looked up through.
     pub fn insert_python_bindings(&self, file_id: i64, bindings: &PythonBindings) -> Result<()> {
         let mut stmt = self.conn.prepare_cached(
             "INSERT INTO python_bindings (file_id, kind, to_name, line, col, target)
@@ -667,6 +671,9 @@ impl Database {
         Ok(())
     }
 
+    /// What the source binds `reference` to: any Python row, or the declared
+    /// receiver of a Rust or Go method call. `None` for a Rust or Go row means
+    /// the parser could not type the receiver.
     pub fn python_reference_binding(
         &self,
         reference: &Reference,
@@ -702,6 +709,48 @@ impl Database {
             definition_line,
             0,
         )
+    }
+
+    /// Every `class_member` row of `language`'s files, as
+    /// `(file, "Class.member", line, target)`.
+    pub fn class_member_bindings(
+        &self,
+        language: Language,
+    ) -> Result<Vec<(String, String, u32, PythonBindingTarget)>> {
+        let _snapshot = self.read_snapshot()?;
+        if !self.python_bindings_table_exists()? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT f.path, p.to_name, p.line, p.target FROM python_bindings p
+             JOIN files f ON f.id = p.file_id
+             WHERE f.language = ?1 AND p.kind = 'class_member'
+             ORDER BY f.path, p.line, p.to_name",
+        )?;
+        let rows = stmt
+            .query_map(params![language.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u32>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(file, member, line, json)| {
+                let target = python_sites::decode(&json, |id| self.import_site_list(id))?;
+                Ok((file, member, line, target))
+            })
+            .collect()
+    }
+
+    fn import_site_list(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT sites FROM python_import_sites WHERE id = ?1")?
+            .query_row(params![id], |row| row.get(0))
+            .optional()?)
     }
 
     fn python_binding(
@@ -746,15 +795,7 @@ impl Database {
         python_sites::between_reads();
         let target = json
             .as_deref()
-            .map(|json| {
-                python_sites::decode(json, |id| {
-                    Ok(self
-                        .conn
-                        .prepare_cached("SELECT sites FROM python_import_sites WHERE id = ?1")?
-                        .query_row(params![id], |row| row.get(0))
-                        .optional()?)
-                })
-            })
+            .map(|json| python_sites::decode(json, |id| self.import_site_list(id)))
             .transpose()?;
         if let (Some(key), Some(mut memo)) = (key, self.python_memo()) {
             memo.set_binding(key, &target);

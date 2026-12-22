@@ -1845,7 +1845,7 @@ pub(crate) fn needs_reference_resolution(row: &Reference) -> bool {
         || crate::go_modules::selector_call(row)
         || matches!(
             row.kind,
-            ReferenceKind::Instantiation | ReferenceKind::FunctionValue
+            ReferenceKind::Instantiation | ReferenceKind::FunctionValue | ReferenceKind::ValueUse
         )
         || (row.from_file.ends_with(".rs")
             && matches!(row.kind, ReferenceKind::Call | ReferenceKind::MacroCall))

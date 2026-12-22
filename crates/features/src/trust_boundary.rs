@@ -17,8 +17,8 @@ use crate::trust_boundary_rules::{TrustBoundaryRule, rule_matches, rules_for};
 /// Derive the set of trust boundaries crossed by a file from its parsed
 /// references. Sorted, deduped, language-aware (C++ inherits C rules).
 ///
-/// Uses `Import`, `Include`, `Call`, `MacroCall`, non-Python `TypeHint`, and Python
-/// `ImportBinding` references. Excludes inheritance and trait uses to avoid treating ordinary
+/// Uses `Import`, `Include`, `Call`, `MacroCall`, and Python `ImportBinding` references,
+/// and `TypeHint` references outside Python, Go, and Rust paths. Excludes inheritance and trait uses to avoid treating ordinary
 /// traits such as Rust's `Debug` as boundary signals.
 pub fn derive_from_refs(refs: &[Reference], language: Language) -> Vec<TrustBoundary> {
     let tables = rules_for(language);
@@ -31,7 +31,10 @@ pub fn derive_from_refs(refs: &[Reference], language: Language) -> Vec<TrustBoun
             (Language::Python, ReferenceKind::ImportBinding) => true,
             // The import that binds the class already names its module; the bare
             // class name could only match a module rule by coincidence.
-            (Language::Python, ReferenceKind::TypeHint) => false,
+            (Language::Python | Language::Go, ReferenceKind::TypeHint) => false,
+            // A Rust type use is recorded by path where an import supplied it;
+            // the type of an impl block is always a bare name.
+            (Language::Rust, ReferenceKind::TypeHint) => !r.to_name.contains("::"),
             (_, kind) => ref_kind_signals_boundary(kind),
         };
         if !signals {
@@ -285,6 +288,20 @@ mod tests {
             ..imp("socket")
         };
         assert_eq!(derive_from_refs(&[reference], Language::Python), []);
+    }
+
+    #[test]
+    fn go_and_rust_type_and_value_uses_add_no_boundary_signals() {
+        for (language, name) in [
+            (Language::Go, "net/http"),
+            (Language::Rust, "std::net::TcpStream"),
+        ] {
+            assert_ne!(derive_from_refs(&[imp(name)], language), [], "{name}");
+            for kind in [ReferenceKind::TypeHint, ReferenceKind::ValueUse] {
+                let reference = Reference { kind, ..imp(name) };
+                assert_eq!(derive_from_refs(&[reference], language), [], "{name}");
+            }
+        }
     }
 
     #[test]
