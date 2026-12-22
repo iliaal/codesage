@@ -36,6 +36,9 @@ pub struct OverlayReport {
     pub reason: Option<String>,
     pub checked_all: bool,
     pub elapsed_ms: u64,
+    /// The preparation limit stopped the overlay, so the same call can succeed.
+    #[serde(skip)]
+    pub timed_out: bool,
 }
 
 struct CachedParse {
@@ -50,6 +53,9 @@ pub struct WorkingTreeOverlayCache {
     root: PathBuf,
     generation: Option<u64>,
     entries: HashMap<String, Arc<CachedParse>>,
+    /// Stops the preparation as its deadline would after this many parses.
+    #[cfg(test)]
+    stop_after_parses: Option<usize>,
 }
 
 impl WorkingTreeOverlayCache {
@@ -114,12 +120,14 @@ impl WorkingTreeOverlayCache {
             reason: None,
             checked_all: false,
             elapsed_ms: 0,
+            timed_out: false,
         };
         let result = {
             let _scope = control.enter();
             self.prepare(root, db, &mut report, excludes)
         };
         if let Err(error) = result {
+            report.timed_out = control.reason() == Some(StopReason::DeadlineExceeded);
             report.reason = Some(format!("{error:#}"));
         }
         report.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
@@ -312,12 +320,31 @@ impl WorkingTreeOverlayCache {
             })
             .collect::<Result<_>>()?;
         let java_context = JavaTypeContext::from_sources(&java_sources)?;
+        // Keep each parse at once: a preparation that runs out of time then
+        // continues in the next request instead of starting over.
+        let current: HashSet<_> = sources
+            .iter()
+            .map(|(file, _, _)| file.path.clone())
+            .collect();
+        self.entries.retain(|path, _| current.contains(path));
         let mut entries = HashMap::new();
+        #[cfg(test)]
+        let mut parses = 0;
         for (file, source, cached) in sources {
             codesage_protocol::work::checkpoint()?;
             let entry = match cached {
                 Some(entry) => entry,
                 None => {
+                    #[cfg(test)]
+                    {
+                        if self.stop_after_parses == Some(parses) {
+                            codesage_protocol::work::current()
+                                .context("preparation has no work control")?
+                                .cancel(StopReason::DeadlineExceeded);
+                            codesage_protocol::work::checkpoint()?;
+                        }
+                        parses += 1;
+                    }
                     let source = source.context("overlay source snapshot is missing")?;
                     Arc::new(CachedParse {
                         parsed: parse_source(&file, &source, &java_context)?,
@@ -327,6 +354,7 @@ impl WorkingTreeOverlayCache {
                     })
                 }
             };
+            self.entries.insert(file.path.clone(), entry.clone());
             entries.insert(file.path.clone(), entry);
         }
         codesage_protocol::work::checkpoint()?;
@@ -390,6 +418,36 @@ mod tests {
         assert_eq!(stats.files_indexed, files.len());
         drop(db);
         (root, path)
+    }
+
+    #[test]
+    fn a_preparation_cut_short_continues_in_the_next_request() {
+        let files = ["a.py", "b.py", "c.py"];
+        let (root, path) = indexed(&files.map(|file| (file, "def old():\n    pass\n")));
+        for file in files {
+            std::fs::write(root.path().join(file), "def new():\n    pass\n").unwrap();
+        }
+        let mut cache = WorkingTreeOverlayCache {
+            stop_after_parses: Some(2),
+            ..Default::default()
+        };
+        let request = |cache: &mut WorkingTreeOverlayCache| {
+            let db = Database::open_read_only(&path).unwrap();
+            cache.apply_with_budget(root.path(), &db, Some(1), Duration::from_secs(60))
+        };
+        let first = request(&mut cache);
+        assert_eq!(first.state, OverlayState::Dirty, "{first:?}");
+        assert!(first.timed_out, "{first:?}");
+        let kept: Vec<_> = cache.entries.values().cloned().collect();
+        assert_eq!(kept.len(), 2);
+
+        // One parse is left, so the same allowance now finishes.
+        let second = request(&mut cache);
+        assert_eq!(second.state, OverlayState::Overlay, "{second:?}");
+        assert_eq!(cache.entries.len(), 3);
+        for entry in kept {
+            assert!(cache.entries.values().any(|now| Arc::ptr_eq(now, &entry)));
+        }
     }
 
     #[test]

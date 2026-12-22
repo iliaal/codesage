@@ -47,14 +47,48 @@ fn fixture_in(prefix: &str) -> tempfile::TempDir {
     dir
 }
 
-fn run(root: &Path, state: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_codesage"))
+fn command(root: &Path, state: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codesage"));
+    command
         .current_dir(root)
         .env("CODESAGE_DAEMON_RUNTIME_DIR", state)
         .env("XDG_STATE_HOME", state)
-        .args(args)
+        .args(args);
+    command
+}
+
+fn run(root: &Path, state: &Path, args: &[&str]) -> std::process::Output {
+    command(root, state, args).output().unwrap()
+}
+
+/// Every short answer limit of the binary has already passed when it starts.
+fn run_out_of_time(root: &Path, state: &Path, args: &[&str]) -> std::process::Output {
+    command(root, state, args)
+        .env("CODESAGE_TEST_ANSWER_BUDGET_FACTOR", "0")
         .output()
         .unwrap()
+}
+
+#[test]
+fn brief_says_when_time_ran_out_and_still_serves_the_overlap_on_the_next_edit() {
+    let root = fixture();
+    let state = tempfile::tempdir().unwrap();
+    let line = "branch overlap: not checked, time limit reached\n";
+    let plain = run_out_of_time(root.path(), state.path(), &["brief", "shared.rs"]);
+    assert!(plain.status.success(), "{plain:?}");
+    assert_eq!(String::from_utf8_lossy(&plain.stdout), line);
+
+    let session = ["brief", "shared.rs", "--session", "time-test"];
+    let first = run_out_of_time(root.path(), state.path(), &session);
+    assert_eq!(String::from_utf8_lossy(&first.stdout), line);
+    let again = run_out_of_time(root.path(), state.path(), &session);
+    assert!(again.status.success());
+    assert!(again.stdout.is_empty(), "{again:?}");
+    let checked = run(root.path(), state.path(), &session);
+    assert!(
+        String::from_utf8_lossy(&checked.stdout).contains("branch overlap: \"refs/heads/sibling\""),
+        "{checked:?}"
+    );
 }
 
 #[test]

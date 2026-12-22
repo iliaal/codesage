@@ -2814,6 +2814,9 @@ pub struct BranchOverlapReport {
     pub branches: Vec<BranchOverlap>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub note: Option<String>,
+    /// The time limit stopped the scan; `note` says so in the serialized form.
+    #[serde(skip)]
+    pub timed_out: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

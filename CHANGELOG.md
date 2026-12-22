@@ -4,6 +4,8 @@
 
 - `impact` and `tests-for` run faster on Python projects. On Django, `impact --depth 2` fell from 29,870 to 1,466 ms for `functional.py` and from 10,805 to 1,491 ms for `http/request.py`, with identical results. `tests-for functional.py` fell from 28,594 to 1,410 ms and lists 84 instead of 75 test files, because the search gets further before it stops. All times are medians of five runs.
 - `search` scales the embedding and reranker scores to the same range before blending them. On 752 queries over 16 public repositories, MRR rose from 0.712 to 0.730 with recall@10 unchanged (0.870 and 0.869). Displayed scores, `confidence`, `margin_pct`, and `cliff_at` shift, and `CODESAGE_ADAPTIVE_RERANK` no longer has any effect. No reindexing is needed.
+- MCP tools that cannot find a target say when edited files could not be read in time and only the saved index was searched, and offer a remedy: the same call again, or `codesage index`. A repeated call continues where the last one stopped instead of starting over.
+- `codesage brief` prints `branch overlap: not checked, time limit reached` instead of nothing when its branch check runs out of time.
 
 ### Fixed
 

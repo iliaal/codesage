@@ -909,16 +909,29 @@ pub(crate) fn cmd_brief(file: &str, json: bool, session: Option<&str>) -> Result
     brief.empty &= overlap.branches.is_empty();
     brief.branch_overlap = Some(overlap);
 
-    let rendered = render_brief(&brief);
+    let mut rendered = render_brief(&brief);
+    let mut unfinished = render_unfinished_overlap(&brief);
 
     if let Some(session) = session {
         // Session gating applies to both formats; hash rendered text so format changes
         // cannot re-arm an already served payload.
         let dir = crate::daemon::default_runtime_dir();
-        let decision = crate::brief_gate::evaluate(&dir, session, rel, &rendered);
+        let mut decision = crate::brief_gate::evaluate(&dir, session, rel, &rendered);
+        // Gate the unfinished check under a key of its own. Served as part of the
+        // brief it would start the path cooldown and hold back a real overlap.
+        let unfinished_key = format!("{rel}\0unfinished-branch-overlap");
+        let unfinished_decision =
+            crate::brief_gate::evaluate(&dir, session, &unfinished_key, &unfinished);
+        if unfinished_decision != crate::brief_gate::Decision::Served {
+            unfinished.clear();
+        } else if decision != crate::brief_gate::Decision::Served {
+            decision = unfinished_decision;
+            rendered.clear();
+        }
         // Log suppressed fires before returning; keep the ledger outside volatile runtime storage.
         let ledger = crate::brief_gate::ledger_dir(&dir);
-        crate::brief_gate::log_fire(&ledger, session, &root, rel, decision, &rendered);
+        let payload = format!("{rendered}{unfinished}");
+        crate::brief_gate::log_fire(&ledger, session, &root, rel, decision, &payload);
         if decision != crate::brief_gate::Decision::Served {
             return Ok(());
         }
@@ -932,7 +945,7 @@ pub(crate) fn cmd_brief(file: &str, json: bool, session: Option<&str>) -> Result
         return Ok(());
     }
 
-    print!("{rendered}");
+    print!("{rendered}{unfinished}");
     Ok(())
 }
 
@@ -981,9 +994,48 @@ fn render_brief(brief: &codesage_protocol::EditBrief) -> String {
     out
 }
 
+/// Without a match, a check stopped by its time limit would read as "no overlap".
+fn render_unfinished_overlap(brief: &codesage_protocol::EditBrief) -> String {
+    let Some(overlap) = brief
+        .branch_overlap
+        .as_ref()
+        .filter(|overlap| overlap.timed_out && overlap.branches.is_empty())
+    else {
+        return String::new();
+    };
+    match (overlap.scanned_refs, overlap.total_refs) {
+        (scanned, Some(total)) if scanned > 0 => format!(
+            "branch overlap: {scanned} of {total} refs checked without a match, time limit reached\n"
+        ),
+        _ => "branch overlap: not checked, time limit reached\n".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_overlap_check_cut_short_says_how_far_it_got() {
+        let brief = |scanned_refs, timed_out| codesage_protocol::EditBrief {
+            branch_overlap: Some(codesage_protocol::BranchOverlapReport {
+                scanned_refs,
+                total_refs: Some(40),
+                timed_out,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(render_unfinished_overlap(&brief(40, false)), "");
+        assert_eq!(
+            render_unfinished_overlap(&brief(0, true)),
+            "branch overlap: not checked, time limit reached\n"
+        );
+        assert_eq!(
+            render_unfinished_overlap(&brief(12, true)),
+            "branch overlap: 12 of 40 refs checked without a match, time limit reached\n"
+        );
+    }
 
     fn paths_owned(paths: &[&str]) -> Vec<String> {
         paths.iter().map(|s| s.to_string()).collect()

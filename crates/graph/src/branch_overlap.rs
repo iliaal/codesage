@@ -24,6 +24,7 @@ pub fn branch_overlap(root: &Path, files: &[String], budget: Duration) -> Branch
     let mut report = BranchOverlapReport::default();
     let deadline = Instant::now() + budget;
     if let Err(error) = scan(root, files, deadline, &mut report) {
+        report.timed_out = Instant::now() >= deadline;
         report.note = Some(format!("Branch overlap incomplete: {error:#}"));
     }
     report
@@ -712,11 +713,13 @@ mod tests {
         assert_eq!(report.scanned_refs, 50);
         assert_eq!(report.total_refs, Some(62));
         assert!(!report.complete);
+        assert!(!report.timed_out);
         assert!(report.note.unwrap().contains("newest 50"));
         let expired = branch_overlap(dir.path(), &["shared.rs".into()], Duration::ZERO);
         assert_eq!(expired.scanned_refs, 0);
         assert_eq!(expired.total_refs, None);
         assert!(!expired.complete);
+        assert!(expired.timed_out);
         assert!(expired.note.unwrap().contains("budget exhausted"));
     }
 
