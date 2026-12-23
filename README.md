@@ -536,7 +536,8 @@ name = "my-project"
 [embedding]
 model = "IA0x00/codesage-embed-jina-v2-12l"
 device = "gpu"                                        # "cpu", "gpu", or "coreml" (macOS)
-reranker = "IA0x00/codesage-reranker-minilm-l6-header" # optional, remove to disable
+reranker = "IA0x00/codesage-reranker-modernbert-l22-header" # optional, remove to disable; needs device = "gpu"
+# reranker = "IA0x00/codesage-reranker-minilm-l6-header"   # for "cpu" and "coreml"
 # batch_size = 64                                    # optional; defaults to 64, or 10 on Apple
 
 [index]

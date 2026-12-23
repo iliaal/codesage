@@ -3,11 +3,11 @@ use ort::session::Session;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokenizers::Tokenizer;
 
-use crate::model::load_onnx_session;
+use crate::model::{load_onnx_session, max_seq_length};
 
 const RERANK_BATCH: usize = 32;
-/// The cross-encoder's position-embedding table length; independent of the
-/// embedder's sequence cap, which may exceed it.
+/// Upper bound of a pin's token cap: the MiniLM cross-encoders have position
+/// embeddings for this many tokens.
 const RERANK_MAX_SEQ_LENGTH: usize = 512;
 
 pub struct Reranker {
@@ -23,7 +23,7 @@ impl Reranker {
         let (session, mut tokenizer, has_token_type_ids) = load_onnx_session(model, device)?;
         tokenizer
             .with_truncation(Some(tokenizers::TruncationParams {
-                max_length: RERANK_MAX_SEQ_LENGTH,
+                max_length: max_seq_length(model).min(RERANK_MAX_SEQ_LENGTH),
                 ..Default::default()
             }))
             .map_err(|e| anyhow::anyhow!("{e}"))?;

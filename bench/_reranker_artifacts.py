@@ -19,7 +19,8 @@ def model_pins(source: str) -> list[dict]:
         r'repo:\s*"(?P<repo>[^"\n]+)",\s*'
         r'revision:\s*(?P<revision>"[0-9a-f]{40}"|[A-Z][A-Z0-9_]*),\s*'
         r'tokenizer_sha256:\s*"(?P<tokenizer>[0-9a-f]{64})",\s*'
-        r'onnx_sha256:\s*"(?P<onnx>[0-9a-f]{64})",\s*'
+        # Sources before 0.63 hold the bare string.
+        r'onnx_sha256:\s*(?:None|(?:Some\(\s*)?"(?P<onnx>[0-9a-f]{64})"(?:,?\s*\))?),\s*'
         r'onnx_data_sha256:\s*(?:None|Some\("(?P<sidecar>[0-9a-f]{64})"\)),\s*'
         r'cuda_onnx:\s*(?:None|Some\(GraphPin\s*\{\s*'
         r'file:\s*"(?P<cuda_file>[^"\n]+)",\s*'
@@ -80,6 +81,8 @@ def cached_reranker_artifacts(project: Path, pin_source: Path | None = None) -> 
     graph, graph_hash = "onnx/model.onnx", pin["onnx"]
     if embedding.get("device", "cpu").strip().lower() in ("gpu", "cuda") and pin["cuda_file"]:
         graph, graph_hash = pin["cuda_file"], pin["cuda_hash"]
+    if not graph_hash:
+        raise InvalidRun(f"{model} has a CUDA graph only; the project needs device = \"gpu\"")
     artifacts = [("tokenizer.json", pin["tokenizer"]), (graph, graph_hash)]
     if pin["sidecar"]:
         artifacts.append(("onnx/model.onnx_data", pin["sidecar"]))

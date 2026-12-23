@@ -300,16 +300,17 @@ fn check_cuda(project: Option<&Path>) -> Check {
 
 fn check_models(project: Option<&Path>) -> Check {
     let cache = hf_cache_dir();
-    let (embed_model, rerank_model): (String, Option<String>) = project
+    let (embed_model, rerank_model, device): (String, Option<String>, String) = project
         .and_then(|root| {
             let c = load_project_config(root).ok()?;
             let e = c.embedding.unwrap_or_default();
-            Some((e.model, e.reranker))
+            Some((e.model, e.reranker, e.device))
         })
         .unwrap_or_else(|| {
             (
                 "sentence-transformers/all-MiniLM-L6-v2".to_string(),
                 Some(codesage_embed::model::CODESAGE_RERANKER_HEADER_MODEL.to_string()),
+                "cpu".to_string(),
             )
         });
 
@@ -337,6 +338,12 @@ fn check_models(project: Option<&Path>) -> Check {
                 codesage_embed::model::user_allowlist_display()
             ),
         );
+    }
+
+    if let Some(m) = &rerank_model
+        && let Err(error) = codesage_embed::model::validate_model_device(m, &device)
+    {
+        return Check::new("models", Status::Fail, format!("{error:#}"));
     }
 
     let embed_present = model_in_cache(&cache, &embed_model);

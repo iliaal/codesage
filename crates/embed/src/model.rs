@@ -2175,6 +2175,21 @@ pub fn ort_environment() -> Result<Environment> {
 /// Distilled MiniLM-L6 code reranker trained on `# <file_path>` and symbol headers.
 pub const CODESAGE_RERANKER_HEADER_MODEL: &str = "IA0x00/codesage-reranker-minilm-l6-header";
 
+/// 22-layer ModernBERT code reranker trained on the same headers. Its repository
+/// has a CUDA graph only.
+pub const CODESAGE_RERANKER_MODERNBERT_MODEL: &str =
+    "IA0x00/codesage-reranker-modernbert-l22-header";
+
+/// The reranker `codesage init` configures: a build without CUDA cannot run the
+/// ModernBERT graph.
+pub const fn default_reranker() -> &'static str {
+    if cfg!(feature = "cuda") {
+        CODESAGE_RERANKER_MODERNBERT_MODEL
+    } else {
+        CODESAGE_RERANKER_HEADER_MODEL
+    }
+}
+
 /// Distilled 12-layer JinaBERT (ALiBi) code embedder trained with Qwen3 teachers.
 pub const CODESAGE_EMBED_JINA_V2_12L_MODEL: &str = "IA0x00/codesage-embed-jina-v2-12l";
 
@@ -2186,6 +2201,7 @@ const ALLOWED_MODELS: &[&str] = &[
     "sentence-transformers/all-MiniLM-L6-v2",
     "cross-encoder/ms-marco-MiniLM-L6-v2",
     "IA0x00/codesage-reranker-minilm-l6-header",
+    "IA0x00/codesage-reranker-modernbert-l22-header",
     "jinaai/jina-embeddings-v2-base-code",
     "IA0x00/codesage-embed-jina-v2-12l",
 ];
@@ -2194,7 +2210,7 @@ const ALLOWED_MODELS: &[&str] = &[
 /// headers prepended to reranker inputs and expects header formatting plus
 /// fused-query reranking by default unless overridden via environment variables.
 pub fn reranker_prefers_code_defaults(model: &str) -> bool {
-    model == CODESAGE_RERANKER_HEADER_MODEL
+    model == CODESAGE_RERANKER_HEADER_MODEL || model == CODESAGE_RERANKER_MODERNBERT_MODEL
 }
 
 struct ModelPin {
@@ -2205,7 +2221,9 @@ struct ModelPin {
     repo: &'static str,
     revision: &'static str,
     tokenizer_sha256: &'static str,
-    onnx_sha256: &'static str,
+    /// `onnx/model.onnx`, which runs on every device. `None` for a repository
+    /// with a CUDA graph only.
+    onnx_sha256: Option<&'static str>,
     /// Required when this revision uses external weights. `None` forbids an
     /// on-disk sidecar: ORT loads adjacent weights independently of our fetches,
     /// so [`refuse_undeclared_sidecar`] must reject unverified leftovers.
@@ -2213,8 +2231,8 @@ struct ModelPin {
     /// Graph at the same revision that replaces `onnx/model.onnx` when the
     /// device selects the CUDA execution provider.
     cuda_onnx: Option<GraphPin>,
-    /// Tokens an embedding input is truncated to; bounded by the model's
-    /// position embeddings.
+    /// Tokens an embedding input or a reranker pair is truncated to; bounded by
+    /// the model's position embeddings.
     max_seq_length: usize,
 }
 
@@ -2243,6 +2261,12 @@ const MS_MARCO_DERIVED_REVISION: &str = "3a8dae18b7a92308d7d63b834f3bfa01bab02d3
 /// scores (`bench/reranker_distill/`).
 const CODESAGE_RERANKER_HEADER_REVISION: &str = "082d5bf9f19f85d182433d94b8cd469a40a12dfb";
 
+/// Commit of the 22-layer code reranker (fused fp16 CUDA graph only,
+/// `scripts/derive-modernbert-reranker-onnx.py`), trained on the same headers
+/// from `Alibaba-NLP/gte-reranker-modernbert-base` with
+/// `Qwen/Qwen3-Reranker-4B` teacher scores.
+const CODESAGE_RERANKER_MODERNBERT_REVISION: &str = "adfa785ffb4df98b3f0b443a94e4d46f23ac07f3";
+
 /// Commit of the distilled 12-layer JinaBERT code embedder (portable fp32
 /// pooled graph plus fused fp16 CUDA graph), trained from
 /// `jinaai/jina-embeddings-v2-base-code` with `Qwen/Qwen3-Embedding-8B` and
@@ -2255,7 +2279,7 @@ const MODEL_PINS: &[ModelPin] = &[
         repo: "IA0x00/all-MiniLM-L6-v2-codesage",
         revision: MINILM_DERIVED_REVISION,
         tokenizer_sha256: "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037",
-        onnx_sha256: "99154eb07d13eb3de6b2132a7f043195f53cc944f957f69710eed3dfcea62858",
+        onnx_sha256: Some("99154eb07d13eb3de6b2132a7f043195f53cc944f957f69710eed3dfcea62858"),
         onnx_data_sha256: None,
         cuda_onnx: Some(GraphPin {
             file: "onnx/model_cuda_fp16.onnx",
@@ -2268,7 +2292,7 @@ const MODEL_PINS: &[ModelPin] = &[
         repo: "IA0x00/ms-marco-MiniLM-L6-v2-codesage",
         revision: MS_MARCO_DERIVED_REVISION,
         tokenizer_sha256: "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
-        onnx_sha256: "5d3e70fd0c9ff14b9b5169a51e957b7a9c74897afd0a35ce4bd318150c1d4d4a",
+        onnx_sha256: Some("5d3e70fd0c9ff14b9b5169a51e957b7a9c74897afd0a35ce4bd318150c1d4d4a"),
         onnx_data_sha256: None,
         cuda_onnx: Some(GraphPin {
             file: "onnx/model_cuda_fp16.onnx",
@@ -2281,7 +2305,7 @@ const MODEL_PINS: &[ModelPin] = &[
         repo: "IA0x00/codesage-reranker-minilm-l6-header",
         revision: CODESAGE_RERANKER_HEADER_REVISION,
         tokenizer_sha256: "91f1def9b9391fdabe028cd3f3fcc4efd34e5d1f08c3bf2de513ebb5911a1854",
-        onnx_sha256: "13b6403998204c2f13fb46355bd9facca2fbb2ca35fd8ce17f746dc341089189",
+        onnx_sha256: Some("13b6403998204c2f13fb46355bd9facca2fbb2ca35fd8ce17f746dc341089189"),
         onnx_data_sha256: None,
         cuda_onnx: Some(GraphPin {
             file: "onnx/model_cuda_fp16.onnx",
@@ -2290,11 +2314,26 @@ const MODEL_PINS: &[ModelPin] = &[
         max_seq_length: MAX_SEQ_LENGTH,
     },
     ModelPin {
+        model: "IA0x00/codesage-reranker-modernbert-l22-header",
+        repo: "IA0x00/codesage-reranker-modernbert-l22-header",
+        revision: CODESAGE_RERANKER_MODERNBERT_REVISION,
+        tokenizer_sha256: "2aea6ff4701d063e7e029b6be695a1659f2caaa2ae4fb0e8b18285818271becd",
+        onnx_sha256: None,
+        onnx_data_sha256: None,
+        cuda_onnx: Some(GraphPin {
+            file: "onnx/model_cuda_fp16.onnx",
+            sha256: "9ecc83873819ce0481ee788def35c63d7817724bf44d86ad32956e92079a2bf0",
+        }),
+        // The graph accepts 512. 384 costs little quality and saves a third of
+        // the time on long chunks.
+        max_seq_length: 384,
+    },
+    ModelPin {
         model: "jinaai/jina-embeddings-v2-base-code",
         repo: "IA0x00/jina-embeddings-v2-base-code-codesage",
         revision: JINA_CODE_DERIVED_REVISION,
         tokenizer_sha256: "b01c78a902aa4facb2f47f95449f48e2f7bbfea5d2472ee2f6ce92323c6f86e5",
-        onnx_sha256: "b38da98ce812d0f2c1057e734c138e058f3c4f0f2c7060855ef02f03bfb6f066",
+        onnx_sha256: Some("b38da98ce812d0f2c1057e734c138e058f3c4f0f2c7060855ef02f03bfb6f066"),
         onnx_data_sha256: None,
         cuda_onnx: Some(GraphPin {
             file: "onnx/model_cuda_fp16.onnx",
@@ -2310,7 +2349,7 @@ const MODEL_PINS: &[ModelPin] = &[
         repo: "IA0x00/codesage-embed-jina-v2-12l",
         revision: CODESAGE_EMBED_JINA_V2_12L_REVISION,
         tokenizer_sha256: "b01c78a902aa4facb2f47f95449f48e2f7bbfea5d2472ee2f6ce92323c6f86e5",
-        onnx_sha256: "1848cc92c9c6391aa91ecc66a3fdd4661ce73305dbc92b50175fb95e6d9c2366",
+        onnx_sha256: Some("1848cc92c9c6391aa91ecc66a3fdd4661ce73305dbc92b50175fb95e6d9c2366"),
         onnx_data_sha256: None,
         cuda_onnx: Some(GraphPin {
             file: "onnx/model_cuda_fp16.onnx",
@@ -2583,11 +2622,37 @@ fn load_repo(model: &str, allow_any: bool) -> &str {
 /// when the device selects CUDA and the pin ships one, `onnx/model.onnx`
 /// otherwise. The fingerprint and the loader both resolve through this, so a
 /// device switch digests the graph that actually runs.
-fn load_graph(model: &str, allow_any: bool, device: &str) -> &'static str {
-    graph_pin(load_pin(model, allow_any), device).map_or(ONNX_ARTIFACT, |graph| graph.file)
+fn load_graph(model: &str, allow_any: bool, device: &str) -> Result<&'static str> {
+    match load_pin(model, allow_any) {
+        Some(pin) => Ok(pinned_graph(model, pin, graph_pin(Some(pin), device))?.0),
+        None => Ok(ONNX_ARTIFACT),
+    }
 }
 
-/// Tokens an embedding input for `model` is truncated to.
+/// File and sha256 of the graph a pinned load opens.
+fn pinned_graph(
+    model: &str,
+    pin: &ModelPin,
+    cuda_graph: Option<&GraphPin>,
+) -> Result<(&'static str, &'static str)> {
+    if let Some(graph) = cuda_graph {
+        return Ok((graph.file, graph.sha256));
+    }
+    let portable = pin.onnx_sha256.with_context(|| {
+        format!(
+            "{model} has a CUDA graph only: set [embedding] device = \"gpu\", or \
+             reranker = \"{CODESAGE_RERANKER_HEADER_MODEL}\" for other devices"
+        )
+    })?;
+    Ok((ONNX_ARTIFACT, portable))
+}
+
+/// Refuse a model that has no graph for `device`, without touching the network.
+pub fn validate_model_device(model: &str, device: &str) -> Result<()> {
+    load_graph(model, allow_any_model_from_env(), device).map(drop)
+}
+
+/// Tokens an input for `model` is truncated to.
 pub fn max_seq_length(model: &str) -> usize {
     load_pin(model, allow_any_model_from_env()).map_or(MAX_SEQ_LENGTH, |pin| pin.max_seq_length)
 }
@@ -2631,7 +2696,7 @@ pub fn pinned_model_artifact_digest(model: &str, device: &str) -> Result<Option<
     let Some(pin) = load_pin(model, allow_any) else {
         return Ok(None);
     };
-    let graph_sha = graph_pin(Some(pin), device).map_or(pin.onnx_sha256, |g| g.sha256);
+    let (_, graph_sha) = pinned_graph(model, pin, graph_pin(Some(pin), device))?;
     let ort_runtime = ort_runtime_dylib()?;
     let ort_sha = ort_runtime
         .as_deref()
@@ -2662,7 +2727,7 @@ pub fn resolve_model_artifacts(model: &str, device: &str) -> Result<ModelArtifac
     resolve_model_artifacts_at(
         load_repo(model, allow_any),
         load_revision(model, allow_any),
-        load_graph(model, allow_any, device),
+        load_graph(model, allow_any, device)?,
         sidecar_expectation(model, allow_any),
     )
 }
@@ -2681,7 +2746,7 @@ pub fn cached_model_artifacts(model: &str, device: &str) -> Option<ModelArtifact
         &hub_root,
         load_repo(model, allow_any),
         load_revision(model, allow_any),
-        load_graph(model, allow_any, device),
+        load_graph(model, allow_any, device).ok()?,
         sidecar_expectation(model, allow_any),
         ort_runtime,
     )
@@ -3795,8 +3860,7 @@ fn verify_pin_matches_fresh_digests(
         pin.tokenizer_sha256,
         digests.tokenizer
     );
-    let (graph_file, expected_graph_sha) =
-        graph_pin.map_or((ONNX_ARTIFACT, pin.onnx_sha256), |g| (g.file, g.sha256));
+    let (graph_file, expected_graph_sha) = pinned_graph(model, pin, graph_pin)?;
     ensure!(
         digests.onnx == expected_graph_sha,
         "pinned model artifact hash mismatch for {model:?} {graph_file}: \
@@ -4601,8 +4665,7 @@ fn load_and_verify_session_snapshot(
         }
     }
 
-    let (graph_file, expected_graph_sha) =
-        graph_pin.map_or((ONNX_ARTIFACT, pin.onnx_sha256), |g| (g.file, g.sha256));
+    let (graph_file, expected_graph_sha) = pinned_graph(model, pin, graph_pin)?;
     let mut onnx_bytes: Option<Vec<u8>> = None;
     let mut onnx_sha: Option<String> = None;
     let mut onnx_meta: Option<(PathBuf, std::fs::Metadata)> = None;
@@ -4944,7 +5007,7 @@ where
     let artifacts = resolve_artifacts(ArtifactResolution {
         repo: load_repo(model, allow_any),
         revision: pin.map(|pin| pin.revision),
-        graph: load_graph(model, allow_any, device),
+        graph: load_graph(model, allow_any, device)?,
         expectation: sidecar_expectation(model, allow_any),
     })?;
     let (
@@ -5086,7 +5149,7 @@ where
                 let portable_artifacts = resolve_artifacts(ArtifactResolution {
                     repo: load_repo(model, allow_any),
                     revision: pin.map(|pin| pin.revision),
-                    graph: ONNX_ARTIFACT,
+                    graph: load_graph(model, allow_any, "cpu")?,
                     expectation: sidecar_expectation(model, allow_any),
                 })?;
                 let (
@@ -6554,20 +6617,20 @@ pub(crate) mod tests {
         ] {
             for device in ["gpu", "cuda", "GPU"] {
                 assert_eq!(
-                    load_graph(model, false, device),
+                    load_graph(model, false, device).unwrap(),
                     "onnx/model_cuda_fp16.onnx",
                     "{model} on {device}"
                 );
             }
             for device in ["cpu", "coreml"] {
                 assert_eq!(
-                    load_graph(model, false, device),
+                    load_graph(model, false, device).unwrap(),
                     ONNX_ARTIFACT,
                     "{model} on {device}"
                 );
             }
             assert_eq!(
-                load_graph(model, true, "gpu"),
+                load_graph(model, true, "gpu").unwrap(),
                 ONNX_ARTIFACT,
                 "the unpinned bypass knows no derived graphs ({model})"
             );
@@ -6575,10 +6638,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn code_reranker_defaults_apply_only_to_header_trained_model() {
-        assert!(reranker_prefers_code_defaults(
-            "IA0x00/codesage-reranker-minilm-l6-header"
-        ));
+    fn a_model_without_a_portable_graph_loads_on_cuda_only() {
+        let model = CODESAGE_RERANKER_MODERNBERT_MODEL;
+        for device in ["gpu", "cuda"] {
+            assert_eq!(
+                load_graph(model, false, device).unwrap(),
+                "onnx/model_cuda_fp16.onnx"
+            );
+        }
+        for device in ["cpu", "coreml"] {
+            for error in [
+                validate_model_device(model, device).unwrap_err(),
+                pinned_model_artifact_digest(model, device).unwrap_err(),
+                resolve_model_artifacts(model, device).unwrap_err(),
+            ] {
+                let error = error.to_string();
+                assert!(error.contains("CUDA graph only"), "{device}: {error}");
+                assert!(error.contains(CODESAGE_RERANKER_HEADER_MODEL), "{error}");
+            }
+            validate_model_device(CODESAGE_RERANKER_HEADER_MODEL, device).unwrap();
+        }
+    }
+
+    #[test]
+    fn code_reranker_defaults_apply_only_to_header_trained_models() {
+        for model in [
+            "IA0x00/codesage-reranker-minilm-l6-header",
+            "IA0x00/codesage-reranker-modernbert-l22-header",
+        ] {
+            assert!(reranker_prefers_code_defaults(model), "{model}");
+        }
         assert!(!reranker_prefers_code_defaults(
             "cross-encoder/ms-marco-MiniLM-L6-v2"
         ));
@@ -6586,7 +6675,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_alibi_jina_raises_the_sequence_cap() {
+    fn sequence_caps_follow_the_pins() {
         let jina_models = [
             "jinaai/jina-embeddings-v2-base-code",
             CODESAGE_EMBED_JINA_V2_12L_MODEL,
@@ -6594,7 +6683,11 @@ pub(crate) mod tests {
         for model in jina_models {
             assert_eq!(max_seq_length(model), 1024, "{model}");
         }
-        for model in ALLOWED_MODELS.iter().filter(|m| !jina_models.contains(m)) {
+        assert_eq!(max_seq_length(CODESAGE_RERANKER_MODERNBERT_MODEL), 384);
+        for model in ALLOWED_MODELS
+            .iter()
+            .filter(|m| !jina_models.contains(m) && **m != CODESAGE_RERANKER_MODERNBERT_MODEL)
+        {
             assert_eq!(max_seq_length(model), MAX_SEQ_LENGTH, "{model}");
         }
         assert_eq!(max_seq_length("test/unpinned"), MAX_SEQ_LENGTH);
@@ -7019,11 +7112,13 @@ pub(crate) mod tests {
                 64,
                 "{model} tokenizer hash should be sha256 hex"
             );
-            assert_eq!(
-                pin.onnx_sha256.len(),
-                64,
-                "{model} ONNX hash should be sha256 hex"
+            assert!(
+                pin.onnx_sha256.is_some() || pin.cuda_onnx.is_some(),
+                "{model} needs a graph"
             );
+            if let Some(sha256) = pin.onnx_sha256 {
+                assert_eq!(sha256.len(), 64, "{model} ONNX hash should be sha256 hex");
+            }
             if let Some(graph) = &pin.cuda_onnx {
                 assert_eq!(
                     graph.sha256.len(),
@@ -7096,7 +7191,7 @@ pub(crate) mod tests {
             repo: "test/pinned",
             revision: "0123456789abcdef0123456789abcdef01234567",
             tokenizer_sha256: tok_sha,
-            onnx_sha256: good_sha,
+            onnx_sha256: Some(good_sha),
             onnx_data_sha256: None,
             cuda_onnx: None,
             max_seq_length: 128,
@@ -8249,7 +8344,7 @@ pub(crate) mod tests {
             repo: "test/pinned-large-model",
             revision: "rev",
             tokenizer_sha256: "",
-            onnx_sha256: "",
+            onnx_sha256: Some(""),
             onnx_data_sha256: Some(
                 "0000000000000000000000000000000000000000000000000000000000000000",
             ),

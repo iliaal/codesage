@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Changed
+
+- `codesage init` configures `IA0x00/codesage-reranker-modernbert-l22-header`, a 22-layer reranker for `device = "gpu"`, in builds with the `cuda` feature. Existing projects keep their reranker; setting `[embedding] reranker` to the new one needs no reindexing.
+- With the new reranker, the right file came first for 68.6% instead of 64.9% of 752 queries over 16 public repositories. Recall@10 rose from 0.869 to 0.887 and MRR from 0.734 to 0.769. The median search on the CodeSage repository took 295 instead of 213 ms on an RTX 4080 Laptop GPU.
+
 ### Fixed
 
 - Concurrent `codesage` commands on one project no longer fail now and then with `failed to open index database: No such file or directory` when another process closes the index and SQLite deletes its `-wal` and `-shm` files.

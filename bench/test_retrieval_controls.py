@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import sqlite3
@@ -231,14 +232,16 @@ class RetrievalControlsTest(unittest.TestCase):
     def test_reranker_pins_parse_canonical_loader_and_refuse_uncertain_syntax(self):
         source = (Path(__file__).resolve().parents[1] / "crates/embed/src/model.rs").read_text()
         pins = reranker_artifacts.model_pins(source)
-        self.assertEqual(len(pins), 5)
+        self.assertEqual(len(pins), 6)
         for model in (
             "cross-encoder/ms-marco-MiniLM-L6-v2",
             "IA0x00/codesage-reranker-minilm-l6-header",
+            "IA0x00/codesage-reranker-modernbert-l22-header",
             "IA0x00/codesage-embed-jina-v2-12l",
         ):
             pin = next(p for p in pins if p["model"] == model)
             self.assertEqual(pin["cuda_file"], "onnx/model_cuda_fp16.onnx")
+            self.assertEqual(pin["onnx"] is None, "modernbert" in model)
         for invalid in (source.replace("const MODEL_PINS:", "const OTHER_PINS:"),
                         source.replace("revision: MS_MARCO_DERIVED_REVISION", "revision: MISSING"),
                         source.replace("cuda_onnx: Some(", "cuda_onnx: new_selector(", 1),
@@ -291,6 +294,19 @@ class RetrievalControlsTest(unittest.TestCase):
                 reranker_artifacts.cached_reranker_artifacts(self.root, source)
             config.write_text('[embedding]\n')
             self.assertEqual(reranker_artifacts.cached_reranker_artifacts(self.root, source), [])
+
+    def test_reranker_without_a_portable_graph_needs_a_cuda_device(self):
+        config, source, snapshot, _ = self.reranker_cache_fixture()
+        text = source.read_text()
+        portable = re.search(r'onnx_sha256: ("[0-9a-f]{64}")', text)
+        source.write_text(text.replace(portable[1], "None"))
+        with patch.dict(os.environ, {"HF_HOME": str(self.root), "CODESAGE_ALLOW_ANY_MODEL": "0"}):
+            config.write_text('[embedding]\nreranker = "test/reranker"\ndevice = "gpu"\n')
+            self.assertEqual(reranker_artifacts.cached_reranker_artifacts(self.root, source),
+                             [snapshot / "tokenizer.json", snapshot / "onnx/model_cuda_fp16.onnx"])
+            config.write_text('[embedding]\nreranker = "test/reranker"\ndevice = "cpu"\n')
+            with self.assertRaisesRegex(controls.InvalidRun, "CUDA graph only"):
+                reranker_artifacts.cached_reranker_artifacts(self.root, source)
 
     def test_reranker_relative_cache_roots_follow_project_child_cwd(self):
         config, source, snapshot, _ = self.reranker_cache_fixture()

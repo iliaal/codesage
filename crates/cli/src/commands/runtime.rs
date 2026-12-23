@@ -253,11 +253,20 @@ pub(crate) fn cmd_init(force: bool) -> Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "project".to_string());
 
+    let reranker = codesage_embed::model::default_reranker();
+    let portable = codesage_embed::model::CODESAGE_RERANKER_HEADER_MODEL;
+    let device_note = if reranker == portable {
+        String::new()
+    } else {
+        format!(
+            "# This reranker needs device = \"gpu\". For other devices use:\n# reranker = \"{portable}\"\n"
+        )
+    };
     std::fs::write(
         project_dir.join("config.toml"),
         format!(
             "[project]\nname = {}\n\n\
-             [embedding]\nmodel = \"{}\"\ndevice = \"gpu\"\nreranker = \"{}\"\n\
+             [embedding]\nmodel = \"{}\"\ndevice = \"gpu\"\nreranker = \"{}\"\n{}\
              # Optional. Defaults to 64 on non-Apple targets and 10 on Apple targets.\n\
              # batch_size = 64\n\n\
              [index]\n\
@@ -268,7 +277,8 @@ pub(crate) fn cmd_init(force: bool) -> Result<()> {
              exclude_patterns = []\n",
             toml_basic_string(&dir_name),
             codesage_embed::model::CODESAGE_EMBED_JINA_V2_12L_MODEL,
-            codesage_embed::model::CODESAGE_RERANKER_HEADER_MODEL,
+            reranker,
+            device_note,
         ),
     )?;
 

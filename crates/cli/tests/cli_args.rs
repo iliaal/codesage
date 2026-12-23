@@ -59,9 +59,14 @@ fn init_writes_default_distilled_models() {
         config.contains("model = \"IA0x00/codesage-embed-jina-v2-12l\""),
         "expected distilled embedder default in config:\n{config}"
     );
-    assert!(
-        config.contains("reranker = \"IA0x00/codesage-reranker-minilm-l6-header\""),
-        "expected distilled header reranker default in config:\n{config}"
+    let config: toml::Value = toml::from_str(&config).unwrap();
+    assert_eq!(
+        config["embedding"]["reranker"].as_str(),
+        Some(if cfg!(feature = "cuda") {
+            "IA0x00/codesage-reranker-modernbert-l22-header"
+        } else {
+            "IA0x00/codesage-reranker-minilm-l6-header"
+        })
     );
 }
 
