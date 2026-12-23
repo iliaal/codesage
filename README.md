@@ -544,6 +544,8 @@ reranker = "IA0x00/codesage-reranker-modernbert-l22-header" # optional, remove t
 exclude_patterns = []
 ```
 
+To use another embedding model for every new project, write its name into `~/.config/codesage/init-model` (or `$XDG_CONFIG_HOME/codesage/init-model`), for example `IA0x00/codesage-embed-jina-v2-12l`. That model takes about 1.7 times as long to embed a project as the 6-layer default. The two find equally much on public test projects and php-src, but on one PHP application with over 40,000 chunks the 12-layer model found clearly more, so compare both on a large application. Existing projects keep their model.
+
 To change the embedding model of an indexed project, run `codesage index --switch-model MODEL`, for example with `IA0x00/codesage-embed-jina-v2-6l`, the default since 0.64. It embeds the project with the new model and then updates `[embedding] model`; searches use the current model until that is done. `codesage cleanup` drops the old model's vectors afterwards. Changing `reranker` needs no indexing.
 
 Models download from Hugging Face the first time you use them.

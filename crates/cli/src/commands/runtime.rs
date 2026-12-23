@@ -240,6 +240,7 @@ pub(crate) fn cmd_init(force: bool) -> Result<()> {
         Err(err) => return Err(err).with_context(|| format!("stat {}", project_dir.display())),
     }
 
+    let embedder = codesage_embed::model::init_embedder()?;
     std::fs::create_dir_all(&project_dir)?;
     #[cfg(unix)]
     {
@@ -276,7 +277,7 @@ pub(crate) fn cmd_init(force: bool) -> Result<()> {
              # crates/parser/src/discover.rs. Patterns listed here ADD to the defaults.\n\
              exclude_patterns = []\n",
             toml_basic_string(&dir_name),
-            codesage_embed::model::DEFAULT_EMBEDDER,
+            embedder,
             reranker,
             device_note,
         ),

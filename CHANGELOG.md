@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- `codesage init` configures the embedding model named in `~/.config/codesage/init-model`, if that file exists.
+
 ### Changed
 
 - MCP semantic searches of large projects are faster, with the same results: median 251 instead of 374 ms on php-src (41,197 chunks). The daemon keeps the vectors of recently searched projects in memory; `CODESAGE_VECTOR_CACHE_MB` limits them over all projects (default 400, 0 turns it off).

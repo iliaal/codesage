@@ -2196,8 +2196,45 @@ pub const CODESAGE_EMBED_JINA_V2_12L_MODEL: &str = "IA0x00/codesage-embed-jina-v
 /// 6-layer code embedder trained to reproduce the 12-layer one's vectors.
 pub const CODESAGE_EMBED_JINA_V2_6L_MODEL: &str = "IA0x00/codesage-embed-jina-v2-6l";
 
-/// The embedder `codesage init` configures.
+/// The embedder `codesage init` configures unless the user names another; see [`init_embedder`].
 pub const DEFAULT_EMBEDDER: &str = CODESAGE_EMBED_JINA_V2_6L_MODEL;
+
+const INIT_EMBEDDERS: &[&str] = &[
+    CODESAGE_EMBED_JINA_V2_6L_MODEL,
+    CODESAGE_EMBED_JINA_V2_12L_MODEL,
+    "jinaai/jina-embeddings-v2-base-code",
+    "sentence-transformers/all-MiniLM-L6-v2",
+];
+
+/// The embedder for a new project: the one named in the user-owned
+/// `init-model` file beside `allowed-models`, else [`DEFAULT_EMBEDDER`].
+pub fn init_embedder() -> Result<String> {
+    let Some(path) = user_config_path("init-model") else {
+        return Ok(DEFAULT_EMBEDDER.to_string());
+    };
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    };
+    init_embedder_from(&contents)
+        .map(str::to_string)
+        .with_context(|| format!("in {}", path.display()))
+}
+
+fn init_embedder_from(contents: &str) -> Result<&str> {
+    let named = contents
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'));
+    match named {
+        None => Ok(DEFAULT_EMBEDDER),
+        Some(model) if INIT_EMBEDDERS.contains(&model) => Ok(model),
+        Some(model) => anyhow::bail!(
+            "{model:?} is not an embedding model CodeSage can set up; use one of {INIT_EMBEDDERS:?}"
+        ),
+    }
+}
 
 /// Repo-local model names are untrusted: require an allowlisted model and
 /// pinned hashes before native ONNX loading. Bypass requires both env eligibility
@@ -3436,7 +3473,7 @@ impl ModelAuthorization {
 /// in the user-owned allowlist (one path per line; blanks and # comments ignored).
 /// Repo-local opt-in would let a cloned repo authorize its own ONNX graph.
 /// An explicit request scope wins; only standalone callers fall back to cwd.
-/// See [`user_allowlist_path`] for the external configuration location.
+/// See [`user_config_path`] for the external configuration location.
 pub fn allow_any_model_from_env() -> bool {
     ModelAuthorization::current().allow_any
 }
@@ -3473,7 +3510,7 @@ fn project_allow_any_opted_in(root: &Path) -> bool {
     let Ok(canonical) = std::fs::canonicalize(root) else {
         return false;
     };
-    let Some(path) = user_allowlist_path() else {
+    let Some(path) = user_config_path(ALLOWED_MODELS_FILE) else {
         return false;
     };
     let Ok(contents) = std::fs::read_to_string(&path) else {
@@ -3482,32 +3519,31 @@ fn project_allow_any_opted_in(root: &Path) -> bool {
     allow_any_for_project_root(Some(&canonical), true, &contents)
 }
 
-/// The user-owned allowlist file consulted at load time, or `None` when no
-/// config home resolves. `$XDG_CONFIG_HOME/codesage/allowed-models` wins
-/// when set and non-empty, else `$HOME/.config/codesage/allowed-models`.
+const ALLOWED_MODELS_FILE: &str = "allowed-models";
+
+/// A user-owned CodeSage configuration file, or `None` when no config home
+/// resolves. `$XDG_CONFIG_HOME/codesage/<file>` wins when set and non-empty,
+/// else `$HOME/.config/codesage/<file>`.
 /// Read with `var_os` exactly like [`hf_cache_from_env`], so a non-UTF-8
 /// value falls back the same way instead of erroring.
-fn user_allowlist_path() -> Option<PathBuf> {
-    user_allowlist_path_from(
+fn user_config_path(file: &str) -> Option<PathBuf> {
+    user_config_path_from(
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
+        file,
     )
 }
 
-fn user_allowlist_path_from(
+fn user_config_path_from(
     xdg_config_home: Option<&OsStr>,
     home: Option<&OsStr>,
+    file: &str,
 ) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("codesage").join("allowed-models"));
-    }
-    let home = home.filter(|v| !v.is_empty())?;
-    Some(
-        PathBuf::from(home)
-            .join(".config")
-            .join("codesage")
-            .join("allowed-models"),
-    )
+    let config_home = match xdg_config_home.filter(|v| !v.is_empty()) {
+        Some(xdg) => PathBuf::from(xdg),
+        None => PathBuf::from(home.filter(|v| !v.is_empty())?).join(".config"),
+    };
+    Some(config_home.join("codesage").join(file))
 }
 
 /// Pure core: does `contents` (the allowlist file) name `canonical_root`?
@@ -3566,7 +3602,7 @@ pub fn validate_model_allowed(model: &str, allow_any: bool) -> Result<()> {
 /// the resolved allowlist path, or the `~` shorthand when no config home
 /// resolves (e.g. HOME-less environments) so the error still names the file.
 pub fn user_allowlist_display() -> String {
-    user_allowlist_path().map_or_else(
+    user_config_path(ALLOWED_MODELS_FILE).map_or_else(
         || "~/.config/codesage/allowed-models".to_string(),
         |path| path.display().to_string(),
     )
@@ -7870,21 +7906,50 @@ pub(crate) mod tests {
     #[test]
     fn allowlist_path_prefers_xdg_over_home_and_fails_closed() {
         assert_eq!(
-            user_allowlist_path_from(Some(OsStr::new("/xdg")), Some(OsStr::new("/home/u"))),
+            user_config_path_from(
+                Some(OsStr::new("/xdg")),
+                Some(OsStr::new("/home/u")),
+                ALLOWED_MODELS_FILE
+            ),
             Some(PathBuf::from("/xdg/codesage/allowed-models"))
         );
         assert_eq!(
-            user_allowlist_path_from(None, Some(OsStr::new("/home/u"))),
+            user_config_path_from(None, Some(OsStr::new("/home/u")), ALLOWED_MODELS_FILE),
             Some(PathBuf::from("/home/u/.config/codesage/allowed-models"))
         );
         // Empty values are the same as unset (mirrors the HF_HOME/HOME
         // handling): XDG falls back to HOME, and no home fails closed.
         assert_eq!(
-            user_allowlist_path_from(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
+            user_config_path_from(
+                Some(OsStr::new("")),
+                Some(OsStr::new("/home/u")),
+                ALLOWED_MODELS_FILE
+            ),
             Some(PathBuf::from("/home/u/.config/codesage/allowed-models"))
         );
-        assert_eq!(user_allowlist_path_from(None, None), None);
-        assert_eq!(user_allowlist_path_from(None, Some(OsStr::new(""))), None);
+        assert_eq!(user_config_path_from(None, None, ALLOWED_MODELS_FILE), None);
+        assert_eq!(
+            user_config_path_from(None, Some(OsStr::new("")), ALLOWED_MODELS_FILE),
+            None
+        );
+    }
+
+    #[test]
+    fn init_model_file_names_an_embedder_or_leaves_the_default() {
+        for contents in ["", "\n# IA0x00/codesage-embed-jina-v2-12l\n"] {
+            assert_eq!(init_embedder_from(contents).unwrap(), DEFAULT_EMBEDDER);
+        }
+        assert_eq!(
+            init_embedder_from("# big\n  IA0x00/codesage-embed-jina-v2-12l \n").unwrap(),
+            CODESAGE_EMBED_JINA_V2_12L_MODEL
+        );
+        for model in ["cross-encoder/ms-marco-MiniLM-L6-v2", "someone/else"] {
+            let err = init_embedder_from(model).unwrap_err().to_string();
+            assert!(err.contains(model), "{err}");
+        }
+        for model in INIT_EMBEDDERS {
+            assert!(ALLOWED_MODELS.contains(model), "{model}");
+        }
     }
 
     #[test]

@@ -862,7 +862,7 @@ fn describe_old_schema_preserves_database_wal_and_available_facts() {
     drop(
         Database::open_for_model_existing(
             &path,
-            codesage_embed::model::DEFAULT_EMBEDDER,
+            &codesage_embed::model::init_embedder().unwrap(),
             codesage_protocol::DEFAULT_EMBEDDING_DIM,
         )
         .unwrap(),
@@ -1211,7 +1211,7 @@ fn describe_stdio_warm_cache_preserves_missing_partial_and_measured_history() {
     let path = root.path().join(".codesage/index.db");
     let db = Database::open_for_model_existing(
         &path,
-        codesage_embed::model::DEFAULT_EMBEDDER,
+        &codesage_embed::model::init_embedder().unwrap(),
         codesage_protocol::DEFAULT_EMBEDDING_DIM,
     )
     .unwrap();

@@ -1318,7 +1318,7 @@ fn tools_call_search_discloses_lexical_failure_with_and_without_dense_rows() {
     assert!(baseline.get("lexical_fallback_reason").is_none());
     let db = Database::open_for_existing_model(
         &project.path().join(".codesage/index.db"),
-        codesage_embed::model::DEFAULT_EMBEDDER,
+        &codesage_embed::model::init_embedder().unwrap(),
     )
     .unwrap();
     let fts = codesage_storage::schema::fts_table_name(db.chunk_table_name());
@@ -1366,7 +1366,7 @@ fn tools_call_search_discloses_lexical_failure_with_and_without_dense_rows() {
 
     let repaired = Database::open_for_model(
         &project.path().join(".codesage/index.db"),
-        codesage_embed::model::DEFAULT_EMBEDDER,
+        &codesage_embed::model::init_embedder().unwrap(),
         4,
     )
     .unwrap();
@@ -1391,8 +1391,12 @@ fn tools_call_search_keeps_lexical_repair_when_initial_render_truncates_rows() {
     let project = tempfile::tempdir().unwrap();
     onboard_fixture_project(project.path());
     let db_path = project.path().join(".codesage/index.db");
-    let db =
-        Database::open_for_model(&db_path, codesage_embed::model::DEFAULT_EMBEDDER, 4).unwrap();
+    let db = Database::open_for_model(
+        &db_path,
+        &codesage_embed::model::init_embedder().unwrap(),
+        4,
+    )
+    .unwrap();
     let embedding = [0.1_f32, 0.2, 0.3, 0.4];
     let source = "pub fn hello_symbol() {}\n".repeat(100);
     let chunks: Vec<_> = (1..=50)
@@ -1412,8 +1416,11 @@ fn tools_call_search_keeps_lexical_repair_when_initial_render_truncates_rows() {
     let mut arguments = serde_json::json!({"project": project.path(), "query": "use `AbsentNeedle` here", "limit": 50, "detail": "compact", "budget_tokens": 8000});
     let baseline = call_mcp_tool(&mut session, 2, "search", arguments.clone());
     assert_eq!(baseline["results"].as_array().unwrap().len(), 50);
-    let db = Database::open_for_existing_model(&db_path, codesage_embed::model::DEFAULT_EMBEDDER)
-        .unwrap();
+    let db = Database::open_for_existing_model(
+        &db_path,
+        &codesage_embed::model::init_embedder().unwrap(),
+    )
+    .unwrap();
     let fts = codesage_storage::schema::fts_table_name(db.chunk_table_name());
     db.execute_raw_for_tests(&format!("DROP TABLE \"{fts}\""))
         .unwrap();
@@ -1956,15 +1963,18 @@ fn semantic_search_preserves_cached_ranking_until_semantic_index_mutation() {
     onboard_rich_fixture(project.path());
     seed_fixture_chunks(project.path());
     let db_path = project.path().join(".codesage/index.db");
-    let db =
-        Database::open_for_model_existing(&db_path, codesage_embed::model::DEFAULT_EMBEDDER, 4)
-            .unwrap();
+    let db = Database::open_for_model_existing(
+        &db_path,
+        &codesage_embed::model::init_embedder().unwrap(),
+        4,
+    )
+    .unwrap();
     let registration = rusqlite::Connection::open(&db_path).unwrap();
     assert_eq!(
         registration
             .execute(
                 "UPDATE semantic_models SET indexed_at = 1 WHERE model = ?1 AND dim = 4",
-                [codesage_embed::model::DEFAULT_EMBEDDER],
+                [&codesage_embed::model::init_embedder().unwrap()],
             )
             .unwrap(),
         1
@@ -3131,8 +3141,12 @@ fn overview_ranking_executions(stats: &Value) -> u64 {
 /// Whole-file spans ensure every symbol overlaps a seeded chunk.
 fn seed_fixture_chunks(root: &std::path::Path) {
     let db_path = root.join(".codesage").join("index.db");
-    let db =
-        Database::open_for_model(&db_path, codesage_embed::model::DEFAULT_EMBEDDER, 4).unwrap();
+    let db = Database::open_for_model(
+        &db_path,
+        &codesage_embed::model::init_embedder().unwrap(),
+        4,
+    )
+    .unwrap();
     let embedding = [0.1_f32, 0.2, 0.3, 0.4];
     for rel in ["src/lib.rs", "src/helper.rs", "src/util.rs"] {
         let body = std::fs::read_to_string(root.join(rel)).unwrap();
@@ -3227,8 +3241,12 @@ fn onboard_fixture_project(root: &std::path::Path) {
 
 fn seed_search_chunks(root: &std::path::Path) {
     let db_path = root.join(".codesage").join("index.db");
-    let db =
-        Database::open_for_model(&db_path, codesage_embed::model::DEFAULT_EMBEDDER, 4).unwrap();
+    let db = Database::open_for_model(
+        &db_path,
+        &codesage_embed::model::init_embedder().unwrap(),
+        4,
+    )
+    .unwrap();
     let embedding = [0.1_f32, 0.2, 0.3, 0.4];
     db.insert_chunks(
         "src/lib.rs",

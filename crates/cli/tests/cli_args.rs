@@ -42,10 +42,12 @@ fn non_utf8_project_arg_does_not_panic_at_startup() {
 #[test]
 fn init_writes_default_distilled_models() {
     let dir = tempfile::tempdir().unwrap();
+    let config_home = tempfile::tempdir().unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_codesage"))
         .arg("init")
         .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", config_home.path())
         .output()
         .expect("spawn codesage init");
 
@@ -68,6 +70,40 @@ fn init_writes_default_distilled_models() {
             "IA0x00/codesage-reranker-minilm-l6-header"
         })
     );
+}
+
+#[test]
+fn init_uses_the_embedder_named_by_the_user() {
+    let config_home = tempfile::tempdir().unwrap();
+    fs::create_dir(config_home.path().join("codesage")).unwrap();
+    let init = |named: &str| {
+        fs::write(config_home.path().join("codesage/init-model"), named).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_codesage"))
+            .arg("init")
+            .current_dir(project.path())
+            .env("XDG_CONFIG_HOME", config_home.path())
+            .output()
+            .expect("spawn codesage init");
+        (project, out)
+    };
+
+    let (project, out) = init("IA0x00/codesage-embed-jina-v2-12l\n");
+    assert!(out.status.success(), "{out:?}");
+    let config = fs::read_to_string(project.path().join(".codesage/config.toml")).unwrap();
+    assert!(
+        config.contains("model = \"IA0x00/codesage-embed-jina-v2-12l\""),
+        "{config}"
+    );
+
+    let (project, out) = init("someone/else\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        stderr.contains("init-model") && stderr.contains("someone/else"),
+        "{stderr}"
+    );
+    assert!(!project.path().join(".codesage").exists());
 }
 
 #[test]
