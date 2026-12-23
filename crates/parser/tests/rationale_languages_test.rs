@@ -197,6 +197,39 @@ fn go_grouped_constant_keeps_its_internal_comments() {
 }
 
 #[test]
+fn go_grouped_variables_keep_member_and_group_rationale() {
+    for other in ["", "other = 3\n"] {
+        check_rationale(
+            Language::Go,
+            &format!(
+                "package main\nvar before = 0\nvar (\n// WHY: leading owner\nannotated = 1 // NOTE: trailing owner\n{other})\nvar after = 2\n"
+            ),
+        );
+    }
+    let source = "package main\n// WHY: shared declaration\nvar (\n    A, B = 1, 2 // NOTE: B only\n    C = 3\n)\n";
+    let tree = parse_file(source.as_bytes(), Language::Go).unwrap();
+    assert!(!tree.root_node().has_error());
+    let symbols = extract_symbols(&tree, source.as_bytes(), Language::Go, "fixture.go").unwrap();
+    for name in ["A", "B", "C"] {
+        let symbol = symbols.iter().find(|s| s.name == name).unwrap();
+        let entries: Vec<_> = symbol
+            .rationale
+            .iter()
+            .map(|r| (r.kind, r.text.as_str()))
+            .collect();
+        let expected = if name == "B" {
+            vec![
+                (RationaleKind::Why, "shared declaration"),
+                (RationaleKind::Note, "B only"),
+            ]
+        } else {
+            vec![(RationaleKind::Why, "shared declaration")]
+        };
+        assert_eq!(entries, expected, "{name}");
+    }
+}
+
+#[test]
 fn go_grouped_types_keep_their_own_comments() {
     for definition in ["struct {}", "interface {}", "= int"] {
         check_rationale(

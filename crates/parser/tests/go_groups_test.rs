@@ -60,3 +60,45 @@ func (p *Plain) PlainGet() int { return p.Value }
         ]
     );
 }
+
+#[test]
+fn go_grouped_package_variables_have_individual_specs_but_not_locals() {
+    let source = "package main\nvar Before = 0\nvar (\n    First = 1\n    A, B int\n    Last = 3\n)\nvar After = 4\nfunc f() { var (\nLocal = 5\n); _ = Local }\n";
+    let tree = parse_file(source.as_bytes(), Language::Go).unwrap();
+    assert!(!tree.root_node().has_error());
+    let symbols = extract_symbols(&tree, source.as_bytes(), Language::Go, "groups.go").unwrap();
+    let variables: Vec<_> = symbols
+        .iter()
+        .filter(|symbol| symbol.kind == SymbolKind::Constant)
+        .map(|symbol| {
+            (
+                symbol.name.as_str(),
+                symbol.line_start,
+                symbol.col_start,
+                symbol.line_end,
+                symbol.col_end,
+            )
+        })
+        .collect();
+    assert_eq!(
+        variables,
+        [
+            ("Before", 2, 4, 2, 14),
+            ("First", 4, 4, 4, 13),
+            ("A", 5, 4, 5, 12),
+            ("B", 5, 4, 5, 12),
+            ("Last", 6, 4, 6, 12),
+            ("After", 8, 4, 8, 13),
+        ]
+    );
+}
+
+#[test]
+fn go_blank_names_are_no_symbols() {
+    let source = "package main\nvar _ error = nil\nvar (\n    _ error = nil\n    _, Kept = f()\n)\nconst (\n    _ = iota\n    One\n)\n";
+    let tree = parse_file(source.as_bytes(), Language::Go).unwrap();
+    assert!(!tree.root_node().has_error());
+    let symbols = extract_symbols(&tree, source.as_bytes(), Language::Go, "blank.go").unwrap();
+    let names: Vec<_> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+    assert_eq!(names, ["Kept", "One"]);
+}

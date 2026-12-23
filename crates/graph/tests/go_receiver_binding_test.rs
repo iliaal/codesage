@@ -641,3 +641,45 @@ fn go_callers_of_a_common_method_name_are_narrowed_by_imports() {
     // Same-file calls are no dependents.
     assert!(dependents(&db, "sym:p7/p.go#Conn.Close").is_empty());
 }
+
+#[test]
+fn go_grouped_package_variables_bind_bare_and_imported_value_uses() {
+    let (_root, db) = indexed([
+        ("go.mod", "module example.com/app\n"),
+        (
+            "pkg/settings.go",
+            "package settings\nvar (\n    Default = 1\n    Low, High int\n)\nfunc init() { var (\nLocal = 1\n); _ = Local }\n",
+        ),
+        (
+            "pkg/consumer.go",
+            "package settings\nfunc Bounds() int { return Default + Low + High }\n",
+        ),
+        (
+            "app/main.go",
+            "package app\nimport cfg \"example.com/app/pkg\"\nfunc Bounds() int { return cfg.Default + cfg.Low + cfg.High }\n",
+        ),
+        (
+            "decoy/decoy.go",
+            "package settings\nvar Default = 8\nvar Low, High int\n",
+        ),
+    ]);
+    for name in ["Default", "Low", "High"] {
+        let handle = format!("sym:pkg/settings.go#{name}");
+        for caller in ["pkg/consumer.go", "app/main.go"] {
+            assert_eq!(
+                target(&db, caller, name),
+                Some(handle.clone()),
+                "{caller}: {name}"
+            );
+            assert!(
+                dependents(&db, &handle).contains(&caller.to_string()),
+                "{caller}: {name}"
+            );
+            let refs = db
+                .find_references(name, Some(ReferenceKind::ValueUse))
+                .unwrap();
+            assert_eq!(refs.iter().filter(|r| r.from_file == caller).count(), 1);
+        }
+    }
+    assert!(db.find_symbols("Local", None).unwrap().is_empty());
+}

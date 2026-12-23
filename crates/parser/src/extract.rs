@@ -205,7 +205,7 @@ fn go_kind_map(pattern_index: usize) -> Option<SymbolKind> {
         2 => Some(SymbolKind::Struct), // placeholder; refined by refine_go_type_kind
         3 => Some(SymbolKind::Constant), // type alias (type X = Y)
         4 => Some(SymbolKind::Constant), // const
-        5 => Some(SymbolKind::Constant), // package-level var
+        5 | 6 => Some(SymbolKind::Constant), // package-level var (single/grouped)
         _ => None,
     }
 }

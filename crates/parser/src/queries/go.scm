@@ -17,11 +17,21 @@
 ; Pattern 4: Const → Constant
 (const_declaration
   (const_spec
-    name: (identifier) @name) @def)
+    name: (identifier) @name
+    (#not-eq? @name "_")) @def)
 
 ; Pattern 5: Package-level var → Constant
 ; Anchored to source_file so locals inside function bodies are not captured.
 (source_file
   (var_declaration
     (var_spec
-      name: (identifier) @name) @def))
+      name: (identifier) @name
+      (#not-eq? @name "_")) @def))
+
+; Pattern 6: Each variable in a parenthesized package-level var group → Constant
+(source_file
+  (var_declaration
+    (var_spec_list
+      (var_spec
+        name: (identifier) @name
+        (#not-eq? @name "_")) @def)))

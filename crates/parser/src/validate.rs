@@ -41,7 +41,7 @@ const EXPECTED_SYMBOL_PATTERN_COUNTS: &[(Language, usize)] = &[
     (Language::Rust, 10),
     (Language::JavaScript, 12),
     (Language::TypeScript, 15),
-    (Language::Go, 6),
+    (Language::Go, 7),
 ];
 
 const EXPECTED_REF_PATTERN_COUNTS: &[(Language, usize)] = &[
