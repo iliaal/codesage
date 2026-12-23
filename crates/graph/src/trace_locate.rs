@@ -201,29 +201,38 @@ re!(
     r"^\s*(?P<n>\d+):\s+(?:0x[0-9a-fA-F]+ - )?(?P<func>\S.*?)\s*$"
 );
 re!(RUST_AT, r"^\s+at (?P<file>\S+?):(?P<line>\d+)(?::\d+)?\s*$");
-re!(RUST_SEP, r"^thread '.*' panicked at ");
+// Rust 1.91 added the thread id: `thread 'main' (4242) panicked at`.
+re!(RUST_SEP, r"^thread '.*'(?: \(\d+\))? panicked at ");
 re!(
     RUST_PANIC,
     r"panicked at (?P<file>\S+?):(?P<line>\d+)(?::\d+)?:?\s*$"
 );
+// Logback and Log4j append the jar: `(Foo.java:12) ~[app.jar:1.0]`.
 re!(
     JAVA_FRAME,
-    r"^\s*at (?P<func>[^\s(]+)\((?P<file>[^:)]+)(?::(?P<line>\d+))?\)\s*$"
+    r"^\s*at (?P<func>[^\s(]+)\((?P<file>[^:)]+)(?::(?P<line>\d+))?\)(?:\s+~?\[[^\]]*\])?\s*$"
 );
 re!(JAVA_SEP, r"^\s*(?:Caused by|Suppressed):");
 re!(JAVA_SUPPRESSED, r"^\s*Suppressed:");
+// Go prints type arguments as `[...]`, a range-over-func loop body as
+// `f-range1`, and a dot in the last import path element as `%2e`.
 re!(
     GO_FUNC,
-    r"^(?P<func>[A-Za-z_][\w./\-]*?(?:\.\(\*?\w+\))?(?:\.\w+)+)\((?:[^()]|\([^()]*\))*\)\s*$"
+    r"^(?P<func>[A-Za-z_][\w./%\-]*?(?:\.\(\*?\w+(?:\[\.\.\.\])?\))?(?:\.\w+(?:\[\.\.\.\]|-range\d+)*)+)\((?:[^()]|\([^()]*\))*\)\s*$"
 );
+// `GOTRACEBACK=system` adds ` fp=0x… sp=0x… pc=0x…` here and
+// ` gp=0x… m=0 mp=0x…` to the goroutine header.
 re!(
     GO_LOC,
-    r"^\s+(?P<file>\S+\.go):(?P<line>\d+)(?:\s+\+0x[0-9a-fA-F]+)?\s*$"
+    r"^\s+(?P<file>\S.*?\.go):(?P<line>\d+)(?:\s+\+0x[0-9a-fA-F]+)?(?:\s+(?:fp|sp|pc)=0x[0-9a-fA-F]+)*\s*$"
 );
-re!(GO_SEP, r"^goroutine \d+ \[");
+re!(GO_SEP, r"^goroutine \d+ (?:\w+=\w+ )*\[");
+// ES modules print `file://` URLs. Only an absolute path may hold spaces or
+// parentheses (`/srv/app/(shop)/page.js`), so `eval at f (…)` is no path. A
+// function name may hold spaces: `get total`, `Object.run [as go]`.
 re!(
     NODE_FRAME,
-    r"^\s*at (?:async )?(?:new )?(?:(?P<func>[^\s(]+(?: \[as \w+\])?) \()?(?P<file>(?:node:|[A-Za-z]:)?[^\s():]+):(?P<line>\d+):\d+\)?\s*$"
+    r"^\s*at (?:async )?(?:new )?(?:(?P<func>[^\s(][^(]*) \()?(?P<file>(?:node:|[A-Za-z]:)?[^\s():]+|(?:file://)?(?:/?[A-Za-z]:)?[/\\][^:]*):(?P<line>\d+):\d+\)?\s*$"
 );
 // `func` admits C++ `operator delete` / `operator()` / `operator[]`; the
 // repeated paren group swallows a signature `(int, char const*)`, one level
@@ -439,6 +448,31 @@ fn extract_go(lines: &[&str]) -> Vec<RawFrame> {
     out
 }
 
+/// The path in a `file://` URL: query and fragment cut, percent escapes
+/// decoded, no slash ahead of a Windows drive. Anything else is returned as is.
+fn path_of_file_url(file: String) -> String {
+    let Some(url) = file.strip_prefix("file://") else {
+        return file;
+    };
+    let encoded = url.split(['?', '#']).next().unwrap_or(url);
+    let mut bytes = Vec::with_capacity(encoded.len());
+    let mut rest = encoded.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let escaped = tail
+            .get(..2)
+            .filter(|hex| *first == b'%' && hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        bytes.push(escaped.unwrap_or(*first));
+        rest = if escaped.is_some() { &tail[2..] } else { tail };
+    }
+    let path = String::from_utf8_lossy(&bytes);
+    match path.as_bytes() {
+        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => path[1..].to_string(),
+        _ => path.into_owned(),
+    }
+}
+
 fn extract_node(lines: &[&str]) -> Vec<RawFrame> {
     lines
         .iter()
@@ -453,7 +487,7 @@ fn extract_node(lines: &[&str]) -> Vec<RawFrame> {
             Some(RawFrame {
                 raw: l.trim_end().to_string(),
                 function: cap_str(&caps, "func"),
-                file: cap_str(&caps, "file"),
+                file: cap_str(&caps, "file").map(path_of_file_url),
                 line: cap_u32(&caps, "line"),
             })
         })
@@ -652,7 +686,11 @@ fn is_rust_shim(seg: &str) -> bool {
 pub fn name_segments(function: &str) -> Vec<String> {
     let f = function.trim().trim_end_matches("()");
     let f = strip_generic_prefix(f);
-    let normalized = f.replace("->", "::").replace(['\\', '.'], "::");
+    // Go's elided type arguments: `main.(*List[...]).Push`.
+    let normalized = f
+        .replace("[...]", "")
+        .replace("->", "::")
+        .replace(['\\', '.'], "::");
     let mut segs: Vec<String> = normalized
         .split("::")
         .map(|s| {
@@ -1659,6 +1697,132 @@ Caused by: org.postgresql.util.PSQLException: ERROR: duplicate key value
         );
     }
 
+    /// `(stack, function, file, line)` of every frame.
+    fn located(trace: &str) -> Vec<(u32, String, String, u32)> {
+        frames_of(trace)
+            .1
+            .into_iter()
+            .map(|(stack, f)| {
+                (
+                    stack,
+                    f.function.unwrap_or_default(),
+                    f.file.unwrap_or_default(),
+                    f.line.unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    fn row(stack: u32, function: &str, file: &str, line: u32) -> (u32, String, String, u32) {
+        (stack, function.to_string(), file.to_string(), line)
+    }
+
+    #[test]
+    fn node_module_urls_and_paths_with_spaces_or_parentheses_are_frames() {
+        // Frames as Node 22 prints them for ES modules and CommonJS files.
+        let trace = r#"Error: x
+    at file:///srv/web/app/(shop)/my%20dir/deep.mjs:1:55
+    at Array.map (<anonymous>)
+    at deep (file:///srv/web/app/(shop)/my%20dir/deep.mjs:2:37)
+    at async file:///srv/web/esm.mjs:3:7
+    at get total (/srv/web/app/(shop)/my dir/cart.cjs:4:27)
+    at Object.run [as go] (/srv/web/app/(shop)/my dir/cart.cjs:5:73)
+"#;
+        let deep = "/srv/web/app/(shop)/my dir/deep.mjs";
+        let cart = "/srv/web/app/(shop)/my dir/cart.cjs";
+        assert_eq!(
+            located(trace),
+            [
+                row(0, "", deep, 1),
+                row(0, "deep", deep, 2),
+                row(0, "", "/srv/web/esm.mjs", 3),
+                row(0, "get total", cart, 4),
+                row(0, "Object.run [as go]", cart, 5),
+            ]
+        );
+
+        for (printed, file) in [
+            ("file:///C:/web/a.mjs", "C:/web/a.mjs"),
+            ("file:///srv/a.mjs?v=1#x", "/srv/a.mjs"),
+            ("file:///srv/%C3%A9%2525.mjs", "/srv/é%25.mjs"),
+            ("file:///srv/100%.mjs", "/srv/100%.mjs"),
+            ("file:///srv/%zz%+4%4", "/srv/%zz%+4%4"),
+            ("file:///srv/b.mjs#x", "/srv/b.mjs"),
+            ("file:///1%3A/a.mjs", "/1:/a.mjs"),
+            (r"C:\my web\(a)\b.js", r"C:\my web\(a)\b.js"),
+            ("/srv/a%20b.js", "/srv/a%20b.js"),
+        ] {
+            for line in [
+                format!("    at {printed}:7:1"),
+                format!("    at f ({printed}:7:1)"),
+            ] {
+                assert_eq!(located(&line)[0].2, file, "{line}");
+            }
+        }
+        // The innermost location of an `eval` frame is no file.
+        for line in [
+            "    at eval (eval at run (/srv/a.js:1:1), <anonymous>:1:7)",
+            "    at two words.js:1:7",
+        ] {
+            assert!(parse_trace(line).is_none(), "{line}");
+        }
+
+        let db = fixture_db();
+        let path = "app/(shop)/my dir/deep.mjs";
+        let deep = sym("deep", "deep", SymbolKind::Function, path, 1, 3);
+        seed(&db, path, Language::JavaScript, &[deep]);
+        let r = run(&db, trace);
+        assert_eq!((r.parsed, r.with_symbol), (5, 2));
+        assert_eq!(r.frames[0].file.as_deref(), Some(path));
+    }
+
+    #[test]
+    fn go_generic_range_over_func_and_escaped_package_frames_are_kept() {
+        // Frames as Go 1.27 prints them, some with `GOTRACEBACK=system`.
+        let trace = "panic: boom\n\ngoroutine 1 gp=0x16c7e87a1e0 m=0 mp=0x53f560 [running]:\nexample.com/my-app/pkg%2ev3.(*List[...]).Push.func1()\n\t/srv/my app/pkg.v3/p.go:6 +0x25\nexample.com/my-app/pkg%2ev3.Map[...]({0x456057940f0, 0x1, 0x52ca00}, 0x4560580cde8?)\n\t/srv/my app/pkg.v3/p.go:9 +0xbb fp=0x16c7e904dc0 sp=0x16c7e904d90 pc=0x483145\nmain.Each[...]-range1.1-range1()\n\t/srv/my app/main.go:10 +0x4e\nmain.Box[...].Get(0x0?)\n\t/srv/my app/main.go:8\nmain.P.Go-range1(0x412b3d?)\n\t/srv/my app/main.go:12 +0x4e\n\ngoroutine 2 gp=0x16c7e87a780 m=nil [force gc (idle)]:\nruntime.gopark(0x0?)\n\t/usr/local/go/src/runtime/proc.go:474 +0xca fp=0x16c7e8dafa8 sp=0x16c7e8daf88 pc=0x476eaa\n";
+        let (p, main) = ("/srv/my app/pkg.v3/p.go", "/srv/my app/main.go");
+        assert_eq!(
+            located(trace),
+            [
+                row(
+                    0,
+                    "example.com/my-app/pkg%2ev3.(*List[...]).Push.func1",
+                    p,
+                    6
+                ),
+                row(0, "example.com/my-app/pkg%2ev3.Map[...]", p, 9),
+                row(0, "main.Each[...]-range1.1-range1", main, 10),
+                row(0, "main.Box[...].Get", main, 8),
+                row(0, "main.P.Go-range1", main, 12),
+                row(
+                    1,
+                    "runtime.gopark",
+                    "/usr/local/go/src/runtime/proc.go",
+                    474
+                ),
+            ]
+        );
+        assert_eq!(name_segments("main.Map[...]"), ["main", "Map"]);
+        assert_eq!(
+            name_segments("main.(*List[...]).Push"),
+            ["main", "List", "Push"]
+        );
+    }
+
+    #[test]
+    fn java_frames_with_packaging_data_are_kept() {
+        // The suffix as Logback 1.5.12 writes it, without `~` for an exact jar.
+        let trace = "java.lang.RuntimeException: outer\n\tat com.acme.Shop.main(Shop.java:6) [shop.jar!/:1.0]\nCaused by: java.lang.IllegalStateException: x\n\tat com.acme.Shop.place(Shop.java:4) ~[classes/:na]\n\tat com.acme.Shop.run(Native Method) ~[na:na]\n\t... 1 common frames omitted\n";
+        assert_eq!(
+            located(trace),
+            [
+                row(0, "com.acme.Shop.place", "Shop.java", 4),
+                row(0, "com.acme.Shop.run", "", 0),
+                row(1, "com.acme.Shop.main", "Shop.java", 6),
+            ]
+        );
+    }
+
     #[test]
     fn asan_report_splits_access_freed_and_allocated_stacks_in_that_order() {
         let trace = r#"==4242==ERROR: AddressSanitizer: heap-use-after-free on address 0x602000000014
@@ -2573,6 +2737,11 @@ SUMMARY: AddressSanitizer: heap-use-after-free /home/u/proj/src/parse.c:123:12 i
             (0, Some("app::worker::run"))
         );
         assert_eq!((frames[1].0, brief(&frames[1].1).0), (1, Some("app::main")));
+        // Rust 1.91 and later print the thread id.
+        let with_ids = trace
+            .replace("'worker' ", "'worker' (4243) ")
+            .replace("'main' ", "'main' (4242) ");
+        assert_eq!(frames_of(&with_ids), (fmt, frames));
         let db = fixture_db();
         let r = run(&db, trace);
         assert_eq!(r.stacks, 2);
