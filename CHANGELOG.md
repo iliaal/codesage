@@ -1,14 +1,17 @@
 ## [Unreleased]
 
+### Fixed
+
+- `codesage from-trace` keeps Node frames from ES modules (`file://` URLs), from absolute paths with spaces or parentheses such as `app/(shop)/page.js`, and of functions printed with a space, such as `get total`.
+- `codesage from-trace` keeps Go frames of generic code, range-over-func bodies, packages with a dot in their last path element, and paths with spaces. It also reads the frames that `GOTRACEBACK=system` prints.
+- `codesage from-trace` keeps Java frames that Logback or Log4j ends with the jar, such as `(Shop.java:4) ~[shop.jar:1.0]`.
+- `codesage from-trace` reports one stack per panicking thread for Rust 1.91 and later, which print a thread id after the thread name.
+
 ## [0.65.1] - 2026-12-23
 
 ### Fixed
 
 - Search with a code reranker no longer loses every passage found only by meaning when the word search fills the candidate list. On 752 questions over 16 public projects, recall@10 rises from 0.884 to 0.899.
-- `codesage from-trace` keeps Node frames from ES modules (`file://` URLs), from absolute paths with spaces or parentheses such as `app/(shop)/page.js`, and of functions printed with a space, such as `get total`.
-- `codesage from-trace` keeps Go frames of generic code, range-over-func bodies, packages with a dot in their last path element, and paths with spaces. It also reads the frames that `GOTRACEBACK=system` prints.
-- `codesage from-trace` keeps Java frames that Logback or Log4j ends with the jar, such as `(Shop.java:4) ~[shop.jar:1.0]`.
-- `codesage from-trace` reports one stack per panicking thread for Rust 1.91 and later, which print a thread id after the thread name.
 
 ## [0.65.0] - 2026-12-23
 
