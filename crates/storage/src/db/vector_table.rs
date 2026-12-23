@@ -237,7 +237,9 @@ impl VectorTable {
             let (_, kth, _) = rough.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
             // Rows whose exact distance can be among the k smallest: twice
             // the error above on either side, with room to spare.
-            let reach = kth.0 * (1.0 + self.dims as f32 * 1e-6);
+            // The added term covers squares too small for relative rounding.
+            let reach =
+                kth.0 * (1.0 + self.dims as f32 * 1e-6) + self.dims as f32 * f32::MIN_POSITIVE;
             rough.retain(|row| row.0 <= reach);
         }
         let mut found: Vec<(f32, usize, usize)> = rough
@@ -407,6 +409,11 @@ mod tests {
         ] {
             assert_eq!(nearest(db), "src/new");
         }
+        let reloaded = reader_after_load(&cache, &path);
+        assert!(
+            reloaded.knn_in_memory(&query, 1, None).unwrap().is_some(),
+            "the vectors must be held again after a commit"
+        );
         writer.delete_chunks_for_file("src/new").unwrap();
         for db in [
             &early,
@@ -415,6 +422,11 @@ mod tests {
         ] {
             assert_ne!(nearest(db), "src/new");
         }
+        let reloaded = reader_after_load(&cache, &path);
+        assert!(
+            reloaded.knn_in_memory(&query, 1, None).unwrap().is_some(),
+            "the vectors must be held again after a commit"
+        );
     }
 
     #[test]
@@ -510,13 +522,20 @@ mod tests {
         let path = dir.path().join("index.db");
         fill(&writer(&path), 0..30);
         let cache = PathSidecarVerdicts::new();
-        let done = AtomicBool::new(false);
+        struct Done(AtomicBool);
+        impl Drop for SetDone<'_> {
+            fn drop(&mut self) {
+                self.0.0.store(true, Ordering::Relaxed);
+            }
+        }
+        struct SetDone<'a>(&'a Done);
+        let done = Done(AtomicBool::new(false));
         let from_memory = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..3 {
                 scope.spawn(|| {
                     let query = embedding_to_bytes(&vector(3, 0));
-                    while !done.load(Ordering::Relaxed) {
+                    while !done.0.load(Ordering::Relaxed) {
                         let db = reader(&cache, &path);
                         let _snapshot = db.read_snapshot().unwrap();
                         if let Some(memory) = db.knn_in_memory(&query, 40, None).unwrap() {
@@ -527,6 +546,8 @@ mod tests {
                     }
                 });
             }
+            // Also when the writer panics, or the readers never stop.
+            let _set_done = SetDone(&done);
             let db = writer(&path);
             for round in 0..60 {
                 fill(&db, 100 + round..101 + round);
@@ -540,7 +561,6 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
             }
-            done.store(true, Ordering::Relaxed);
         });
         assert!(from_memory.load(Ordering::Relaxed) > 0);
     }
@@ -573,8 +593,14 @@ mod tests {
 
         for budget in [0, one - 1] {
             let cache = PathSidecarVerdicts::with_vector_budget(budget);
-            assert!(!held(&cache, &paths[0]));
+            for _ in 0..2 {
+                assert!(!held(&cache, &paths[0]));
+            }
             assert_eq!(cache.vector_bytes_for_tests(), 0);
+            assert!(
+                cache.vector_loads_for_tests() <= 1,
+                "a refusal is remembered"
+            );
         }
     }
 }

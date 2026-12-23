@@ -64,6 +64,7 @@ struct Files {
     /// One table loads at a time, so concurrent misses cannot multiply the
     /// memory; the others are served by vec0.
     loading_vectors: bool,
+    vector_loads: u64,
 }
 
 impl Default for Files {
@@ -74,6 +75,7 @@ impl Default for Files {
             clock: 0,
             vector_budget: DEFAULT_VECTOR_BUDGET,
             loading_vectors: false,
+            vector_loads: 0,
         }
     }
 }
@@ -134,6 +136,9 @@ struct Observed {
     /// Chunk table → (`data_version` the verdict holds for, readable).
     verdicts: HashMap<String, (i64, bool)>,
     vectors: HashMap<String, HeldVectors>,
+    /// Chunk table → version whose vectors could not be held, so searches do
+    /// not start the same load again.
+    refused: HashMap<String, i64>,
 }
 
 type FileIdentity = (u64, u64);
@@ -243,6 +248,7 @@ impl PathSidecarVerdicts {
                     touched: clock,
                     verdicts: HashMap::new(),
                     vectors: HashMap::new(),
+                    refused: HashMap::new(),
                 },
             );
         }
@@ -253,6 +259,7 @@ impl PathSidecarVerdicts {
         observed.touched = clock;
         let version = data_version(&observed.observer)?;
         observed.vectors.retain(|_, held| held.version == version);
+        observed.refused.retain(|_, refused| *refused == version);
         let at = Attachment {
             files: Arc::clone(&self.files),
             key,
@@ -306,6 +313,12 @@ impl PathSidecarVerdicts {
         while lock(&self.files).loading_vectors {
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Loads started so far; for tests only, not a supported surface.
+    #[doc(hidden)]
+    pub fn vector_loads_for_tests(&self) -> u64 {
+        lock(&self.files).vector_loads
     }
 
     /// Bytes of vectors held now. Exists only so tests can see the cache at
@@ -376,29 +389,37 @@ impl Attachment {
         }
         files.clock += 1;
         let clock = files.clock;
-        let held = files
-            .by_path
-            .get_mut(&self.key)
-            .and_then(|observed| observed.vectors.get_mut(&self.chunk_table))
-            .filter(|held| held.version == self.version);
-        if let Some(held) = held {
+        let observed = files.by_path.get_mut(&self.key)?;
+        if let Some(held) = observed
+            .vectors
+            .get_mut(&self.chunk_table)
+            .filter(|held| held.version == self.version)
+        {
             held.touched = clock;
             held.used = Instant::now();
             return Some(Arc::clone(&held.table));
         }
+        if observed.refused.get(&self.chunk_table) == Some(&self.version) {
+            return None;
+        }
         if !std::mem::replace(&mut files.loading_vectors, true) {
+            files.vector_loads += 1;
             drop(files);
             let loading = LoadingVectors(Arc::clone(&self.files));
             let at = self.clone();
             let started = std::thread::Builder::new()
                 .name("index-vectors".into())
                 .spawn(move || {
-                    if let Err(error) = at.hold_vectors() {
+                    let held = at.hold_vectors().unwrap_or_else(|error| {
                         tracing::warn!(
                             error = %error,
                             path = %at.key.display(),
                             "could not hold the index vectors in memory"
                         );
+                        false
+                    });
+                    if !held {
+                        at.refuse_vectors();
                     }
                     drop(loading);
                 });
@@ -409,7 +430,21 @@ impl Attachment {
         None
     }
 
-    fn hold_vectors(&self) -> Result<()> {
+    fn refuse_vectors(&self) {
+        let mut files = lock(&self.files);
+        if let Some(observed) = files
+            .by_path
+            .get_mut(&self.key)
+            .filter(|observed| observed.epoch == self.epoch)
+        {
+            observed
+                .refused
+                .insert(self.chunk_table.clone(), self.version);
+        }
+    }
+
+    /// Whether the vectors of the attached version are held now.
+    fn hold_vectors(&self) -> Result<bool> {
         let conn = open_observer(&self.key)?;
         let snapshot = conn.unchecked_transaction()?;
         let bytes = VectorTable::estimate_bytes(&snapshot, &self.chunk_table)?;
@@ -426,14 +461,14 @@ impl Attachment {
                 || connection_open_file_identity(&conn) != identity
                 || bytes > files.vector_budget
             {
-                return Ok(());
+                return Ok(false);
             }
             files.make_room_for(bytes);
         }
         let table = Arc::new(VectorTable::load(&snapshot, &self.chunk_table)?);
         let mut files = lock(&self.files);
         if !self.unchanged_in(&files) {
-            return Ok(());
+            return Ok(false);
         }
         files.make_room_for(table.bytes());
         files.clock += 1;
@@ -449,7 +484,7 @@ impl Attachment {
                 },
             );
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Store `readable` if no commit has landed since the handle attached.
