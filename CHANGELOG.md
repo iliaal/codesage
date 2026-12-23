@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.65.0] - 2026-12-23
+
 ### Added
 
 - `codesage init` configures the embedding model named in `~/.config/codesage/init-model`, if that file exists.
@@ -1753,5 +1755,7 @@ Initial public release.
 
 [0.63.0]: https://github.com/iliaal/codesage/releases/tag/v0.63.0
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.64.0...HEAD
 [0.64.0]: https://github.com/iliaal/codesage/releases/tag/v0.64.0
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.0...HEAD
+[0.65.0]: https://github.com/iliaal/codesage/releases/tag/v0.65.0
