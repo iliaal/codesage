@@ -50,6 +50,11 @@ Steps:
    Do not use `--fast` for a release. On failure, report the failing gate;
    repair and rerun when that work is authorized, otherwise stop before release.
 
+   Then check that every GitHub workflow of the commit to release is green, a
+   macOS job aside. Never rerun a macOS job that failed, was cancelled, or got
+   no machine, neither by hand nor from a script: the maintainer knows it is
+   flaky, and a release does not wait for it.
+
 4. If the recipe passes, run `bash scripts/release.sh $ARGUMENTS`, inserting
    `--include-approved-prose` before the version when carrying approved prose.
    Resume of an already tagged, unpushed release still requires a clean tree;
