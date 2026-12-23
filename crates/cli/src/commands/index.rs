@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use codesage_embed::config::EmbeddingConfig;
 use codesage_embed::model::Embedder;
 use codesage_graph::{
@@ -505,6 +505,7 @@ pub(crate) fn cmd_index(
     verbose: bool,
     batch_size_override: Option<NonZeroUsize>,
     lock_wait: Duration,
+    switch_model: Option<&str>,
 ) -> Result<()> {
     let root = find_project_root()?;
     cmd_index_at(
@@ -515,9 +516,42 @@ pub(crate) fn cmd_index(
         verbose,
         batch_size_override,
         lock_wait,
+        switch_model,
         std::sync::Arc::new(daemon_embedder),
         resolved_fingerprint,
     )
+}
+
+/// Make `new` the project's embedding model, unless the setting changed since
+/// the run read it. Everything else in the file stays as it is.
+fn write_embedding_model(root: &Path, previous: &EmbeddingConfig, new: &str) -> Result<()> {
+    let path = root.join(PROJECT_DIR).join("config.toml");
+    let configured = load_project_config(root)?
+        .embedding
+        .unwrap_or_default()
+        .model;
+    ensure!(
+        configured == previous.model,
+        "[embedding] model changed to {configured:?} during the run; not switching to {new:?}"
+    );
+    let text = match crate::fsguard::read_state_to_string(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        text => text.with_context(|| format!("reading {}", path.display()))?,
+    };
+    let mut document: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("parsing {}", path.display()))?;
+    let embedding = &mut document["embedding"];
+    if embedding.is_none() {
+        *embedding = toml_edit::table();
+        embedding["device"] = toml_edit::value(previous.device.as_str());
+    }
+    let mut value = toml_edit::Value::from(new);
+    if let Some(old) = embedding.get("model").and_then(toml_edit::Item::as_value) {
+        *value.decor_mut() = old.decor().clone();
+    }
+    embedding["model"] = toml_edit::Item::Value(value);
+    crate::installer::atomic_write(&path, &document.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -529,6 +563,7 @@ fn cmd_index_at(
     verbose: bool,
     batch_size_override: Option<NonZeroUsize>,
     lock_wait: Duration,
+    switch_model: Option<&str>,
     connect_daemon: std::sync::Arc<DaemonConnector>,
     resolve_fp: fn(&Database, &EmbeddingConfig, usize) -> Result<SemanticFingerprint>,
 ) -> Result<()> {
@@ -541,6 +576,15 @@ fn cmd_index_at(
     let mut emb_config = config.embedding.unwrap_or_default();
     if let Some(n) = batch_size_override {
         emb_config.set_batch_size_override(n);
+    }
+    let previous = emb_config.clone();
+    if let Some(model) = switch_model {
+        ensure!(
+            emb_config.pooling.is_none(),
+            "[embedding] pooling was set for {:?}; remove it before switching the model",
+            emb_config.model
+        );
+        emb_config.model = model.to_string();
     }
 
     if verbose {
@@ -568,14 +612,19 @@ fn cmd_index_at(
     };
 
     run_index_passes(
-        root,
+        root.clone(),
         db,
         excludes,
         full,
         (!no_features).then_some(codesage_features::map_features_detailed),
         verbose,
         embedder,
-    )
+    )?;
+    if let Some(model) = switch_model {
+        write_embedding_model(&root, &previous, model)?;
+        println!("Switched:   [embedding] model = {model:?}");
+    }
+    Ok(())
 }
 
 type FeatureMapper =
@@ -1547,6 +1596,85 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn fixed_fp(_: &Database, _: &EmbeddingConfig, _: usize) -> Result<SemanticFingerprint> {
+        Ok(crate::daemon_embed::tests::fp_a())
+    }
+
+    struct Vectors {
+        fail: bool,
+    }
+
+    impl TextEmbedder for Vectors {
+        fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            ensure!(!self.fail, "no graphics memory");
+            Ok(texts.iter().map(|_| vec![0.5; 4]).collect())
+        }
+    }
+
+    fn switch(root: &Path, model: &str, fail: bool) -> Result<()> {
+        cmd_index_at(
+            root.to_path_buf(),
+            false,
+            false,
+            true,
+            false,
+            None,
+            Duration::from_secs(1),
+            Some(model),
+            std::sync::Arc::new(move |_, _| {
+                Some((Box::new(Vectors { fail }) as Box<dyn TextEmbedder>, 4))
+            }),
+            fixed_fp,
+        )
+    }
+
+    #[test]
+    fn switching_the_model_rewrites_the_config_only_after_a_complete_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(PROJECT_DIR)).unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn answer() {}\n").unwrap();
+        let config = root.join(PROJECT_DIR).join("config.toml");
+        let old = EmbeddingConfig::default().model;
+        let text = format!(
+            "[project]\nname = \"p\"\n\n[embedding]\nmodel = {old:?} # keep\ndevice = \"cpu\"\n# batch_size = 64\n"
+        );
+        std::fs::write(&config, &text).unwrap();
+
+        let new = "jinaai/jina-embeddings-v2-base-code";
+        assert!(switch(root, new, true).is_err());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+
+        switch(root, new, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            text.replace(&old, new)
+        );
+        let db = Database::open_read_only(&crate::db_path(root)).unwrap();
+        assert_eq!(db.semantic_file_count_for_model(new).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_model_changed_during_the_run_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(PROJECT_DIR)).unwrap();
+        let config = root.join(PROJECT_DIR).join("config.toml");
+        let text = "[embedding]\nmodel = \"someone/else\"\ndevice = \"cpu\"\n";
+        std::fs::write(&config, text).unwrap();
+        let error = write_embedding_model(root, &EmbeddingConfig::default(), "new/model");
+        assert!(error.unwrap_err().to_string().contains("someone/else"));
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+
+        std::fs::remove_file(&config).unwrap();
+        write_embedding_model(root, &EmbeddingConfig::default(), "new/model").unwrap();
+        let written = load_project_config(root).unwrap().embedding.unwrap();
+        assert_eq!(
+            (written.model.as_str(), written.device.as_str()),
+            ("new/model", "cpu")
+        );
+    }
+
     #[test]
     fn cmd_index_defers_toml_batch_size_validation_for_unflagged_daemon_borrowing() {
         use std::sync::Arc;
@@ -1608,6 +1736,7 @@ mod tests {
             true,
             None,
             Duration::from_secs(1),
+            None,
             Arc::new(move |project_root, cfg| {
                 let client = crate::daemon_embed::DaemonEmbedder::connect_on_socket(
                     &socket_for_connect,
@@ -1636,6 +1765,7 @@ mod tests {
             true,
             None,
             Duration::from_secs(1),
+            None,
             Arc::new(|_, _| None),
             test_fp,
         )

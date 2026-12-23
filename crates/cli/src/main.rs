@@ -107,6 +107,10 @@ enum Commands {
         /// immediately when another indexer holds it (0 = skip, the default)
         #[arg(long, value_name = "SECS", default_value_t = 0)]
         lock_wait: u64,
+        /// Embed the project with MODEL, then make it `[embedding] model` in
+        /// .codesage/config.toml; until then searches use the current model
+        #[arg(long, value_name = "MODEL", conflicts_with = "no_semantic")]
+        switch_model: Option<String>,
     },
     /// Find symbol definitions by name
     FindSymbol {
@@ -1338,6 +1342,7 @@ fn run(cli: Cli) -> Result<()> {
             verbose,
             batch_size,
             lock_wait,
+            switch_model,
         } => index::cmd_index(
             full,
             no_semantic,
@@ -1345,6 +1350,7 @@ fn run(cli: Cli) -> Result<()> {
             verbose,
             batch_size,
             Duration::from_secs(lock_wait),
+            switch_model.as_deref(),
         ),
         Commands::FindSymbol {
             name,

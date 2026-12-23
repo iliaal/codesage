@@ -544,6 +544,8 @@ reranker = "IA0x00/codesage-reranker-modernbert-l22-header" # optional, remove t
 exclude_patterns = []
 ```
 
+To change the embedding model of an indexed project, run `codesage index --switch-model MODEL`. It embeds the project with the new model and then updates `[embedding] model`; searches use the current model until that is done. `codesage cleanup` drops the old model's vectors afterwards. Changing `reranker` needs no indexing.
+
 Models download from Hugging Face the first time you use them.
 `CODESAGE_HF_DOWNLOAD_TIMEOUT_SECS` sets how long CodeSage waits for each
 model artifact fetch or repository file-listing operation. Set it to a positive

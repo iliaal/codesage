@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- `codesage index --switch-model MODEL` embeds a project with another model and changes `[embedding] model` once that is complete. Searches use the current model until then; editing the setting by hand makes them fail until the next `codesage index` finishes.
+
 ## [0.63.0] - 2026-12-23
 
 ### Changed
