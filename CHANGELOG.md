@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.64.0] - 2026-12-23
+
 ### Added
 
 - `codesage index --switch-model MODEL` embeds a project with another model and changes `[embedding] model` once that is complete. Searches use the current model until then; editing the setting by hand makes them fail until the next `codesage index` finishes.
@@ -1741,5 +1743,7 @@ Initial public release.
 
 [0.62.0]: https://github.com/iliaal/codesage/releases/tag/v0.62.0
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.63.0...HEAD
 [0.63.0]: https://github.com/iliaal/codesage/releases/tag/v0.63.0
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.64.0...HEAD
+[0.64.0]: https://github.com/iliaal/codesage/releases/tag/v0.64.0
