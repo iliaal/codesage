@@ -381,10 +381,16 @@ const BM25_WEIGHT: f64 = 2.0;
 /// BM25 list gets `BM25_WEIGHT`; semantic gets 1.0. De-duplicates by
 /// (file_path, start_line, end_line) since chunk ids differ between the
 /// vec0 and FTS5 rankings but the underlying text region does not.
+///
+/// The first `reserved_dense` semantic rows survive the cut to `limit`. BM25
+/// outweighs semantic so far that rank 50 of one beats rank 1 of the other;
+/// without the reserve a full BM25 list removes every semantic-only row before
+/// the reranker can judge it.
 fn rrf_merge(
     semantic: Vec<RawSearchRow>,
     bm25: Vec<RawSearchRow>,
     limit: usize,
+    reserved_dense: usize,
 ) -> Vec<RawSearchRow> {
     use std::collections::HashMap;
     // Keep fused scores on the scale downstream boosts were tuned for.
@@ -438,7 +444,19 @@ fn rrf_merge(
             .then_with(|| a.1.file_path.cmp(&b.1.file_path))
             .then_with(|| a.1.start_line.cmp(&b.1.start_line))
     });
-    ranked.truncate(limit);
+    let reserved = |row: &RawSearchRow| {
+        row.retrieval
+            .dense_rank
+            .is_some_and(|rank| rank <= reserved_dense.min(limit))
+    };
+    let mut open = limit - ranked.iter().filter(|(_, row)| reserved(row)).count();
+    ranked.retain(|(_, row)| {
+        reserved(row) || {
+            let keep = open > 0;
+            open -= usize::from(keep);
+            keep
+        }
+    });
     // Raw RRF spans are too narrow for additive boosts. Rescale onto the semantic
     // span, then invert l2_to_score so its downstream read preserves that scale.
     let fused_hi = ranked.first().map(|(s, _)| *s).unwrap_or(0.0);
@@ -787,6 +805,8 @@ pub fn search_page_with_rerank_defaults(
         1
     };
 
+    let use_fused_rerank = resolve_fused_rerank(rerank_defaults.fused);
+
     let embedding_bytes = embedding_to_bytes(query_embedding);
 
     let page_window = limit.saturating_add(offset);
@@ -859,7 +879,12 @@ pub fn search_page_with_rerank_defaults(
             match bm25_rows {
                 Ok(bm25_rows) if !bm25_rows.is_empty() => {
                     fused = true;
-                    rrf_merge(rows, bm25_rows, semantic_fetch)
+                    let reserved_dense = if has_reranker && use_fused_rerank {
+                        semantic_fetch / 2
+                    } else {
+                        0
+                    };
+                    rrf_merge(rows, bm25_rows, semantic_fetch, reserved_dense)
                 }
                 Ok(_) => {
                     fusion_reason = "Lexical lookup returned no candidates".into();
@@ -981,7 +1006,6 @@ pub fn search_page_with_rerank_defaults(
         "Disabled or no matching qualified name",
     );
 
-    let use_fused_rerank = resolve_fused_rerank(rerank_defaults.fused);
     let include_headers = resolve_rerank_headers(rerank_defaults.headers);
     // A gated query with no BM25 hits still follows the ordinary reranker path.
     if let Some(mut rerank) = rerank
@@ -3091,7 +3115,7 @@ mod hybrid_tests {
         // c receives semantic and BM25 contributions; a and b receive one.
         let semantic = vec![a.clone(), b.clone(), c.clone()];
         let bm25 = vec![c.clone()];
-        let out = rrf_merge(semantic, bm25, 3);
+        let out = rrf_merge(semantic, bm25, 3, 0);
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].file_path, "c.rs");
     }
@@ -3576,7 +3600,7 @@ mod hybrid_tests {
             distance: 1.2, // l2_to_score = 0.28
         };
         // top is rank 1 in both lists; mid appears in semantic only.
-        let fused = rrf_merge(vec![top.clone(), mid], vec![top], 10);
+        let fused = rrf_merge(vec![top.clone(), mid], vec![top], 10, 0);
         let mut results: Vec<SearchResult> = fused
             .into_iter()
             .map(|r| SearchResult {
@@ -3623,7 +3647,7 @@ mod hybrid_tests {
             mk_row("mid.rs", "uses known_sym here"),
             mk_row("low.rs", "fn low() {}"),
         ];
-        let fused = rrf_merge(semantic, Vec::new(), 10);
+        let fused = rrf_merge(semantic, Vec::new(), 10, 0);
         let mut results: Vec<SearchResult> = fused
             .into_iter()
             .map(|r| SearchResult {
@@ -3668,7 +3692,7 @@ mod hybrid_tests {
             mk_row("mid.rs", "uses known_sym here", 0.200001),
             mk_row("low.rs", "fn low() {}", 0.2000015),
         ];
-        let fused = rrf_merge(semantic, Vec::new(), 10);
+        let fused = rrf_merge(semantic, Vec::new(), 10, 0);
         let mut results: Vec<SearchResult> = fused
             .into_iter()
             .map(|r| SearchResult {
@@ -6424,6 +6448,7 @@ mod explanation_tests {
             vec![raw("dense.rs", 0.2), raw("both.rs", 0.8)],
             vec![raw("both.rs", -7.0), raw("lexical.rs", -2.0)],
             3,
+            0,
         );
         let both = &out
             .iter()
@@ -6450,6 +6475,84 @@ mod explanation_tests {
         assert_eq!(lexical.dense_rank, None);
         assert_eq!(lexical.dense_score, None);
         assert_eq!(lexical.bm25_rank, Some(2));
+    }
+
+    #[test]
+    fn a_full_lexical_list_keeps_the_reserved_dense_rows() {
+        let list = |prefix: &str, score: fn(usize) -> f32| -> Vec<RawSearchRow> {
+            (0..50)
+                .map(|i| RawSearchRow {
+                    file_path: format!("{prefix}{i}.rs"),
+                    language: "rust".into(),
+                    content: String::new(),
+                    start_line: 1,
+                    end_line: 2,
+                    distance: score(i),
+                    retrieval: Default::default(),
+                })
+                .collect()
+        };
+        let dense = || list("dense", |i| 0.2 + i as f32 / 100.0);
+        let lexical = || list("lexical", |i| i as f32 - 100.0);
+        let dense_ranks = |rows: &[RawSearchRow]| -> Vec<usize> {
+            rows.iter()
+                .filter_map(|row| row.retrieval.dense_rank)
+                .collect()
+        };
+
+        let out = rrf_merge(dense(), lexical(), 50, 25);
+        assert_eq!(out.len(), 50);
+        assert_eq!(dense_ranks(&out), (1..=25).collect::<Vec<_>>());
+        assert!(out.windows(2).all(|w| w[0].distance <= w[1].distance));
+
+        assert!(dense_ranks(&rrf_merge(dense(), lexical(), 50, 0)).is_empty());
+        assert_eq!(rrf_merge(dense(), lexical(), 10, 99).len(), 10);
+
+        // Rows in both lists fill reserved places once.
+        let both = rrf_merge(dense(), dense(), 20, 10);
+        assert_eq!(dense_ranks(&both), (1..=20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_vector_only_match_reaches_the_reranker_past_a_full_lexical_list() {
+        let db = Database::open_in_memory().unwrap();
+        db.insert_chunks(
+            "answer.rs",
+            "rust",
+            &[("fn answer() {}", 1, 2, embedding(0.0).as_slice())],
+        )
+        .unwrap();
+        for i in 0..60 {
+            db.insert_chunks(
+                &format!("word{i}.rs"),
+                "rust",
+                &[("call(NeedleName);", 1, 2, embedding(1.0).as_slice())],
+            )
+            .unwrap();
+        }
+        let req = request("use `NeedleName` here");
+        let finds_answer = |fused: bool| {
+            let rerank: RerankFn<'_> = Box::new(|_, docs| {
+                Ok(docs
+                    .iter()
+                    .map(|doc| if doc.contains("answer") { 1.0 } else { 0.0 })
+                    .collect())
+            });
+            let defaults = RerankDefaults {
+                fused,
+                ..Default::default()
+            };
+            search_page_with_rerank_defaults(&db, &embedding(0.0), Some(rerank), defaults, &req)
+                .unwrap()
+                .results
+                .into_iter()
+                .any(|row| row.file_path == "answer.rs")
+        };
+        assert!(finds_answer(true));
+        assert!(
+            !finds_answer(false),
+            "without reranking the fused list is unchanged"
+        );
     }
 
     #[test]
