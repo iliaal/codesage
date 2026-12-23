@@ -376,7 +376,7 @@ fn onboard(root: &Path) {
 fn seed_chunk(root: &Path, rel: &str) {
     let db = Database::open_for_model(
         &root.join(".codesage/index.db"),
-        codesage_embed::model::CODESAGE_EMBED_JINA_V2_12L_MODEL,
+        codesage_embed::model::DEFAULT_EMBEDDER,
         4,
     )
     .unwrap();

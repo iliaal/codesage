@@ -161,6 +161,7 @@ fn is_known_mean_pooling_model(model_lower: &str) -> bool {
     model_lower.contains("minilm")
         || model_lower == "jinaai/jina-embeddings-v2-base-code"
         || model_lower.eq_ignore_ascii_case(crate::model::CODESAGE_EMBED_JINA_V2_12L_MODEL)
+        || model_lower.eq_ignore_ascii_case(crate::model::CODESAGE_EMBED_JINA_V2_6L_MODEL)
 }
 
 pub fn default_batch_size() -> NonZeroUsize {
@@ -347,6 +348,7 @@ mod pooling_tests {
             "JinaAI/Jina-Embeddings-v2-Base-Code",
             crate::model::CODESAGE_EMBED_JINA_V2_12L_MODEL,
             "IA0X00/CODESAGE-EMBED-JINA-V2-12L",
+            crate::model::CODESAGE_EMBED_JINA_V2_6L_MODEL,
             "sentence-transformers/all-MiniLM-L6-v2",
         ] {
             let lower = model.to_lowercase();

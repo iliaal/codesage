@@ -534,7 +534,7 @@ Search responses retain the `confidence` field for compatibility. It describes s
 name = "my-project"
 
 [embedding]
-model = "IA0x00/codesage-embed-jina-v2-12l"
+model = "IA0x00/codesage-embed-jina-v2-6l"
 device = "gpu"                                        # "cpu", "gpu", or "coreml" (macOS)
 reranker = "IA0x00/codesage-reranker-modernbert-l22-header" # optional, remove to disable; needs device = "gpu"
 # reranker = "IA0x00/codesage-reranker-minilm-l6-header"   # for "cpu" and "coreml"
@@ -544,7 +544,7 @@ reranker = "IA0x00/codesage-reranker-modernbert-l22-header" # optional, remove t
 exclude_patterns = []
 ```
 
-To change the embedding model of an indexed project, run `codesage index --switch-model MODEL`. It embeds the project with the new model and then updates `[embedding] model`; searches use the current model until that is done. `codesage cleanup` drops the old model's vectors afterwards. Changing `reranker` needs no indexing.
+To change the embedding model of an indexed project, run `codesage index --switch-model MODEL`, for example with `IA0x00/codesage-embed-jina-v2-6l`, the default since 0.64. It embeds the project with the new model and then updates `[embedding] model`; searches use the current model until that is done. `codesage cleanup` drops the old model's vectors afterwards. Changing `reranker` needs no indexing.
 
 Models download from Hugging Face the first time you use them.
 `CODESAGE_HF_DOWNLOAD_TIMEOUT_SECS` sets how long CodeSage waits for each
@@ -594,7 +594,7 @@ codesage doctor    # includes a coreml readiness check
 codesage index
 ```
 
-First session creation compiles CoreML submodels and can take a few minutes; subsequent inference in the same process is faster. Large models (such as `IA0x00/codesage-embed-jina-v2-12l` and `jinaai/jina-embeddings-v2-base-code`) may need smaller batches under memory pressure. Apple targets default to batch size 10; set `[embedding].batch_size`, `CODESAGE_BATCH_SIZE`, or run `codesage index --batch-size <N>` to lower it further for one index run.
+First session creation compiles CoreML submodels and can take a few minutes; subsequent inference in the same process is faster. Large models (such as `IA0x00/codesage-embed-jina-v2-6l` and `jinaai/jina-embeddings-v2-base-code`) may need smaller batches under memory pressure. Apple targets default to batch size 10; set `[embedding].batch_size`, `CODESAGE_BATCH_SIZE`, or run `codesage index --batch-size <N>` to lower it further for one index run.
 
 For verbose progress during a long first index: `RUST_LOG=codesage=info codesage index --verbose`.
 

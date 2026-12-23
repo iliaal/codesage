@@ -188,7 +188,7 @@ fn fixture(root: &Path) {
     }
     let db = Database::open_for_model(
         &root.join(".codesage/index.db"),
-        codesage_embed::model::CODESAGE_EMBED_JINA_V2_12L_MODEL,
+        codesage_embed::model::DEFAULT_EMBEDDER,
         4,
     )
     .unwrap();
@@ -702,7 +702,7 @@ fn wide_reference_floors_and_high_cliff_search_choose_specific_questions() {
     fixture(project.path());
     let db = Database::open_for_model(
         &project.path().join(".codesage/index.db"),
-        codesage_embed::model::CODESAGE_EMBED_JINA_V2_12L_MODEL,
+        codesage_embed::model::DEFAULT_EMBEDDER,
         4,
     )
     .unwrap();

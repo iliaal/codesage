@@ -276,7 +276,7 @@ pub(crate) fn cmd_init(force: bool) -> Result<()> {
              # crates/parser/src/discover.rs. Patterns listed here ADD to the defaults.\n\
              exclude_patterns = []\n",
             toml_basic_string(&dir_name),
-            codesage_embed::model::CODESAGE_EMBED_JINA_V2_12L_MODEL,
+            codesage_embed::model::DEFAULT_EMBEDDER,
             reranker,
             device_note,
         ),

@@ -4,6 +4,11 @@
 
 - `codesage index --switch-model MODEL` embeds a project with another model and changes `[embedding] model` once that is complete. Searches use the current model until then; editing the setting by hand makes them fail until the next `codesage index` finishes.
 
+### Changed
+
+- `codesage init` configures `IA0x00/codesage-embed-jina-v2-6l`, a 6-layer embedder. Existing projects keep their model until you switch it.
+- Projects embed about 1.7 times as fast with it as with the 12-layer model (nushell: 32.5 instead of 55.2 s on an NVIDIA L4), and its CUDA graph is 207 instead of 321 MB. On 752 queries over 16 public repositories, recall@10 stayed at 0.887 and MRR went from 0.769 to 0.762, within measurement error.
+
 ## [0.63.0] - 2026-12-23
 
 ### Changed

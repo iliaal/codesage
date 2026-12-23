@@ -2193,6 +2193,12 @@ pub const fn default_reranker() -> &'static str {
 /// Distilled 12-layer JinaBERT (ALiBi) code embedder trained with Qwen3 teachers.
 pub const CODESAGE_EMBED_JINA_V2_12L_MODEL: &str = "IA0x00/codesage-embed-jina-v2-12l";
 
+/// 6-layer code embedder trained to reproduce the 12-layer one's vectors.
+pub const CODESAGE_EMBED_JINA_V2_6L_MODEL: &str = "IA0x00/codesage-embed-jina-v2-6l";
+
+/// The embedder `codesage init` configures.
+pub const DEFAULT_EMBEDDER: &str = CODESAGE_EMBED_JINA_V2_6L_MODEL;
+
 /// Repo-local model names are untrusted: require an allowlisted model and
 /// pinned hashes before native ONNX loading. Bypass requires both env eligibility
 /// and a canonical project root in the user-owned allowlist; see
@@ -2204,6 +2210,7 @@ const ALLOWED_MODELS: &[&str] = &[
     "IA0x00/codesage-reranker-modernbert-l22-header",
     "jinaai/jina-embeddings-v2-base-code",
     "IA0x00/codesage-embed-jina-v2-12l",
+    "IA0x00/codesage-embed-jina-v2-6l",
 ];
 
 /// Whether `model` was trained with `# <file_path>` and overlapping symbol
@@ -2272,6 +2279,10 @@ const CODESAGE_RERANKER_MODERNBERT_REVISION: &str = "adfa785ffb4df98b3f0b443a94e
 /// `jinaai/jina-embeddings-v2-base-code` with `Qwen/Qwen3-Embedding-8B` and
 /// `Qwen/Qwen3-Reranker-4B` teachers (`bench/embedder_distill/`).
 const CODESAGE_EMBED_JINA_V2_12L_REVISION: &str = "80ac3e6b38fa61adf9114154839e358295f995d3";
+
+/// Commit of the 6-layer code embedder (the same two graph kinds, built by
+/// `bench/embedder_distill/export_jina_onnx.py`).
+const CODESAGE_EMBED_JINA_V2_6L_REVISION: &str = "640bbe4cb757edbc359f144ec9614453dd8e9bcd";
 
 const MODEL_PINS: &[ModelPin] = &[
     ModelPin {
@@ -2354,6 +2365,19 @@ const MODEL_PINS: &[ModelPin] = &[
         cuda_onnx: Some(GraphPin {
             file: "onnx/model_cuda_fp16.onnx",
             sha256: "93bc25c7a3584576e6f4e0b8d8d7e8d7400158dafe7a657b957979ad1a979535",
+        }),
+        max_seq_length: 1024,
+    },
+    ModelPin {
+        model: "IA0x00/codesage-embed-jina-v2-6l",
+        repo: "IA0x00/codesage-embed-jina-v2-6l",
+        revision: CODESAGE_EMBED_JINA_V2_6L_REVISION,
+        tokenizer_sha256: "b01c78a902aa4facb2f47f95449f48e2f7bbfea5d2472ee2f6ce92323c6f86e5",
+        onnx_sha256: Some("c7e9fde78be573cd63d25aa20af40ff2f4ebf1310ec93545810b7fbfe47bf05a"),
+        onnx_data_sha256: None,
+        cuda_onnx: Some(GraphPin {
+            file: "onnx/model_cuda_fp16.onnx",
+            sha256: "348ebd77b1008b9f25077154a2563f011c439adabcbe378dea1b9e6076b8504c",
         }),
         max_seq_length: 1024,
     },
@@ -6601,9 +6625,13 @@ pub(crate) mod tests {
         let minilm = "sentence-transformers/all-MiniLM-L6-v2";
         assert_eq!(load_repo(minilm, false), "IA0x00/all-MiniLM-L6-v2-codesage");
         assert_eq!(load_repo(minilm, true), minilm);
-        let jina_12l = CODESAGE_EMBED_JINA_V2_12L_MODEL;
-        assert_eq!(load_repo(jina_12l, false), jina_12l);
-        assert_eq!(load_repo(jina_12l, true), jina_12l);
+        for model in [
+            CODESAGE_EMBED_JINA_V2_12L_MODEL,
+            CODESAGE_EMBED_JINA_V2_6L_MODEL,
+        ] {
+            assert_eq!(load_repo(model, false), model);
+            assert_eq!(load_repo(model, true), model);
+        }
     }
 
     #[test]
@@ -6611,6 +6639,7 @@ pub(crate) mod tests {
         for model in [
             "jinaai/jina-embeddings-v2-base-code",
             "IA0x00/codesage-embed-jina-v2-12l",
+            "IA0x00/codesage-embed-jina-v2-6l",
             "sentence-transformers/all-MiniLM-L6-v2",
             "cross-encoder/ms-marco-MiniLM-L6-v2",
             "IA0x00/codesage-reranker-minilm-l6-header",
@@ -6679,6 +6708,7 @@ pub(crate) mod tests {
         let jina_models = [
             "jinaai/jina-embeddings-v2-base-code",
             CODESAGE_EMBED_JINA_V2_12L_MODEL,
+            CODESAGE_EMBED_JINA_V2_6L_MODEL,
         ];
         for model in jina_models {
             assert_eq!(max_seq_length(model), 1024, "{model}");

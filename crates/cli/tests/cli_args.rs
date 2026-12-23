@@ -56,7 +56,7 @@ fn init_writes_default_distilled_models() {
     );
     let config = fs::read_to_string(dir.path().join(".codesage/config.toml")).unwrap();
     assert!(
-        config.contains("model = \"IA0x00/codesage-embed-jina-v2-12l\""),
+        config.contains("model = \"IA0x00/codesage-embed-jina-v2-6l\""),
         "expected distilled embedder default in config:\n{config}"
     );
     let config: toml::Value = toml::from_str(&config).unwrap();
