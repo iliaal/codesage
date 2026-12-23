@@ -117,7 +117,12 @@ fn derived(attribute: Node<'_>, source: &[u8]) -> Vec<Vec<String>> {
             }
             "::" if !needs_segment => needs_segment = true,
             "::" if path.is_empty() => path.push(String::new()),
-            "identifier" | "crate" | "self" | "super" if needs_segment => {
+            // The token tree has separate kinds for names such as `str` and
+            // `default`, which are valid path segments.
+            "identifier" | "crate" | "self" | "super" | "primitive_type" | "default" | "union"
+            | "gen"
+                if needs_segment =>
+            {
                 path.push(identifier(token, source));
                 needs_segment = false;
             }
@@ -2979,6 +2984,20 @@ mod tests {
                 [("Tr", Some("a")), ("Other", Some("b"))],
                 "{source}"
             );
+        }
+    }
+
+    #[test]
+    fn rust_derive_paths_accept_names_with_their_own_token_kind() {
+        for name in ["default", "union", "gen", "str", "u8"] {
+            let source = format!("use a as {name}; #[derive({name}::Tr, {name}::r#Un)] struct S;");
+            let (_, bindings) = scan(&source);
+            let actual: Vec<_> = bindings
+                .classes
+                .iter()
+                .map(|row| (row.name.as_str(), row.target.module.as_deref()))
+                .collect();
+            assert_eq!(actual, [("Tr", Some("a")), ("Un", Some("a"))], "{source}");
         }
     }
 
