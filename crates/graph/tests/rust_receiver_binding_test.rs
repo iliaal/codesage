@@ -235,6 +235,17 @@ fn rust_std_names_never_bind_to_a_project_type_without_an_import() {
 }
 
 #[test]
+fn rust_derive_path_trivia_preserves_method_targets_and_impact() {
+    let source = "use box_core::shape;\n#[derive(shape /* qualified */ :: Tint)] struct DyedLocal;\nfn f(x: &DyedLocal) { x.tint(); }";
+    let (_root, db) = project(source);
+    assert_eq!(
+        targets(&db, "tint", ReferenceKind::Call),
+        [Some(format!("sym:{SHAPE}#Tint::tint"))]
+    );
+    assert!(dependents(&db, &format!("sym:{SHAPE}#Tint::tint")).contains(&CALLER.to_string()));
+}
+
+#[test]
 fn rust_method_calls_bind_to_the_declared_type_of_the_receiver() {
     for (source, name, expected) in [
         (

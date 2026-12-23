@@ -72,26 +72,59 @@ pub const DEREFERENCED: &str = "*";
 
 /// The paths `#[derive(..)]` names.
 fn derived(attribute: Node<'_>, source: &[u8]) -> Vec<Vec<String>> {
-    let text = node_text_lossy(&attribute, source);
-    let Some(list) = text
-        .trim_start_matches(['#', '['])
-        .trim_start()
-        .strip_prefix("derive")
-        .and_then(|list| list.trim_start().strip_prefix('('))
-        .and_then(|list| list.split(')').next())
+    let mut cursor = attribute.walk();
+    let Some(attribute) = attribute
+        .named_children(&mut cursor)
+        .find(|node| node.kind() == "attribute")
     else {
         return Vec::new();
     };
-    list.split(',')
-        .map(str::trim)
-        .filter(|path| {
-            !path.is_empty()
-                && path
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || "_:".contains(c))
-        })
-        .map(split)
-        .collect()
+    let mut cursor = attribute.walk();
+    let Some(name) = attribute
+        .named_children(&mut cursor)
+        .find(|node| !node.is_extra())
+    else {
+        return Vec::new();
+    };
+    if name.kind() != "identifier" || node_text_lossy(&name, source) != "derive" {
+        return Vec::new();
+    }
+    let Some(args) = attribute.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    if args.has_error() || args.child(0).map(|node| node.kind()) != Some("(") {
+        return Vec::new();
+    }
+
+    // The attribute's token tree keeps punctuation and identifiers separate,
+    // even with whitespace or comments between the path segments.
+    let mut paths = Vec::new();
+    let mut path = Vec::new();
+    let mut needs_segment = true;
+    let mut valid = true;
+    let mut cursor = args.walk();
+    for token in args.children(&mut cursor).filter(|node| !node.is_extra()) {
+        match token.kind() {
+            "(" => {}
+            "," | ")" => {
+                if valid && !needs_segment {
+                    paths.push(std::mem::take(&mut path));
+                } else {
+                    path.clear();
+                }
+                needs_segment = true;
+                valid = true;
+            }
+            "::" if !needs_segment => needs_segment = true,
+            "::" if path.is_empty() => path.push(String::new()),
+            "identifier" | "crate" | "self" | "super" if needs_segment => {
+                path.push(identifier(token, source));
+                needs_segment = false;
+            }
+            _ => valid = false,
+        }
+    }
+    paths
 }
 
 /// Reads `text`, a type as it appears in source.
@@ -2923,6 +2956,56 @@ mod tests {
             exports,
             ["D=b|C", "Q.s=a|S", "R=a|S", "matcher=-|grep_matcher"]
         );
+    }
+
+    #[test]
+    fn rust_derive_paths_survive_spacing_and_comments() {
+        for args in [
+            "de::Tr, Other",
+            "de :: Tr, /* document why */ Other",
+            "de/* namespace */::/* trait */Tr, Other,",
+            "de::Tr, // document why\n Other",
+            "de::r#Tr, Other",
+        ] {
+            let source = format!("use a as de; use b::Other; #[derive({args})] struct S;");
+            let (_, bindings) = scan(&source);
+            let actual: Vec<_> = bindings
+                .classes
+                .iter()
+                .map(|row| (row.name.as_str(), row.target.module.as_deref()))
+                .collect();
+            assert_eq!(
+                actual,
+                [("Tr", Some("a")), ("Other", Some("b"))],
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_derive_token_paths_require_valid_segments_and_the_builtin_attribute() {
+        for (attribute, declaration, expected) in [
+            ("#[derive(/* comment */ Tr)]", "enum E { A }", vec!["Tr"]),
+            (
+                "#[derive(Tr, Other)]",
+                "union E { a: u8 }",
+                vec!["Tr", "Other"],
+            ),
+            ("#[de::derive(Tr)]", "struct E;", vec![]),
+            ("#[derive(de Tr, Other)]", "struct E;", vec!["Other"]),
+            ("#[derive(de(Tr), Other)]", "struct E;", vec!["Other"]),
+            ("#[derive(de::, Other)]", "struct E;", vec!["Other"]),
+            ("#[derive(Tr,)]", "struct E;", vec!["Tr"]),
+        ] {
+            let source = format!("use a::Tr; use b::Other; {attribute} {declaration}");
+            let (_, bindings) = scan(&source);
+            let actual: Vec<_> = bindings
+                .classes
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect();
+            assert_eq!(actual, expected, "{source}");
+        }
     }
 
     #[test]
