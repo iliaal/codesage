@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.63.0] - 2026-12-23
+
 ### Changed
 
 - `codesage init` configures `IA0x00/codesage-reranker-modernbert-l22-header`, a 22-layer reranker for `device = "gpu"`, in builds with the `cuda` feature. Existing projects keep their reranker; setting `[embedding] reranker` to the new one needs no reindexing.
@@ -1728,5 +1730,7 @@ Initial public release.
 
 [0.61.0]: https://github.com/iliaal/codesage/releases/tag/v0.61.0
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.62.0...HEAD
 [0.62.0]: https://github.com/iliaal/codesage/releases/tag/v0.62.0
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.63.0...HEAD
+[0.63.0]: https://github.com/iliaal/codesage/releases/tag/v0.63.0
