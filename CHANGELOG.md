@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+### Fixed
+
+- `codesage from-trace` keeps Node frames from ES modules (`file://` URLs), from absolute paths with spaces or parentheses such as `app/(shop)/page.js`, and of functions printed with a space, such as `get total`.
+- `codesage from-trace` keeps Go frames of generic code, range-over-func bodies, packages with a dot in their last path element, and paths with spaces, and reads the `fp=`, `sp=`, and `pc=` values that `GOTRACEBACK=system` adds. Assembly (`.s`) frames are still skipped.
+- `codesage from-trace` keeps Java frames that Logback or Log4j ends with the jar, such as `(Shop.java:4) ~[shop.jar:1.0]`.
+- `codesage from-trace` reports one stack per panicking thread for Rust 1.91 and later, which print a thread id after the thread name.
+
 ## [0.65.1] - 2026-12-23
 
 ### Fixed
