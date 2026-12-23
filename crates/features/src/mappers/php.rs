@@ -1354,7 +1354,7 @@ fn laravel_controllers(ctx: &MapperContext, routes: &[LaravelRoute]) -> Result<V
     if !is_safe_dir(root, &controllers_dir) {
         return Ok(Vec::new());
     }
-    let files = walk_php_files(ctx, &controllers_dir, 500);
+    let files = walk_php_files(ctx, &controllers_dir);
     let mut out = Vec::with_capacity(files.len());
     for rel in files {
         let abs = root.join(&rel);
@@ -1440,7 +1440,7 @@ fn laravel_form_requests(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
     if !is_safe_dir(root, &requests_dir) {
         return Ok(Vec::new());
     }
-    let files = walk_php_files(ctx, &requests_dir, 500);
+    let files = walk_php_files(ctx, &requests_dir);
     let mut out = Vec::with_capacity(files.len());
     for rel in files {
         let class_short = rel
@@ -1484,7 +1484,7 @@ fn laravel_artisan_commands(ctx: &MapperContext) -> Result<Vec<FeatureSeed>> {
     }
     let signature_re =
         Regex::new(r#"\$signature\s*=\s*['"]([^'"\s{]+)"#).expect("signature regex must compile");
-    let files = walk_php_files(ctx, &commands_dir, 500);
+    let files = walk_php_files(ctx, &commands_dir);
     let mut out = Vec::with_capacity(files.len());
     for rel in files {
         let abs = root.join(&rel);
@@ -1689,7 +1689,7 @@ fn laravel_class_dir_seeds(
     if !is_safe_dir(root, &base) {
         return Ok(Vec::new());
     }
-    let files = walk_php_files(ctx, &base, 1000);
+    let files = walk_php_files(ctx, &base);
     let mut out = Vec::with_capacity(files.len());
     for rel in files {
         let class_short = rel
@@ -1886,8 +1886,12 @@ fn php_declared_class_fqcn(source: &str) -> Option<String> {
 /// PHP files under `dir` for mappers that emit one feature per file: past
 /// `max` files the pass is partial, so features beyond the cap are preserved
 /// rather than collected as stale.
-fn walk_php_files(ctx: &MapperContext, dir: &Path, max: usize) -> Vec<String> {
-    ctx.walk_files_matching(dir, max, |rel| rel.ends_with(".php"))
+/// PHP files under `dir` that become one feature each. A directory over the cap
+/// makes every later pass partial, so the cap sits far above real applications.
+fn walk_php_files(ctx: &MapperContext, dir: &Path) -> Vec<String> {
+    // Unit tests overflow a directory to get a partial pass.
+    const MAX_CLASS_FILES: usize = if cfg!(test) { 500 } else { 10_000 };
+    ctx.walk_files_matching(dir, MAX_CLASS_FILES, |rel| rel.ends_with(".php"))
 }
 
 /// PHP files under `dir` for one grouped feature, which owns a prefix of them
