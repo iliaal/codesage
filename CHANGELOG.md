@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.65.1] - 2026-12-23
+
 ### Fixed
 
 - Search with a code reranker no longer loses every passage found only by meaning when the word search fills the candidate list. On 752 questions over 16 public projects, recall@10 rises from 0.884 to 0.899.
@@ -1761,5 +1763,7 @@ Initial public release.
 
 [0.64.0]: https://github.com/iliaal/codesage/releases/tag/v0.64.0
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.0...HEAD
 [0.65.0]: https://github.com/iliaal/codesage/releases/tag/v0.65.0
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.1...HEAD
+[0.65.1]: https://github.com/iliaal/codesage/releases/tag/v0.65.1
