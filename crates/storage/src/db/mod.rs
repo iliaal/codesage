@@ -30,6 +30,7 @@ mod python_sites;
 mod semantic;
 mod sidecar_verdicts;
 mod structural;
+mod vector_table;
 
 pub use git_hist::{
     CoChangeRow, CoChangeWrite, GitFileRow, GitHistoryBuild, GitHistoryBuildStatus,

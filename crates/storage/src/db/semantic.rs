@@ -45,6 +45,9 @@ pub(super) struct SidecarMemo {
     /// A verdict another handle stored, trusted only inside a read snapshot
     /// its version is confirmed for; see [`Database::confirmed_seed`].
     pub(super) seed: Option<super::sidecar_verdicts::Seed>,
+    /// Where the chunk table's vectors may be held in memory; see
+    /// [`Database::search_knn`].
+    pub(super) vectors: Option<super::sidecar_verdicts::Attachment>,
     /// Pair probes this handle has run; see
     /// [`Database::path_sidecar_probes_for_tests`].
     pub(super) probes: u32,
@@ -598,6 +601,9 @@ impl Database {
         }
     }
 
+    /// The `k` chunks nearest to the query. A handle attached to a
+    /// [`super::PathSidecarVerdicts`] scans the vectors held in memory and
+    /// gets the rows, distances, and order vec0 returns.
     pub fn search_knn(
         &self,
         embedding_bytes: &[u8],
@@ -607,6 +613,75 @@ impl Database {
         if self.chunk_table.is_empty() {
             return Ok(Vec::new());
         }
+        let mut rows = match self.knn_in_memory(embedding_bytes, k, language)? {
+            Some(rows) => rows,
+            None => self.knn_from_file(embedding_bytes, k, language)?,
+        };
+        rows.sort_by(|a, b| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then_with(|| a.start_line.cmp(&b.start_line))
+                .then_with(|| a.end_line.cmp(&b.end_line))
+        });
+        Ok(rows)
+    }
+
+    /// `None` leaves the query to vec0: nothing is held for the state this
+    /// handle reads, or vec0 has to report what is wrong with the query.
+    pub(super) fn knn_in_memory(
+        &self,
+        embedding_bytes: &[u8],
+        k: usize,
+        language: Option<&str>,
+    ) -> Result<Option<Vec<RawSearchRow>>> {
+        use super::vector_table::{MAX_K, hit_sql};
+
+        let Some(at) = self.verified_sidecars.borrow().vectors.clone() else {
+            return Ok(None);
+        };
+        if at.chunk_table() != self.chunk_table
+            || !(1..=MAX_K).contains(&k)
+            || !self.reads_committed_state()
+        {
+            return Ok(None);
+        }
+        let query = match embedding_from_bytes(embedding_bytes) {
+            Ok(query) if query.iter().all(|value| value.is_finite()) => query,
+            _ => return Ok(None),
+        };
+        let _snapshot = self.read_snapshot()?;
+        self.take_deferred_snapshot()?;
+        let Some(table) = at.vectors().filter(|table| table.dims() == query.len()) else {
+            return Ok(None);
+        };
+        let mut stmt = self.conn.prepare_cached(&hit_sql(&self.chunk_table))?;
+        let rows = table
+            .nearest(&query, k, language)?
+            .into_iter()
+            .map(|near| {
+                stmt.query_row([near.id], |row| {
+                    Ok(RawSearchRow {
+                        file_path: row.get(0)?,
+                        language: near.language.to_string(),
+                        content: row.get(1)?,
+                        start_line: row.get(2)?,
+                        end_line: row.get(3)?,
+                        distance: near.distance,
+                        retrieval: Default::default(),
+                    })
+                })
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(rows))
+    }
+
+    pub(super) fn knn_from_file(
+        &self,
+        embedding_bytes: &[u8],
+        k: usize,
+        language: Option<&str>,
+    ) -> Result<Vec<RawSearchRow>> {
         let t = quote_ident(&self.chunk_table);
         let lang_clause = if language.is_some() {
             " AND language = ?3"
@@ -620,23 +695,15 @@ impl Database {
              ORDER BY distance"
         );
         // vec0 rejects any ORDER BY beyond a bare `distance` on a KNN query,
-        // so the tie-break is applied to the returned rows below rather than
-        // in SQL.
+        // so `search_knn` applies the tie-break to the returned rows instead.
         let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows = if let Some(lang) = language {
+        let rows = if let Some(lang) = language {
             stmt.query_map(params![embedding_bytes, k as i64, lang], row_to_raw_search)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         } else {
             stmt.query_map(params![embedding_bytes, k as i64], row_to_raw_search)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        rows.sort_by(|a, b| {
-            a.distance
-                .total_cmp(&b.distance)
-                .then_with(|| a.file_path.cmp(&b.file_path))
-                .then_with(|| a.start_line.cmp(&b.start_line))
-                .then_with(|| a.end_line.cmp(&b.end_line))
-        });
         Ok(rows)
     }
 

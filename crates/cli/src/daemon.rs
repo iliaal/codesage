@@ -494,7 +494,12 @@ mod unix {
                         s.evict_idle_models(model_idle)
                     };
                     let shrunk = s.shrink_idle_arenas(shrink_after);
-                    if evicted > 0 || shrunk > 0 {
+                    let vectors = if model_idle.is_zero() {
+                        0
+                    } else {
+                        s.release_idle_vectors(model_idle)
+                    };
+                    if evicted > 0 || shrunk > 0 || vectors > 0 {
                         free_retained_heap();
                     }
                     (evicted, shrunk)

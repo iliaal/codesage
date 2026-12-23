@@ -1,8 +1,9 @@
 fn main() {
     println!("cargo:rerun-if-changed=sqlite-vec.c");
     println!("cargo:rerun-if-changed=sqlite-vec.h");
+    println!("cargo:rerun-if-changed=sqlite_vec_distance.c");
     cc::Build::new()
-        .file("sqlite-vec.c")
+        .file("sqlite_vec_distance.c")
         .define("SQLITE_CORE", None)
         .define("SQLITE_VEC_ENABLE_DISKANN", "0")
         .define("SQLITE_VEC_ENABLE_RESCORE", "0")

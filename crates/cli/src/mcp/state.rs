@@ -837,6 +837,21 @@ fn embedder_pool_key(config: &EmbeddingConfig, artifact_digest: &str) -> Result<
     ))
 }
 
+/// Memory for index vectors over all projects, from `CODESAGE_VECTOR_CACHE_MB`; 0 keeps none.
+fn vector_cache_mb(configured: Option<&str>) -> usize {
+    const DEFAULT_MB: usize = 400;
+    match configured.map(|value| value.trim().parse::<usize>()) {
+        None => DEFAULT_MB,
+        Some(Ok(mb)) => mb.min(1 << 20),
+        Some(Err(_)) => {
+            tracing::warn!(
+                "invalid CODESAGE_VECTOR_CACHE_MB (want whole megabytes); using {DEFAULT_MB}"
+            );
+            DEFAULT_MB
+        }
+    }
+}
+
 fn reranker_pool_key(reranker_model: &str, device: &str) -> Result<String> {
     codesage_embed::config::validate_device(device)?;
     let provider = codesage_embed::fingerprint::configured_execution_provider(device);
@@ -941,7 +956,9 @@ impl CodeSageServerState {
                 std::env::var("CODESAGE_ENVELOPE").ok().as_deref(),
             ),
             project_cache: Mutex::new(ProjectCache::default()),
-            sidecar_verdicts: codesage_storage::PathSidecarVerdicts::new(),
+            sidecar_verdicts: codesage_storage::PathSidecarVerdicts::with_vector_budget(
+                vector_cache_mb(std::env::var("CODESAGE_VECTOR_CACHE_MB").ok().as_deref()) << 20,
+            ),
             #[cfg(test)]
             semantic_identity_for_tests: std::sync::OnceLock::new(),
             embedders: Mutex::new(HashMap::new()),
@@ -986,6 +1003,11 @@ impl CodeSageServerState {
     /// see [`codesage_storage::PathSidecarVerdicts::prune`].
     pub(crate) fn release_stale_index_observers(&self) -> usize {
         self.sidecar_verdicts.prune()
+    }
+
+    /// Free index vectors no search has used for `idle`; returns the bytes.
+    pub(crate) fn release_idle_vectors(&self, idle: Duration) -> usize {
+        self.sidecar_verdicts.release_idle_vectors(idle)
     }
 
     #[cfg(test)]
@@ -4114,11 +4136,19 @@ mod tests {
         let search = || {
             let db = server.open_db_for(&state).unwrap();
             let _snapshot = db.read_snapshot().unwrap();
+            let query = codesage_storage::embedding_to_bytes(&[0.5; 4]);
+            assert_eq!(db.search_knn(&query, 5, None).unwrap().len(), 1);
             let rows = db.chunks_for_file("src/a.rs").unwrap().len();
             (rows, db.path_sidecar_probes_for_tests())
         };
         assert_eq!(verdicts.stored_verdict_for_tests(&db_path, &table), None);
+        assert_eq!(verdicts.vector_bytes_for_tests(), 0);
         assert_eq!(search(), (1, 1));
+        verdicts.finish_loading_vectors_for_tests();
+        assert!(
+            verdicts.vector_bytes_for_tests() > 0,
+            "a search must leave the vectors in memory"
+        );
         assert_eq!(
             verdicts.stored_verdict_for_tests(&db_path, &table),
             Some(true)
