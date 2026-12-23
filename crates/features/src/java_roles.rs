@@ -6,6 +6,8 @@ use codesage_parser::{parse::parse_file_tolerant, source::read_indexable_file};
 use codesage_protocol::{FeatureKind, Language, TrustBoundary};
 use tree_sitter::{Node, Tree};
 
+use crate::mappers::types::LimitReached;
+
 pub(crate) const JAVA_SOURCE_CAP: usize = 1_000_000;
 
 pub(crate) fn read_source(root: &Path, path: &str) -> Result<Vec<u8>> {
@@ -57,10 +59,10 @@ impl JavaTypeContext {
     pub fn from_files(root: &Path, paths: &[String]) -> Result<Self> {
         #[cfg(test)]
         FROM_FILES_CALLS.with(|calls| calls.set(calls.get() + 1));
-        ensure!(
-            paths.len() <= 50_000,
-            "Java declaration discovery reached its 50000-file limit"
-        );
+        if paths.len() > 50_000 {
+            let note = "Java declaration discovery reached its 50000-file limit";
+            return Err(LimitReached(note.into()).into());
+        }
         let mut context = Self::default();
         for path in paths {
             let source = read_source(root, path)?;

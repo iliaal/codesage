@@ -18,8 +18,21 @@ use crate::mappers::shared::{
     BoundedRead, DirSelfCheck, ParentDirSnapshot, SubtreeStart, list_dir_children_outcome,
     list_dir_subdirs_snapshot, path_excluded, read_file_bounded_checked, rel_path,
     resolve_subtree_start, validate_eligible_dir_self, verify_dir_path_within_root,
-    walk_files_bounded, walk_files_bounded_matching,
+    walk_files_bounded_matching,
 };
+
+/// A mapper stopped at a file limit. Unlike other mapper errors this repeats on
+/// every pass over the same tree, so it must not fail the index.
+#[derive(Debug)]
+pub(crate) struct LimitReached(pub String);
+
+impl std::fmt::Display for LimitReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LimitReached {}
 
 /// Project root and compiled `[index].exclude_patterns`, shared with the
 /// structural indexer's exclusion contract.
@@ -27,6 +40,7 @@ pub struct MapperContext<'a> {
     pub root: &'a Path,
     pub excludes: Option<&'a GlobSet>,
     walk_issues: Mutex<Vec<String>>,
+    reached_limits: Mutex<Vec<String>>,
     dir_snapshots: Mutex<HashMap<String, Arc<ParentDirSnapshot>>>,
     dir_self_checks: Mutex<HashMap<String, Arc<DirSelfCheck>>>,
     java_context: Mutex<Option<(Vec<String>, Arc<JavaTypeContext>)>>,
@@ -46,6 +60,7 @@ impl<'a> MapperContext<'a> {
             root,
             excludes,
             walk_issues: Mutex::new(Vec::new()),
+            reached_limits: Mutex::new(Vec::new()),
             dir_snapshots: Mutex::new(HashMap::new()),
             dir_self_checks: Mutex::new(HashMap::new()),
             java_context: Mutex::new(None),
@@ -156,22 +171,10 @@ impl<'a> MapperContext<'a> {
         !self.excluded(rel)
     }
 
-    /// Bounded walk honoring `self.excludes` and recording truncation or
-    /// traversal errors on the context so the orchestrator skips stale-feature
-    /// GC and preserves existing feature ownership on an incomplete pass.
-    pub fn walk_files(&self, start: &Path, max_files: usize) -> Vec<String> {
-        let outcome = walk_files_bounded(self.root, start, max_files, self.excludes);
-        if outcome.truncated {
-            self.record_truncation(start, max_files);
-        }
-        for err in outcome.errors {
-            self.record_walk_error(err);
-        }
-        outcome.files
-    }
-
-    /// Bounded walk applying `max_files` only to files matching `pred`, while
-    /// still recording all traversal and ignore-file errors on the context.
+    /// Bounded walk honoring `self.excludes` and applying `max_files` only to
+    /// files matching `pred`. A reached limit and all traversal and ignore-file
+    /// errors are recorded on the context, so the orchestrator keeps stored
+    /// features and ownership on an incomplete pass.
     pub(crate) fn walk_files_matching(
         &self,
         start: &Path,
@@ -293,9 +296,10 @@ impl<'a> MapperContext<'a> {
         } else {
             rel.as_str()
         };
-        self.record_issue(format!(
-            "directory walk of `{target}` exceeded {limit}-file limit"
-        ));
+        push_new(
+            &self.reached_limits,
+            format!("directory walk of `{target}` exceeded {limit}-file limit"),
+        );
     }
 
     pub(crate) fn record_walk_error(&self, error: impl Into<String>) {
@@ -307,30 +311,40 @@ impl<'a> MapperContext<'a> {
     }
 
     fn record_issue(&self, note: String) {
-        let mut guard = self
-            .walk_issues
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.contains(&note) {
-            guard.push(note);
-        }
+        push_new(&self.walk_issues, note);
     }
 
     pub(crate) fn take_walk_issues(&self) -> Vec<String> {
-        std::mem::take(
-            &mut *self
-                .walk_issues
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        take_all(&self.walk_issues)
     }
 
-    pub(crate) fn clear_walk_issues(&self) {
-        self.walk_issues
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+    /// File limits that cut a walk short since the last call.
+    pub(crate) fn take_reached_limits(&self) -> Vec<String> {
+        take_all(&self.reached_limits)
     }
+
+    /// Forget recorded issues and limits before the next mapper runs.
+    pub(crate) fn clear_walk_issues(&self) {
+        self.take_walk_issues();
+        self.take_reached_limits();
+    }
+}
+
+fn push_new(notes: &Mutex<Vec<String>>, note: String) {
+    let mut guard = notes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !guard.contains(&note) {
+        guard.push(note);
+    }
+}
+
+fn take_all(notes: &Mutex<Vec<String>>) -> Vec<String> {
+    std::mem::take(
+        &mut *notes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
 }
 
 /// A file the mapper attaches to the seed with an explicit role hint and

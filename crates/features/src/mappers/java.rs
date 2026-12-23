@@ -6,7 +6,7 @@ use codesage_protocol::{FeatureConfidence, Language};
 
 use crate::java_roles::{JavaRole, read_source, roles_with_context};
 use crate::mappers::shared::walk_files_bounded;
-use crate::mappers::types::{FeatureMapper, FeatureSeed, MapperContext, SeedFile};
+use crate::mappers::types::{FeatureMapper, FeatureSeed, LimitReached, MapperContext, SeedFile};
 
 pub struct JavaMapper;
 
@@ -23,10 +23,10 @@ impl FeatureMapper for JavaMapper {
 
 fn map_with_cap(ctx: &MapperContext, walk_cap: usize) -> Result<Vec<FeatureSeed>> {
     let walk = walk_files_bounded(ctx.root, ctx.root, walk_cap, ctx.excludes);
-    ensure!(
-        !walk.truncated,
-        "Maven discovery reached its {walk_cap}-file limit"
-    );
+    if walk.truncated {
+        let note = format!("Maven discovery reached its {walk_cap}-file limit");
+        return Err(LimitReached(note).into());
+    }
     ensure!(
         walk.errors.is_empty(),
         "Maven discovery failed to traverse repository: {}",

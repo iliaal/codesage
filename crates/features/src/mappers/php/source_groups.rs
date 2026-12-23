@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use codesage_protocol::{
     FeatureConfidence, FeatureEntrypoint, FeatureKind, FileCategory, Language,
 };
@@ -37,10 +37,10 @@ pub(super) fn extension_groups(
         },
         SOURCE_FILE_CAP + 1,
     );
-    ensure!(
-        files.len() <= SOURCE_FILE_CAP,
-        "PHP extension {directory} exceeds {SOURCE_FILE_CAP} source files"
-    );
+    if files.len() > SOURCE_FILE_CAP {
+        ctx.record_truncation(&ctx.root.join(directory), SOURCE_FILE_CAP);
+        return Ok(Vec::new());
+    }
     let mut seeds = Vec::new();
     for group in partition(directory, files) {
         let mut entrypoints = BTreeSet::new();

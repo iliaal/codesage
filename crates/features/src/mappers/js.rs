@@ -921,15 +921,11 @@ fn next_app_routes_at(ctx: &MapperContext, package_rel: &str) -> Result<Vec<Feat
     } else {
         format!("{}/app/", package_rel.trim_end_matches('/'))
     };
-    for rel in ctx.walk_files(&app_dir, 5_000) {
-        let is_page = ends_with_any(&rel, &["/page.tsx", "/page.ts", "/page.jsx", "/page.js"]);
-        let is_route = ends_with_any(
-            &rel,
-            &["/route.tsx", "/route.ts", "/route.jsx", "/route.js"],
-        );
-        if !is_page && !is_route {
-            continue;
-        }
+    let pages = ["/page.tsx", "/page.ts", "/page.jsx", "/page.js"];
+    let handlers = ["/route.tsx", "/route.ts", "/route.jsx", "/route.js"];
+    let is_entry = |rel: &str| ends_with_any(rel, &pages) || ends_with_any(rel, &handlers);
+    for rel in ctx.walk_files_matching(&app_dir, 5_000, is_entry) {
+        let is_page = ends_with_any(&rel, &pages);
         let inside_app = rel.strip_prefix(&pkg_path_prefix).unwrap_or(&rel);
         let segments: Vec<String> = inside_app
             .rsplit_once('/')
@@ -1000,10 +996,9 @@ fn next_pages_routes_at(ctx: &MapperContext, package_rel: &str) -> Result<Vec<Fe
     } else {
         format!("{}/pages/", package_rel.trim_end_matches('/'))
     };
-    for rel in ctx.walk_files(&pages_dir, 5_000) {
-        if !ends_with_any(&rel, &[".tsx", ".ts", ".jsx", ".js"]) {
-            continue;
-        }
+    for rel in ctx.walk_files_matching(&pages_dir, 5_000, |rel| {
+        ends_with_any(rel, &[".tsx", ".ts", ".jsx", ".js"])
+    }) {
         // Next.js convention files are not URL routes.
         let basename = rel.rsplit('/').next().unwrap_or(&rel);
         let stem = basename.rsplit_once('.').map_or(basename, |(head, _)| head);

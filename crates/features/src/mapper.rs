@@ -24,16 +24,19 @@ use crate::mappers::{
     python::PythonMapper,
     rust::RustMapper,
     shared::walk_files_bounded,
-    types::{FeatureMapper, FeatureSeed, MapperContext},
+    types::{FeatureMapper, FeatureSeed, LimitReached, MapperContext},
 };
 use crate::nearby_tests::{TestFileIndex, nearby_tests_indexed};
 
-/// Mapping stats and one `"<mapper>: <error>"` entry per failed mapper.
-/// Any mapper failure makes the run partial and prevents stale-feature deletion.
+/// Mapping stats and one `"<mapper>: <note>"` entry per problem. Either kind
+/// makes the run partial, which keeps stored features the run did not emit.
 #[derive(Debug, Clone)]
 pub struct FeatureMapOutcome {
     pub stats: FeatureMapStats,
     pub mapper_errors: Vec<String>,
+    /// File limits that cut a mapper short. They recur on every pass over the
+    /// same tree, so callers warn about them but must not fail or retry.
+    pub reached_limits: Vec<String>,
 }
 
 /// Run every registered mapper, build `FeatureRecord`s from seeds, persist
@@ -54,7 +57,8 @@ pub fn map_features(
 ///
 /// Persist collected seeds even if a mapper fails, but skip stale-feature
 /// deletion to retain that mapper's existing features until a clean run.
-/// Failures appear in [`FeatureMapOutcome::mapper_errors`].
+/// Failures appear in [`FeatureMapOutcome::mapper_errors`]. A pass that only
+/// reached file limits still deletes features whose entry path is gone.
 pub fn map_features_detailed(
     root: &Path,
     db: &Database,
@@ -70,6 +74,7 @@ pub fn map_features_detailed(
     let mut seeds = collected.seeds;
     let mut incomplete_mappers = collected.incomplete_mappers;
     let mut mapper_errors = collected.errors;
+    let mut reached_limits = collected.reached_limits;
     let mut keep_ids: Vec<String> = Vec::with_capacity(seeds.len());
     let mut created = 0usize;
     let mut updated = 0usize;
@@ -96,8 +101,7 @@ pub fn map_features_detailed(
     }
     let walk_incomplete = walk_truncated || walk_had_errors;
     let test_index = TestFileIndex::build(&all_files);
-    let java_boundaries_skipped =
-        walk_incomplete || mapper_errors.iter().any(|error| error.starts_with("java:"));
+    let java_boundaries_skipped = walk_incomplete || incomplete_mappers.contains("java");
     let java_boundary_updates = if java_boundaries_skipped {
         Vec::new()
     } else {
@@ -119,7 +123,12 @@ pub fn map_features_detailed(
         }) {
             Ok(updates) => updates,
             Err(error) => {
-                mapper_errors.push(format!("java: {error:#}"));
+                let note = format!("java: {error:#}");
+                if error.is::<LimitReached>() {
+                    reached_limits.push(note);
+                } else {
+                    mapper_errors.push(note);
+                }
                 incomplete_mappers.insert("java");
                 seeds.retain(|item| item.seed.source != "java-maven-role");
                 Vec::new()
@@ -132,7 +141,8 @@ pub fn map_features_detailed(
     ctx.clear_walk_issues();
     let route_refs = laravel_route_handler_refs(&ctx)?;
     let route_ref_issues = ctx.take_walk_issues();
-    let route_refs_incomplete = !route_ref_issues.is_empty();
+    let route_ref_limits = ctx.take_reached_limits();
+    let route_refs_incomplete = !route_ref_issues.is_empty() || !route_ref_limits.is_empty();
     for note in route_ref_issues {
         tracing::warn!(mapper = "php", issue = %note, "Laravel route handler discovery incomplete");
         let prefixed = format!("php: {note}");
@@ -140,7 +150,13 @@ pub fn map_features_detailed(
             mapper_errors.push(prefixed);
         }
     }
-    let any_mapper_errored = !mapper_errors.is_empty();
+    for note in route_ref_limits {
+        let prefixed = format!("php: {note}");
+        if !reached_limits.contains(&prefixed) {
+            reached_limits.push(prefixed);
+        }
+    }
+    let partial_pass = !mapper_errors.is_empty() || !reached_limits.is_empty();
     let mut removed = 0usize;
     db.execute_batch(|db| {
         for (id, boundaries) in &java_boundary_updates {
@@ -170,7 +186,7 @@ pub fn map_features_detailed(
         }
         let mut stored_by_canonical: BTreeMap<CanonicalRecordIdentity, Vec<FeatureRecord>> =
             BTreeMap::new();
-        if any_mapper_errored {
+        if partial_pass {
             for stored in db.list_features(None, None, None, 0)? {
                 stored_by_canonical
                     .entry(canonical_record_identity(&stored))
@@ -260,9 +276,9 @@ pub fn map_features_detailed(
             }
         }
 
-        if any_mapper_errored {
+        if partial_pass {
             tracing::warn!(
-                "one or more mappers errored — skipping stale-feature GC to avoid deleting valid rows from an incomplete pass; still applying explicit exclusions"
+                "incomplete mapping pass — keeping stored features it did not emit; still applying explicit exclusions"
             );
             let emitted_ids: BTreeSet<&str> = keep_ids.iter().map(String::as_str).collect();
             let mut retain_ids: Vec<String> = keep_ids.clone();
@@ -286,6 +302,11 @@ pub fn map_features_detailed(
                     continue;
                 }
                 if entry_path_is_excluded(root, &ctx, &stored) {
+                    continue;
+                }
+                // Limits recur, so a skipped GC would keep deleted features for good.
+                // After an error, a missing path may only be unreachable.
+                if mapper_errors.is_empty() && entry_path_is_gone(root, &stored) {
                     continue;
                 }
                 let prev_files_len = stored.files.len();
@@ -333,7 +354,13 @@ pub fn map_features_detailed(
             total_features: db.feature_count()?,
         },
         mapper_errors,
+        reached_limits,
     })
+}
+
+fn entry_path_is_gone(root: &Path, record: &FeatureRecord) -> bool {
+    std::fs::symlink_metadata(root.join(&record.entry_path))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 struct CollectedSeed {
@@ -345,8 +372,9 @@ struct CollectedSeeds {
     seeds: Vec<CollectedSeed>,
     /// Mappers whose traversal hit a cap or error during this pass.
     incomplete_mappers: BTreeSet<&'static str>,
-    /// Non-empty on a partial pass, which must not delete stale features.
+    /// Failures, as opposed to file limits, of a partial pass.
     errors: Vec<String>,
+    reached_limits: Vec<String>,
 }
 
 fn default_mappers() -> Vec<Box<dyn FeatureMapper>> {
@@ -374,6 +402,7 @@ fn collect_seeds_from(
     let mut all: Vec<CollectedSeed> = Vec::new();
     let mut incomplete_mappers: BTreeSet<&'static str> = BTreeSet::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut reached_limits: Vec<String> = Vec::new();
     for m in mappers {
         let name = m.name();
         ctx.clear_walk_issues();
@@ -383,14 +412,22 @@ fn collect_seeds_from(
                     s.into_iter()
                         .map(|seed| CollectedSeed { mapper: name, seed }),
                 );
-                let issues = ctx.take_walk_issues();
-                if !issues.is_empty() {
-                    incomplete_mappers.insert(name);
-                }
-                for note in issues {
+                for note in ctx.take_walk_issues() {
                     tracing::warn!(mapper = name, issue = %note, "mapper pass incomplete");
+                    incomplete_mappers.insert(name);
                     errors.push(format!("{name}: {note}"));
                 }
+                for note in ctx.take_reached_limits() {
+                    tracing::warn!(mapper = name, limit = %note, "mapper reached a file limit");
+                    incomplete_mappers.insert(name);
+                    reached_limits.push(format!("{name}: {note}"));
+                }
+            }
+            Err(e) if e.is::<LimitReached>() => {
+                ctx.clear_walk_issues();
+                incomplete_mappers.insert(name);
+                tracing::warn!(mapper = name, limit = %e, "mapper reached a file limit");
+                reached_limits.push(format!("{name}: {e}"));
             }
             Err(e) => {
                 ctx.clear_walk_issues();
@@ -418,6 +455,7 @@ fn collect_seeds_from(
         seeds: out,
         incomplete_mappers,
         errors,
+        reached_limits,
     })
 }
 
@@ -1705,6 +1743,53 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_that_only_reached_a_limit_drops_features_of_deleted_files() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write(root, "artisan", "#!/usr/bin/env php\n");
+        write(
+            root,
+            "composer.json",
+            r#"{"name":"acme/app","require":{"laravel/framework":"^11.0"}}"#,
+        );
+        for i in 1..=500 {
+            write(
+                root,
+                &format!("app/Http/Controllers/C{i:04}Controller.php"),
+                "<?php\n",
+            );
+        }
+        write(root, "app/Services/Kept.php", "<?php\n");
+        write(root, "app/Services/Deleted.php", "<?php\n");
+        let db = Database::open_in_memory().unwrap();
+        let initial = map_features_detailed(root, &db, &[]).unwrap();
+        assert!(initial.reached_limits.is_empty());
+
+        // The new first controller pushes C0500 past the limit.
+        write(root, "app/Http/Controllers/C0000Controller.php", "<?php\n");
+        std::fs::remove_file(root.join("app/Services/Deleted.php")).unwrap();
+        let after = map_features_detailed(root, &db, &[]).unwrap();
+
+        assert!(after.mapper_errors.is_empty(), "{:?}", after.mapper_errors);
+        assert_eq!(after.reached_limits.len(), 1, "{:?}", after.reached_limits);
+        assert_eq!(after.stats.removed, 1);
+        let entries: BTreeSet<String> = db
+            .list_features(None, Some(Language::Php), None, 0)
+            .unwrap()
+            .into_iter()
+            .map(|feature| feature.entry_path)
+            .collect();
+        for kept in [
+            "app/Services/Kept.php",
+            "app/Http/Controllers/C0000Controller.php",
+            "app/Http/Controllers/C0500Controller.php",
+        ] {
+            assert!(entries.contains(kept), "{kept}");
+        }
+        assert!(!entries.contains("app/Services/Deleted.php"));
+    }
+
+    #[test]
     fn truncated_non_excluded_walk_skips_stale_feature_gc() {
         let dir = tempdir().unwrap();
         let root = dir.path();
@@ -1737,10 +1822,15 @@ mod tests {
         let truncated = map_features_detailed(root, &db, &[]).unwrap();
         assert!(
             truncated
-                .mapper_errors
+                .reached_limits
                 .iter()
                 .any(|err| err.starts_with("js:") && err.contains("10000-file limit")),
-            "expected js walk truncation error, got {:?}",
+            "expected js walk limit, got {:?}",
+            truncated.reached_limits
+        );
+        assert!(
+            truncated.mapper_errors.is_empty(),
+            "{:?}",
             truncated.mapper_errors
         );
         assert_eq!(
@@ -1825,11 +1915,11 @@ mod tests {
         let after = map_features_detailed(root, &db, &[]).unwrap();
         assert!(
             after
-                .mapper_errors
+                .reached_limits
                 .iter()
                 .any(|e| e.starts_with("php:") && e.contains("500-file limit")),
-            "expected php controller 500-file limit error, got {:?}",
-            after.mapper_errors
+            "expected php controller 500-file limit, got {:?}",
+            after.reached_limits
         );
         assert_eq!(after.stats.removed, 0);
         let mig_after = db
@@ -1865,11 +1955,11 @@ mod tests {
         let excluded_pass = map_features_detailed(root, &db, &[target_path.to_string()]).unwrap();
         assert!(
             excluded_pass
-                .mapper_errors
+                .reached_limits
                 .iter()
                 .any(|e| e.starts_with("php:") && e.contains("500-file limit")),
             "{:?}",
-            excluded_pass.mapper_errors
+            excluded_pass.reached_limits
         );
         let mig_excluded = db
             .load_feature(&mig_before.feature_id)
@@ -2056,7 +2146,7 @@ mod tests {
         }
         let partial = map_features_detailed(root, &db, &["src/drop_me.js".to_string()]).unwrap();
         assert!(
-            !partial.mapper_errors.is_empty(),
+            !partial.reached_limits.is_empty(),
             "test precondition: pass must be incomplete"
         );
         assert!(
@@ -2265,9 +2355,9 @@ mod tests {
 
         let after = map_features_detailed(root, &db, &[]).unwrap();
         assert!(
-            after.mapper_errors.iter().any(|e| e.starts_with("php:")),
-            "expected php incomplete error, got {:?}",
-            after.mapper_errors
+            after.reached_limits.iter().any(|e| e.starts_with("php:")),
+            "expected php limit, got {:?}",
+            after.reached_limits
         );
         let groups_after = db
             .list_features(None, Some(Language::Php), Some("source-group"), 50)
@@ -2332,19 +2422,19 @@ mod tests {
         let after_other_err = map_features_detailed(root, &db, &[]).unwrap();
         assert!(
             !after_other_err
-                .mapper_errors
+                .reached_limits
                 .iter()
                 .any(|e| e.starts_with("php:")),
             "php should be clean: {:?}",
-            after_other_err.mapper_errors
+            after_other_err.reached_limits
         );
         assert!(
             after_other_err
-                .mapper_errors
+                .reached_limits
                 .iter()
                 .any(|e| e.starts_with("js:")),
-            "js error should trigger incomplete GC path: {:?}",
-            after_other_err.mapper_errors
+            "js limit should trigger incomplete GC path: {:?}",
+            after_other_err.reached_limits
         );
         let repartitioned = db
             .list_features(None, Some(Language::Php), Some("source-group"), 50)
@@ -2402,7 +2492,7 @@ mod tests {
         write(root, "ext/demo/new.c", "PHP_FUNCTION(new_fn) {}\n");
         write_controller_overflow(root);
         let after = map_features_detailed(root, &db, &["ext/demo/old.c".to_string()]).unwrap();
-        assert!(after.mapper_errors.iter().any(|e| e.starts_with("php:")));
+        assert!(after.reached_limits.iter().any(|e| e.starts_with("php:")));
 
         let groups = db
             .list_features(None, Some(Language::Php), Some("source-group"), 20)
@@ -2453,6 +2543,7 @@ mod tests {
             std::fs::write(noise_dir.join(format!("f_{i:05}.js")), "").unwrap();
         }
 
+        write(root, "sub/main.c", "int helper;\n");
         let db = Database::open_in_memory().unwrap();
         // Seed a legacy row whose entry_path uses `sub/../hidden.c`, plus a second
         // retained feature owning `sub/../hidden.c` with a ProcessExec boundary.
@@ -2526,7 +2617,7 @@ mod tests {
 
         let partial = map_features_detailed(root, &db, &["hidden.c".to_string()]).unwrap();
         assert!(
-            !partial.mapper_errors.is_empty(),
+            !partial.reached_limits.is_empty(),
             "precondition: pass must be partial"
         );
         assert!(
@@ -2729,7 +2820,7 @@ mod tests {
         .unwrap();
 
         let outcome = map_features_detailed(root, &db, &[]).unwrap();
-        assert!(outcome.mapper_errors.iter().any(|e| e.starts_with("php:")));
+        assert!(outcome.reached_limits.iter().any(|e| e.starts_with("php:")));
         let group = db
             .load_feature(&empty_group_id)
             .unwrap()

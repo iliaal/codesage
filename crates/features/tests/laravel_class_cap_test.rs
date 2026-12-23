@@ -16,7 +16,7 @@ fn large_laravel_class_directories_do_not_fail_the_pass() {
         r#"{"name":"acme/app","require":{"laravel/framework":"^11.0"}}"#,
     );
     for (class_dir, files) in [
-        ("app/Services", 1_001),
+        ("app/Services", 4_000),
         ("app/Http/Controllers", 501),
         ("app/Http/Requests", 501),
         ("app/Console/Commands", 501),
@@ -30,9 +30,8 @@ fn large_laravel_class_directories_do_not_fail_the_pass() {
     let outcome = map_features_detailed(root, &db, &[]).unwrap();
 
     assert!(
-        outcome.mapper_errors.is_empty(),
-        "{:?}",
-        outcome.mapper_errors
+        outcome.mapper_errors.is_empty() && outcome.reached_limits.is_empty(),
+        "{outcome:?}"
     );
-    assert!(outcome.stats.total_features >= 2_504, "{:?}", outcome.stats);
+    assert!(outcome.stats.total_features >= 5_503, "{:?}", outcome.stats);
 }

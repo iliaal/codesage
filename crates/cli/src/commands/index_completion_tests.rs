@@ -246,6 +246,24 @@ fn partial_mapper(
     Ok(outcome)
 }
 
+fn limited_mapper(
+    root: &Path,
+    db: &Database,
+    excludes: &[String],
+) -> Result<codesage_features::FeatureMapOutcome> {
+    let mut outcome = codesage_features::map_features_detailed(root, db, excludes)?;
+    outcome.reached_limits.push("php: 1-file limit".into());
+    Ok(outcome)
+}
+
+#[test]
+fn a_reached_mapper_limit_completes_the_index_and_advances_the_skip_marker() {
+    let fixture = Fixture::new();
+    let result = fixture.run(false, Some(limited_mapper), None);
+    assert_eq!(crate::exit_code_for(&result), 0, "{result:?}");
+    assert!(read_feature_map_state(fixture.root()).is_some());
+}
+
 #[test]
 fn partial_mapper_pass_retains_independent_work_and_retries_without_source_changes() {
     let fixture = Fixture::new();

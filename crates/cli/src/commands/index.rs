@@ -833,6 +833,9 @@ pub(crate) fn cmd_map(json: bool) -> Result<()> {
     for err in &outcome.mapper_errors {
         eprintln!("warning: feature mapper failed: {err}");
     }
+    for limit in &outcome.reached_limits {
+        eprintln!("warning: feature map incomplete: {limit}");
+    }
     let stats = outcome.stats;
     if json {
         println!("{}", serde_json::to_string_pretty(&stats)?);

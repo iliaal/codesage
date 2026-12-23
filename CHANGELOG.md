@@ -4,7 +4,8 @@
 
 - Concurrent `codesage` commands on one project no longer fail now and then with `failed to open index database: No such file or directory` when another process closes the index and SQLite deletes its `-wal` and `-shm` files.
 - Rust receiver-method links recognize derive paths containing whitespace, comments, or raw identifiers. The next `codesage index` reparses existing files.
-- `codesage index` no longer reports `index incomplete` on every run for Laravel apps with more than 1,000 PHP files in `app/Services`, `app/Jobs`, or `app/Models`, or more than 500 in the controller, request, or command directories.
+- `codesage index` no longer fails with `index incomplete` on every run once a project outgrows a file limit of the feature map. It warns, keeps the stored features, and removes those of deleted files.
+- The feature map covers up to 10,000 PHP files per Laravel class directory, such as `app/Services` or `app/Http/Controllers`. The limit was 1,000 or 500.
 
 ## [0.62.0] - 2026-12-22
 
