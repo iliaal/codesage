@@ -180,6 +180,7 @@ fn is_declaration_group(node: &Node) -> bool {
             | "field_declaration"
             | "const_declaration"
             | "var_declaration"
+            | "var_spec_list"
             | "type_declaration"
             | "type_definition"
             | "lexical_declaration"

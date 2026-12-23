@@ -25,3 +25,10 @@
   (var_declaration
     (var_spec
       name: (identifier) @name) @def))
+
+; Pattern 6: Each variable in a parenthesized package-level var group → Constant
+(source_file
+  (var_declaration
+    (var_spec_list
+      (var_spec
+        name: (identifier) @name) @def)))

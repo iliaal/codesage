@@ -2,6 +2,7 @@
 
 ### Fixed
 
+- Go package variables declared in a parenthesized `var (...)` block now appear in symbol lookup, references, and impact analysis after reindexing.
 - Concurrent `codesage` commands on one project no longer fail now and then with `failed to open index database: No such file or directory` when another process closes the index and SQLite deletes its `-wal` and `-shm` files.
 - Rust receiver-method links recognize derive paths containing whitespace, comments, or raw identifiers. The next `codesage index` reparses existing files.
 - `codesage index` no longer reports `index incomplete` on every run for Laravel apps with more than 1,000 PHP files in `app/Services`, `app/Jobs`, or `app/Models`, or more than 500 in the controller, request, or command directories.
