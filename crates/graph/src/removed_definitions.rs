@@ -23,6 +23,7 @@ use codesage_protocol::{
     Visibility,
 };
 use codesage_storage::Database;
+use rayon::prelude::*;
 
 use crate::drift::{git_output, git_output_with_stdin};
 use crate::go_modules::GoResolution;
@@ -202,31 +203,11 @@ fn check_with_git_deadline(
     let mut post: Vec<(String, Option<ParsedFile>, String)> = Vec::new();
     let mut removed_names: BTreeMap<String, HashSet<String>> = BTreeMap::new();
     let mut reexported: HashMap<String, Reexports> = HashMap::new();
-    for file in &patch_files {
+    for (file, versions) in patch_files.iter().zip(parse_versions(&patch_files)) {
         codesage_protocol::work::checkpoint()?;
-        let working = match &file.working {
-            Some(bytes) => match parse(&file.path, file.language, bytes) {
-                Some(parsed) => Some((parsed, bytes)),
-                None => {
-                    gaps.unreadable.push(file.path.clone());
-                    continue;
-                }
-            },
-            None => None,
-        };
-        let head = if file.unchanged {
-            None
-        } else {
-            match &file.head {
-                Some(bytes) => match parse(&file.path, file.language, bytes) {
-                    Some(parsed) => Some((parsed, bytes)),
-                    None => {
-                        gaps.unreadable.push(file.path.clone());
-                        continue;
-                    }
-                },
-                None => None,
-            }
+        let (Some(working), Some(head)) = versions else {
+            gaps.unreadable.push(file.path.clone());
+            continue;
         };
         if !file.unchanged
             && let Some((head, _)) = &head
@@ -1311,6 +1292,36 @@ fn still_spelled(
         .is_some_and(|source| source.contains(tail))
 }
 
+/// One version of a patch file: `None` when it cannot be parsed, `Some(None)`
+/// when there is no such version to compare.
+type ParsedVersion<'a> = Option<Option<(ParsedFile, &'a Vec<u8>)>>;
+
+/// Working-tree and HEAD version of every patch file, parsed side by side.
+fn parse_versions(files: &[PatchFile]) -> Vec<(ParsedVersion<'_>, ParsedVersion<'_>)> {
+    let control = codesage_protocol::work::current();
+    let version = |file: &PatchFile, bytes: Option<&'_ Vec<u8>>| match bytes {
+        Some(bytes) => {
+            let _scope = control.as_ref().map(|control| control.enter());
+            parse(&file.path, file.language, bytes).map(Some)
+        }
+        None => Some(None),
+    };
+    files
+        .par_iter()
+        .map(|file| {
+            let head = file.head.as_ref().filter(|_| !file.unchanged);
+            let (working, parsed_head) = rayon::join(
+                || version(file, file.working.as_ref()),
+                || version(file, head),
+            );
+            (
+                working.map(|parsed| parsed.zip(file.working.as_ref())),
+                parsed_head.map(|parsed| parsed.zip(head)),
+            )
+        })
+        .collect()
+}
+
 fn parse(path: &str, language: Language, bytes: &[u8]) -> Option<ParsedFile> {
     let info = FileInfo {
         path: path.to_string(),
@@ -1318,7 +1329,12 @@ fn parse(path: &str, language: Language, bytes: &[u8]) -> Option<ParsedFile> {
         content_hash: content_hash(bytes),
         is_test: codesage_parser::discover::is_test_like_path(path),
     };
-    let context = JavaTypeContext::from_sources(&[(path, bytes)]).ok()?;
+    std::str::from_utf8(bytes).ok()?;
+    let context = if language == Language::Java {
+        JavaTypeContext::from_sources(&[(path, bytes)]).ok()?
+    } else {
+        JavaTypeContext::default()
+    };
     parse_source(&info, bytes, &context).ok()
 }
 
@@ -1836,6 +1852,25 @@ mod tests {
                 .evidence
                 .iter()
                 .any(|e| e.contains("by name alone") && e.contains("other.js")),
+            "{objection:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_that_nests_too_deeply_as_java_is_checked_in_its_own_language() {
+        let sum = vec!["1"; 200].join(" + ");
+        let lib = format!("TOTAL = {sum}\n\ndef used(x):\n    return x\n");
+        let caller = "from lib import used\n\ndef f1():\n    return used(1)\n";
+        let (root, path) = repo(&[("lib.py", &lib), ("u1.py", caller)]);
+        let db = Database::open_read_only(&path).unwrap();
+        write(root.path(), "lib.py", &format!("TOTAL = {sum}\n"));
+        let objection = removed(&db, root.path(), &["lib.py"]).expect("removed definition");
+        assert_eq!(objection.files, ["u1.py"]);
+        assert!(
+            objection
+                .evidence
+                .iter()
+                .all(|line| !line.contains("could not read or parse")),
             "{objection:?}"
         );
     }

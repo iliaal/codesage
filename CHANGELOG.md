@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### Changed
+
+- `review-inputs` and `rehearse` take less time on uncommitted patches, on average 2.5 seconds instead of 3.2 for 24 patches in a PHP project of 7,300 files.
+
+### Fixed
+
+- `review-inputs` and `rehearse` check every patch file they can parse for removed definitions. A long array or expression in a language other than Java could get its file reported as unreadable and skipped.
+
 ## [0.65.4] - 2026-12-24
 
 ### Changed
