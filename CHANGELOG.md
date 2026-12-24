@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- Search for one name, such as `read_block` or `Reader::open`, puts its definition first in C and C++ too, where no keyword marks a function definition. A name that is a plain lowercase word, such as `init`, still searches as text. On 210 names from eight projects, the defining file comes first for 89.5% instead of 81.9%.
+
 ### Fixed
 
 - Go package variables declared in a parenthesized `var (...)` block now appear in symbol lookup, references, and impact analysis after reindexing. The blank name `_` is no longer indexed as a Go constant or variable.

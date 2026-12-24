@@ -1028,7 +1028,8 @@ pub fn search_page_with_rerank_defaults(
     // Boost declarations after blending: the boost is several times the top score,
     // and scaling the scores for the blend would flatten it to 1.0.
     if definition_boost_enabled() {
-        apply_definition_boost(&mut results, &req.query);
+        let definitions = indexed_definitions(db, &results, &req.query)?;
+        apply_definition_boost(&mut results, &req.query, &definitions);
     }
     finish_trace_stage(
         &mut results,
@@ -1353,6 +1354,9 @@ const DEFINITION_KEYWORDS: &[&str] = &[
 
 const DEFINITION_BOOST_MULTIPLIER: f32 = 3.0;
 const DEFINITION_FILE_STEM_BONUS: f32 = 1.5;
+/// Index-placed definitions boosted per query, best scored first: a name
+/// defined in many places must leave room for other results.
+const MAX_BOOSTED_INDEXED_DEFINITIONS: usize = 5;
 // Embedded symbols get half strength: prose queries may want surrounding context.
 const EMBEDDED_SYMBOL_BOOST_SCALE: f32 = 0.5;
 
@@ -1459,7 +1463,85 @@ fn compile_definition_pattern(symbol_name: &str) -> Option<Regex> {
     Regex::new(&pattern).ok()
 }
 
-fn apply_definition_boost(results: &mut [SearchResult], query: &str) {
+/// File and first line of each definition of a query that is one bare or
+/// qualified name, as far as the annotated candidates hold it. A C function has
+/// no declaration keyword, so its text alone does not show that it is one.
+fn indexed_definitions(
+    db: &Database,
+    results: &[SearchResult],
+    query: &str,
+) -> Result<Vec<(String, u32)>> {
+    if !is_symbol_query(query) {
+        return Ok(Vec::new());
+    }
+    let joined = |name: &str| name.replace("->", "::").replace(['\\', '.'], "::");
+    let wanted = joined(query.trim());
+    let qualified_tail = format!("::{wanted}");
+    let is_wanted = |name: &str, qualified: &str| {
+        let qualified = joined(qualified);
+        name == wanted || qualified == wanted || qualified.ends_with(&qualified_tail)
+    };
+    let mut files: Vec<String> = results
+        .iter()
+        .filter(|r| {
+            r.symbols
+                .iter()
+                .any(|s| is_wanted(&s.name, &s.qualified_name))
+        })
+        .map(|r| r.file_path.clone())
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(db
+        .symbols_for_files(&files)?
+        .into_values()
+        .flatten()
+        .filter(|s| is_wanted(&s.name, &s.qualified_name))
+        .map(|s| (s.file_path, s.line_start))
+        .collect())
+}
+
+/// Candidates that hold the first line of an indexed definition: the best one
+/// per definition, product code before tests, at most
+/// [`MAX_BOOSTED_INDEXED_DEFINITIONS`].
+fn definition_holders(results: &[SearchResult], definitions: &[(String, u32)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..results.len()).collect();
+    order.sort_by(|&a, &b| {
+        let is_test = |r: &SearchResult| codesage_parser::discover::is_test_like_path(&r.file_path);
+        is_test(&results[a])
+            .cmp(&is_test(&results[b]))
+            .then_with(|| results[b].score.total_cmp(&results[a].score))
+    });
+    let mut covered: HashSet<&(String, u32)> = HashSet::new();
+    let mut holders = Vec::new();
+    for index in order {
+        let r = &results[index];
+        let held: Vec<_> = definitions
+            .iter()
+            .filter(|(file, line)| {
+                *file == r.file_path && (r.start_line..=r.end_line).contains(line)
+            })
+            .filter(|definition| !covered.contains(definition))
+            .collect();
+        if !held.is_empty() {
+            covered.extend(held);
+            holders.push(index);
+            if holders.len() == MAX_BOOSTED_INDEXED_DEFINITIONS {
+                break;
+            }
+        }
+    }
+    holders
+}
+
+fn apply_definition_boost(
+    results: &mut [SearchResult],
+    query: &str,
+    definitions: &[(String, u32)],
+) {
     if results.is_empty() {
         return;
     }
@@ -1498,13 +1580,15 @@ fn apply_definition_boost(results: &mut [SearchResult], query: &str) {
             .collect::<Vec<_>>()
     });
 
+    let holders = definition_holders(results, definitions);
+
     for symbol_name in &symbols {
         let Some(pattern) = build_definition_pattern(symbol_name) else {
             continue;
         };
         let symbol_lower = symbol_name.to_lowercase();
         for (index, r) in results.iter_mut().enumerate() {
-            if !pattern.is_match(&r.content) {
+            if !holders.contains(&index) && !pattern.is_match(&r.content) {
                 continue;
             }
             let mut boost = boost_unit;
@@ -4243,8 +4327,8 @@ mod symbol_boost_tests {
 #[cfg(test)]
 mod definition_boost_tests {
     use super::{
-        SearchResult, apply_definition_boost, build_definition_pattern, extract_symbol_name,
-        is_symbol_query,
+        SearchResult, apply_definition_boost, build_definition_pattern, definition_holders,
+        extract_symbol_name, is_symbol_query,
     };
 
     fn mk(file: &str, content: &str, score: f32) -> SearchResult {
@@ -4328,7 +4412,7 @@ mod definition_boost_tests {
             mk("src/uses.rs", "let x = FooBar::new();", 1.0),
             mk("src/foo_bar.rs", "pub struct FooBar { x: i32 }", 0.5),
         ];
-        apply_definition_boost(&mut rs, "FooBar");
+        apply_definition_boost(&mut rs, "FooBar", &[]);
         assert_eq!(rs[0].file_path, "src/foo_bar.rs");
         assert!(rs[0].score > rs[1].score);
     }
@@ -4341,7 +4425,7 @@ mod definition_boost_tests {
             "pub struct FooBar { x: i32 }",
             original_score,
         )];
-        apply_definition_boost(&mut rs, "how does foo work");
+        apply_definition_boost(&mut rs, "how does foo work", &[]);
         assert_eq!(rs[0].score, original_score);
     }
 
@@ -4351,7 +4435,7 @@ mod definition_boost_tests {
             mk("src/uses.rs", "let x = StateManager::new();", 1.0),
             mk("src/state.rs", "pub struct StateManager { v: u32 }", 0.5),
         ];
-        apply_definition_boost(&mut rs, "how does StateManager initialize?");
+        apply_definition_boost(&mut rs, "how does StateManager initialize?", &[]);
         assert_eq!(rs[0].file_path, "src/state.rs");
         assert!(rs[0].score > rs[1].score);
     }
@@ -4378,7 +4462,11 @@ mod definition_boost_tests {
             ),
             mk("src/other.rs", "fn unrelated() {}", 0.5),
         ];
-        apply_definition_boost(&mut rs, "how do StateManager and LoginController interact?");
+        apply_definition_boost(
+            &mut rs,
+            "how do StateManager and LoginController interact?",
+            &[],
+        );
         assert_eq!(rs[2].file_path, "src/other.rs");
     }
 
@@ -4392,15 +4480,82 @@ mod definition_boost_tests {
             ),
             mk("src/other.rs", "pub struct LoginController;", 0.5),
         ];
-        apply_definition_boost(&mut rs, "LoginController");
+        apply_definition_boost(&mut rs, "LoginController", &[]);
         assert_eq!(rs[0].file_path, "src/login_controller.rs");
         assert!(rs[0].score > rs[1].score);
     }
 
     #[test]
+    fn an_indexed_definition_is_boosted_without_a_declaration_keyword() {
+        let chunk = |path: &str, first: u32, score: f32| SearchResult {
+            start_line: first,
+            end_line: first + 9,
+            ..mk(path, "static int read_block(int n)", score)
+        };
+        let mut rs = vec![
+            chunk("src/caller.c", 1, 1.0),
+            chunk("src/block.c", 1, 0.6),
+            chunk("src/block.c", 11, 0.5),
+        ];
+        apply_definition_boost(&mut rs, "read_block", &[("src/block.c".into(), 12)]);
+        let order: Vec<_> = rs
+            .iter()
+            .map(|r| (r.file_path.as_str(), r.start_line))
+            .collect();
+        assert_eq!(
+            order,
+            [("src/block.c", 11), ("src/caller.c", 1), ("src/block.c", 1)]
+        );
+    }
+
+    #[test]
+    fn a_name_defined_in_many_places_leaves_room_for_other_results() {
+        let mut rs: Vec<_> = (0..12)
+            .map(|i| {
+                mk(
+                    &format!("ext{i}/init.c"),
+                    "static int init(void)",
+                    0.5 - i as f32 / 100.0,
+                )
+            })
+            .chain((0..6).map(|i| mk(&format!("docs/start{i}.c"), "run(init);", 0.6)))
+            .collect();
+        let definitions: Vec<_> = (0..12).map(|i| (format!("ext{i}/init.c"), 1)).collect();
+        apply_definition_boost(&mut rs, "do_init", &definitions);
+        let first_ten: Vec<_> = rs[..10].iter().map(|r| r.file_path.as_str()).collect();
+        assert_eq!(
+            first_ten[..5],
+            [
+                "ext0/init.c",
+                "ext1/init.c",
+                "ext2/init.c",
+                "ext3/init.c",
+                "ext4/init.c"
+            ]
+        );
+        assert!(first_ten[5..].iter().all(|path| path.starts_with("docs/")));
+    }
+
+    #[test]
+    fn overlapping_passages_of_one_definition_and_tests_do_not_use_up_the_places() {
+        let at = |path: &str, first: u32, score: f32| SearchResult {
+            start_line: first,
+            end_line: first + 20,
+            ..mk(path, "", score)
+        };
+        let mut rs: Vec<_> = (0..5)
+            .map(|i| at(&format!("tests/t{i}.c"), 1, 0.9))
+            .collect();
+        rs.extend([at("src/a.c", 1, 0.4), at("src/a.c", 10, 0.3)]);
+        let mut definitions: Vec<_> = (0..5).map(|i| (format!("tests/t{i}.c"), 5)).collect();
+        definitions.push(("src/a.c".to_string(), 15));
+        assert_eq!(definition_holders(&rs, &definitions), [5, 0, 1, 2, 3]);
+    }
+
+    #[test]
     fn empty_results_is_noop() {
         let mut rs: Vec<SearchResult> = Vec::new();
-        apply_definition_boost(&mut rs, "FooBar");
+        apply_definition_boost(&mut rs, "FooBar", &[]);
         assert!(rs.is_empty());
     }
 
@@ -6556,6 +6711,79 @@ mod explanation_tests {
     }
 
     #[test]
+    fn a_bare_name_ranks_its_c_definition_before_nearer_callers() {
+        let db = Database::open_in_memory().unwrap();
+        for (path, text, near, name, qualified) in [
+            (
+                "src/block.c",
+                "static int read_block(int n)",
+                0.4,
+                "read_block",
+                "read_block",
+            ),
+            (
+                "src/reader.cpp",
+                "int Reader::read_block()",
+                0.5,
+                "read_block",
+                "Reader::read_block",
+            ),
+            (
+                "src/caller.c",
+                "x = read_block(1); y = read_block(2);",
+                0.0,
+                "run",
+                "run",
+            ),
+        ] {
+            let id = db
+                .upsert_file(&codesage_protocol::FileInfo {
+                    path: path.into(),
+                    language: Language::C,
+                    content_hash: path.into(),
+                    is_test: false,
+                })
+                .unwrap();
+            let symbol = Symbol {
+                name: name.into(),
+                qualified_name: qualified.into(),
+                kind: codesage_protocol::SymbolKind::Function,
+                file_path: path.into(),
+                line_start: 3,
+                line_end: 9,
+                col_start: 0,
+                col_end: 0,
+                rationale: Vec::new(),
+                visibility: None,
+                is_test: false,
+                signature: None,
+                overloaded: false,
+                same_line_overload: false,
+            };
+            db.insert_symbols(id, &[symbol]).unwrap();
+            db.insert_chunks(path, "c", &[(text, 1, 9, embedding(near).as_slice())])
+                .unwrap();
+        }
+        let rows = |query: &str| search(&db, &embedding(0.0), None, &request(query)).unwrap();
+        let first = |query: &str| rows(query)[0].file_path.clone();
+        assert_eq!(first("read_block"), "src/block.c");
+        assert_eq!(first("Reader::read_block"), "src/reader.cpp");
+
+        let sentence = "who runs read_block twice";
+        assert!(
+            indexed_definitions(&db, &rows(sentence), sentence)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            indexed_definitions(&db, &rows(sentence), "read_block")
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn lexical_only_admission_does_not_claim_a_dense_similarity() {
         let db = Database::open_in_memory().unwrap();
         db.insert_chunks(
@@ -6622,7 +6850,7 @@ mod explanation_tests {
         ];
         rows[2].start_line = 10;
         apply_symbol_boost(&mut rows, &["authhandler".into()]);
-        apply_definition_boost(&mut rows, "AuthHandler");
+        apply_definition_boost(&mut rows, "AuthHandler", &[]);
         let flags = TestFileFlags::heuristic(&rows);
         apply_path_penalties(&mut rows, "auth", &flags);
         apply_file_saturation(&mut rows);
