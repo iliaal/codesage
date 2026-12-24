@@ -108,6 +108,26 @@ fn build_rehearsal(
         ));
     }
 
+    // The branch comparison waits for Git, the scoring below for the index.
+    std::thread::scope(|scope| {
+        let overlap = scope.spawn(|| {
+            crate::branch_overlap::branch_overlap(root, files, REHEARSAL_BRANCH_OVERLAP_BUDGET)
+        });
+        rehearse_files(root, db, files, with_risk_reports, || {
+            overlap
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    })
+}
+
+fn rehearse_files(
+    root: &Path,
+    db: &Database,
+    files: &[String],
+    with_risk_reports: bool,
+    branch_overlap: impl FnOnce() -> codesage_protocol::BranchOverlapReport,
+) -> Result<(ReviewRehearsal, Option<RiskReports>)> {
     let mut objections: Vec<ReviewObjection> = Vec::new();
 
     let report = drift::check_drift(root, db);
@@ -456,8 +476,7 @@ fn build_rehearsal(
         });
     }
 
-    let overlap =
-        crate::branch_overlap::branch_overlap(root, files, REHEARSAL_BRANCH_OVERLAP_BUDGET);
+    let overlap = branch_overlap();
     if let Some(objection) = crate::branch_overlap::branch_overlap_objection(&overlap) {
         objections.push(objection);
     }

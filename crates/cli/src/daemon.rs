@@ -236,11 +236,28 @@ mod unix {
     }
 
     /// Find a listening daemon for this executable's identity without starting one.
+    /// A Git hook run by a timer lacks the shell's `CODESAGE_DAEMON_RUNTIME_DIR`,
+    /// so without that variable every default directory is tried. An explicit
+    /// directory is the only one used.
     pub(crate) fn running_daemon_socket() -> Option<PathBuf> {
-        let paths = DaemonPaths::for_current_exe(None).ok()?;
-        std::os::unix::net::UnixStream::connect(&paths.socket)
-            .is_ok()
-            .then_some(paths.socket)
+        let exe = std::env::current_exe().ok()?;
+        let explicit =
+            std::env::var_os("CODESAGE_DAEMON_RUNTIME_DIR").is_some_and(|dir| !dir.is_empty());
+        let candidates = candidate_runtime_dirs();
+        let dirs = if explicit {
+            &candidates[..1]
+        } else {
+            &candidates[..]
+        };
+        listening_socket_in(dirs, &exe)
+    }
+
+    fn listening_socket_in(dirs: &[PathBuf], exe: &Path) -> Option<PathBuf> {
+        dirs.iter()
+            .filter(|dir| matches!(runtime_dir_exists_and_is_valid(dir), Ok(true)))
+            .filter_map(|dir| DaemonPaths::for_exe(dir.clone(), exe).ok())
+            .map(|paths| paths.socket)
+            .find(|socket| std::os::unix::net::UnixStream::connect(socket).is_ok())
     }
 
     pub(crate) async fn run_mcp_shim(
@@ -1856,6 +1873,28 @@ mod unix {
                 "expected /tmp fallback, got {}",
                 resolved.display()
             );
+        }
+
+        #[test]
+        fn a_daemon_is_found_in_any_trusted_default_directory() {
+            let scratch = tempfile::tempdir().unwrap();
+            let exe = scratch.path().join("codesage-test-bin");
+            fs::write(&exe, "binary").unwrap();
+            let [absent, empty, live] =
+                ["absent", "empty", "live"].map(|name| scratch.path().join(name));
+            fs::create_dir(&empty).unwrap();
+            fs::create_dir(&live).unwrap();
+            let paths = DaemonPaths::for_exe(live.clone(), &exe).unwrap();
+            let dirs = [absent, empty, live.clone()];
+            assert_eq!(listening_socket_in(&dirs, &exe), None);
+
+            let _daemon = std::os::unix::net::UnixListener::bind(&paths.socket).unwrap();
+            assert_eq!(listening_socket_in(&dirs, &exe), Some(paths.socket));
+            assert_eq!(listening_socket_in(&dirs[..2], &exe), None);
+
+            let planted = scratch.path().join("planted");
+            std::os::unix::fs::symlink(&live, &planted).unwrap();
+            assert_eq!(listening_socket_in(&[planted], &exe), None);
         }
 
         #[test]

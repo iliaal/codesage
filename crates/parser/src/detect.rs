@@ -10,7 +10,7 @@ pub fn detect_language(path: &Path) -> Option<Language> {
 
 /// With `header_is_cpp`, `.h` maps to C++; `.c` always maps to C.
 pub fn detect_language_with_dialect(path: &Path, header_is_cpp: bool) -> Option<Language> {
-    let ext = path.extension()?.to_str()?;
+    let ext = extension(path)?;
     match ext {
         "php" => Some(Language::Php),
         "py" | "pyi" => Some(Language::Python),
@@ -31,6 +31,21 @@ pub fn detect_language_with_dialect(path: &Path, header_is_cpp: bool) -> Option<
         "go" => Some(Language::Go),
         _ => None,
     }
+}
+
+/// [`Path::extension`] as text. Candidate filters ask for the language of
+/// every same-named definition, so the usual `dir/name.ext` is read from the
+/// end of the string instead of through path components.
+fn extension(path: &Path) -> Option<&str> {
+    if let Some((stem, ext)) = path.to_str().and_then(|text| text.rsplit_once('.'))
+        && !ext.is_empty()
+        && !ext.contains(['/', '\\'])
+        && !stem.is_empty()
+        && !stem.ends_with(['/', '\\'])
+    {
+        return Some(ext);
+    }
+    path.extension()?.to_str()
 }
 
 /// Header extensions indexed as C or C++. Internal linkage in these files
@@ -93,6 +108,40 @@ mod tests {
                 detect_language_with_dialect(Path::new(&format!("x.{ext}")), false),
                 Some(Language::C | Language::Cpp)
             ));
+        }
+    }
+
+    #[test]
+    fn extension_equals_the_path_component_rule() {
+        for path in [
+            "app/a.php",
+            "a.php",
+            ".php",
+            "app/.php",
+            "app/a",
+            "app.d/a",
+            "app.d/a.b.rs",
+            "a..rs",
+            "..rs",
+            "..",
+            "app/..",
+            "app/a.",
+            "a.php/",
+            "app/a.php/.",
+            "a\\b.php",
+            "a.x\\b",
+            "",
+            "/",
+            ".",
+            "é.c",
+        ] {
+            let path = Path::new(path);
+            assert_eq!(
+                extension(path),
+                path.extension().and_then(|ext| ext.to_str()),
+                "{}",
+                path.display()
+            );
         }
     }
 

@@ -11,8 +11,9 @@ use codesage_protocol::{
 use codesage_storage::Database;
 
 use crate::bundle::{
-    CalleeContext, HeaderIncludeDeadline, HeaderIncludes, import_ref_targets_file_with_indexed,
-    import_refs_for_file, resolve_callee_definitions, resolve_callee_definitions_with_lookup,
+    CalleeContext, CallerImports, HeaderIncludeDeadline, HeaderIncludes, NamedDefinitions,
+    import_ref_targets_file_with_indexed, import_refs_for_file, resolve_callee_definitions,
+    resolve_callee_definitions_with_lookup,
 };
 use crate::resolver::{ResolveOptions, TargetError, matched_symbols, resolve_symbols};
 
@@ -116,7 +117,9 @@ pub(crate) struct WalkCache {
     /// once; later keys are charged only their own key bytes.
     reference_lists: HashMap<u64, Vec<Arc<Vec<Reference>>>>,
     resolutions: HashMap<(String, String), ResolvedDefinitions>,
-    caller_imports: HashMap<String, Arc<Vec<String>>>,
+    /// Import rows per caller file under their own budget: a walk returns to
+    /// the same callers for every name it resolves.
+    caller_imports: BudgetedMemo<String, CallerImports, { WalkCache::MAX_REFERENCE_BYTES }>,
     reference_bytes: usize,
     file_imports: Option<Arc<FileImports>>,
     python_indexed: Option<Arc<HashSet<String>>>,
@@ -281,7 +284,6 @@ impl WalkCache {
         self.references.len()
             + self.import_matches.len()
             + self.resolutions.len()
-            + self.caller_imports.len()
             + self.reference_candidates.len()
     }
 
@@ -711,30 +713,19 @@ impl WalkCache {
         ))
     }
 
-    fn caller_imports(&mut self, db: &Database, caller_file: &str) -> Result<Arc<Vec<String>>> {
+    fn caller_imports(&mut self, db: &Database, caller_file: &str) -> Result<Arc<CallerImports>> {
         codesage_protocol::work::checkpoint()?;
-        if let Some(imports) = self.caller_imports.get(caller_file) {
+        if let Some(imports) = self.caller_imports.rows.get(caller_file) {
             return Ok(Arc::clone(imports));
         }
         #[cfg(test)]
         {
             self.caller_import_loads += 1;
         }
-        let imports = Arc::new(import_refs_for_file(db, caller_file)?);
+        let imports = Arc::new(CallerImports::from(import_refs_for_file(db, caller_file)?));
         let key = caller_file.to_string();
-        let bytes = imports.iter().fold(
-            imports
-                .capacity()
-                .saturating_mul(std::mem::size_of::<String>())
-                .saturating_add(key.capacity()),
-            |bytes, import| bytes.saturating_add(import.capacity()),
-        );
-        if self.entry_count() < Self::MAX_SYMBOLS
-            && bytes <= Self::MAX_REFERENCE_BYTES.saturating_sub(self.reference_bytes)
-        {
-            self.reference_bytes += bytes;
-            self.caller_imports.insert(key, Arc::clone(&imports));
-        }
+        let bytes = imports.heap_bytes().saturating_add(key.capacity());
+        self.caller_imports.admit(key, &imports, bytes);
         Ok(imports)
     }
 
@@ -997,16 +988,23 @@ impl<K: std::hash::Hash + Eq, V, const MAX_BYTES: usize> BudgetedMemo<K, V, MAX_
 /// spells a name reads the same definitions before its own filters run, so a
 /// walk that resolves one name from many files hydrates its rows once.
 #[derive(Default)]
-struct SymbolsNamed(BudgetedMemo<String, Vec<Symbol>, { 32 * 1024 * 1024 }>);
+struct SymbolsNamed(BudgetedMemo<String, NamedDefinitions, { 32 * 1024 * 1024 }>);
 
 impl SymbolsNamed {
-    fn get(&mut self, db: &Database, name: &str) -> Result<Arc<Vec<Symbol>>> {
+    fn get(&mut self, db: &Database, name: &str) -> Result<Arc<NamedDefinitions>> {
         codesage_protocol::work::checkpoint()?;
         if let Some(rows) = self.0.rows.get(name) {
             return Ok(Arc::clone(rows));
         }
-        let rows = Arc::new(db.find_symbols(name, None)?);
-        let bytes = codesage_protocol::symbols_heap_bytes(&rows).saturating_add(name.len());
+        let symbols = db.find_symbols(name, None)?;
+        let bytes = codesage_protocol::symbols_heap_bytes(&symbols)
+            .saturating_add(
+                symbols
+                    .len()
+                    .saturating_mul(NamedDefinitions::PREPARED_BYTES_PER_SYMBOL),
+            )
+            .saturating_add(name.len());
+        let rows = Arc::new(NamedDefinitions::shared(symbols));
         self.0.admit(name.to_string(), &rows, bytes);
         Ok(rows)
     }
@@ -1828,12 +1826,13 @@ const GO_METHOD_ROWS_UNFILTERED: usize = 256;
 fn resolve_references_to_symbol(
     db: &Database,
     sym: &Symbol,
-    raw: Vec<Reference>,
+    raw: impl Into<crate::construction::RawReferences>,
     mut shared: Option<&mut WalkCache>,
 ) -> Result<Vec<Reference>> {
     // A reverse edge must agree with forward import-aware resolution.
     // Cache repeated (caller file, spelling) lookups.
-    let mut out = Vec::with_capacity(raw.len());
+    let raw = raw.into();
+    let mut out = Vec::new();
     let mut cache = HashMap::new();
     let mut local = WalkCache::default();
     let identity = symbol_identity_key(sym);
@@ -1847,41 +1846,42 @@ fn resolve_references_to_symbol(
     } else {
         None
     };
-    for r in raw {
+    for r in raw.iter() {
         codesage_protocol::work::checkpoint()?;
         if let Some(dependents) = &dependents
             && !dependents.contains(crate::go_modules::directory(&r.from_file))
         {
             continue;
         }
-        if !crate::go_modules::selector_may_target(&r, sym)
-            && !(sym.kind == SymbolKind::Method && db.python_reference_binding(&r)?.is_some())
+        if !crate::go_modules::selector_may_target(r, sym)
+            && !(sym.kind == SymbolKind::Method && db.python_reference_binding(r)?.is_some())
         {
             continue;
         }
-        if needs_reference_resolution(&r) {
+        if needs_reference_resolution(r) {
             let resolved = shared
                 .as_deref_mut()
                 .unwrap_or(&mut local)
-                .resolve_reference_within(db, &r, Some(&identity))?;
+                .resolve_reference_within(db, r, Some(&identity))?;
             if !resolved.is_empty() {
-                out.push(r);
+                out.push(r.clone());
             }
             continue;
         }
         if crate::bundle::is_package_import(r.kind, &r.from_file, &r.to_name) {
             continue;
         }
-        let cache_key = (r.from_file.clone(), r.to_name.clone());
-        if !cache.contains_key(&cache_key) {
-            let resolved = match shared.as_deref_mut() {
-                Some(shared) => shared.resolve(db, &r.from_file, &r.to_name)?,
-                None => resolved_definition_keys(db, &r.from_file, &r.to_name)?,
-            };
-            cache.insert(cache_key.clone(), resolved);
-        }
-        if cache[&cache_key].contains(&identity) {
-            out.push(r);
+        let resolved = match cache.entry((r.from_file.as_str(), r.to_name.as_str())) {
+            std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+            std::collections::hash_map::Entry::Vacant(open) => {
+                open.insert(match shared.as_deref_mut() {
+                    Some(shared) => shared.resolve(db, &r.from_file, &r.to_name)?,
+                    None => resolved_definition_keys(db, &r.from_file, &r.to_name)?,
+                })
+            }
+        };
+        if resolved.contains(&identity) {
+            out.push(r.clone());
         }
     }
     Ok(out)
@@ -2189,21 +2189,21 @@ mod tests {
             for file in ["caller.ts", "orphan.ts"] {
                 cache.caller_imports(&db, file).unwrap();
             }
-            assert_eq!(cache.entry_count(), 2);
+            assert_eq!(cache.caller_imports.rows.len(), 2);
+            assert_eq!((cache.entry_count(), cache.reference_bytes), (0, 0));
         };
 
         // Interleaved keys: each resolves once and stays retained.
         let mut cache = WalkCache::default();
         warm_imports(&mut cache);
-        let imports_bytes = cache.reference_bytes;
         for (row, expected) in rows.iter().zip(&cold) {
             assert_eq!(&cache.resolve_reference(&db, row).unwrap(), expected);
         }
         assert_eq!(cache.reference_candidate_loads, 2);
         assert_eq!(cache.reference_candidates.len(), 2);
-        assert_eq!(cache.entry_count(), 4);
+        assert_eq!(cache.entry_count(), 2);
         assert_eq!(
-            cache.reference_bytes - imports_bytes,
+            cache.reference_bytes,
             charge(&rows[0], &cold[0]) + charge(&rows[1], &cold[1])
         );
 
@@ -2211,7 +2211,7 @@ mod tests {
         // lives in the last-answer slot, which a retained hit leaves intact.
         let mut cache = WalkCache::default();
         warm_imports(&mut cache);
-        for index in 0..WalkCache::MAX_SYMBOLS - 3 {
+        for index in 0..WalkCache::MAX_SYMBOLS - 1 {
             cache
                 .import_matches
                 .insert(index.to_string(), Arc::new(Vec::new()));
@@ -2569,9 +2569,9 @@ mod tests {
             }
         }
         assert_eq!(cache.caller_import_loads, 2);
-        assert_eq!(cache.caller_imports["caller.ts"].as_slice(), ["./base"]);
-        assert!(cache.caller_imports["orphan.ts"].is_empty());
-        assert_eq!(cache.entry_count(), 6);
+        assert_eq!(cache.caller_imports.rows["caller.ts"][..], ["./base"]);
+        assert!(cache.caller_imports.rows["orphan.ts"].is_empty());
+        assert_eq!(cache.entry_count(), 4);
         assert!(cache.reference_bytes <= WalkCache::MAX_REFERENCE_BYTES);
     }
 
@@ -2591,14 +2591,23 @@ mod tests {
             );
         }
         assert_eq!(cache.caller_import_loads, 0);
-        assert!(cache.caller_imports.is_empty());
+        assert!(cache.caller_imports.rows.is_empty());
         let error = cache.resolve(&db, "caller.ts", "anchor").unwrap_err();
         assert!(format!("{error:#}").contains("invalid_resolution_kind"));
     }
 
     #[test]
-    fn caller_imports_share_entry_and_byte_limits_with_other_walk_evidence() {
+    fn caller_imports_have_a_byte_budget_apart_from_other_walk_evidence() {
         let db = setup_caller_import_project();
+        let resolve_both = |cache: &mut WalkCache| {
+            for spelling in ["anchor", "second"] {
+                assert_eq!(
+                    cache.resolve(&db, "caller.ts", spelling).unwrap(),
+                    resolved_definition_keys(&db, "caller.ts", spelling).unwrap()
+                );
+            }
+        };
+        // Other evidence at its entry or byte limit leaves imports retained.
         for byte_full in [false, true] {
             let mut cache = WalkCache::default();
             if byte_full {
@@ -2611,38 +2620,29 @@ mod tests {
                 }
             }
             let retained = (cache.entry_count(), cache.reference_bytes);
-            for spelling in ["anchor", "second"] {
-                assert_eq!(
-                    cache.resolve(&db, "caller.ts", spelling).unwrap(),
-                    resolved_definition_keys(&db, "caller.ts", spelling).unwrap()
-                );
-            }
-            assert_eq!(cache.caller_import_loads, 2);
-            assert!(cache.caller_imports.is_empty());
+            resolve_both(&mut cache);
+            assert_eq!(cache.caller_import_loads, 1);
+            assert!(cache.resolutions.is_empty());
             assert_eq!((cache.entry_count(), cache.reference_bytes), retained);
+            let (key, imports) = cache
+                .caller_imports
+                .rows
+                .get_key_value("caller.ts")
+                .unwrap();
+            assert!(
+                cache.caller_imports.bytes
+                    >= key.len()
+                        + std::mem::size_of_val(&imports[..])
+                        + imports.iter().map(String::len).sum::<usize>()
+            );
         }
-    }
 
-    #[test]
-    fn retained_caller_imports_charge_capacities_before_resolutions_are_admitted() {
-        let db = setup_caller_import_project();
         let mut cache = WalkCache::default();
-        for index in 0..WalkCache::MAX_SYMBOLS - 1 {
-            cache
-                .import_matches
-                .insert(index.to_string(), Arc::new(Vec::new()));
-        }
-        let rows = cache.resolve(&db, "caller.ts", "anchor").unwrap();
-        assert_eq!(rows[0].0, "base.ts");
-        assert!(cache.resolutions.is_empty());
-        assert_eq!(cache.entry_count(), WalkCache::MAX_SYMBOLS);
-        let (key, imports) = cache.caller_imports.get_key_value("caller.ts").unwrap();
-        assert_eq!(
-            cache.reference_bytes,
-            key.capacity()
-                + imports.capacity() * std::mem::size_of::<String>()
-                + imports.iter().map(String::capacity).sum::<usize>()
-        );
+        cache.caller_imports.bytes = WalkCache::MAX_REFERENCE_BYTES;
+        resolve_both(&mut cache);
+        assert_eq!(cache.caller_import_loads, 2);
+        assert!(cache.caller_imports.rows.is_empty());
+        assert_eq!(cache.resolutions.len(), 2);
     }
 
     #[test]
@@ -2664,11 +2664,11 @@ mod tests {
             assert_eq!(actual[0].0, "base.ts");
         }
         assert_eq!(cache.caller_import_loads, 2);
-        assert!(cache.caller_imports.is_empty());
+        assert!(cache.caller_imports.rows.is_empty());
         assert_eq!(cache.resolutions.len(), 2);
         assert!(cache.reference_bytes < WalkCache::MAX_REFERENCE_BYTES);
         assert!(cache.caller_imports(&db, "orphan.ts").unwrap().is_empty());
-        assert!(cache.caller_imports.contains_key("orphan.ts"));
+        assert!(cache.caller_imports.rows.contains_key("orphan.ts"));
     }
 
     #[test]
@@ -2684,7 +2684,7 @@ mod tests {
         let expected = resolved_definition_keys(&db, "caller.ts", "anchor").unwrap_err();
         assert_eq!(format!("{actual:#}"), format!("{expected:#}"));
         assert!(format!("{actual:#}").contains("invalid_resolution_kind"));
-        assert!(cache.caller_imports.is_empty());
+        assert!(cache.caller_imports.rows.is_empty());
         assert!(cache.resolutions.is_empty());
         assert_eq!(cache.reference_bytes, 0);
         db.execute_raw_for_tests("DELETE FROM refs WHERE to_name = 'unrelated_noise'")

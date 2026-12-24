@@ -1,7 +1,12 @@
 ## [Unreleased]
 
+### Changed
+
+- `review-inputs`, `rehearse`, `risk-diff`, `risk-batch`, `tests-for`, and file impact take less time where many definitions share a name, with the same results. For a 16-file patch in a PHP project of 7,300 files, `review-inputs` takes 5 seconds instead of 22.
+
 ### Fixed
 
+- `codesage index` started without the shell's `CODESAGE_DAEMON_RUNTIME_DIR`, for example by a Git hook under a systemd timer, uses the model of a daemon running in any default runtime directory. It loaded a second copy, about 1.1 GB, and failed when the GPU refused it.
 - The Go blank name `_` is no longer indexed as a function, method, or type, or as a callable fingerprint. References inside blank callable bodies remain indexed after reindexing.
 
 ## [0.65.3] - 2026-12-23

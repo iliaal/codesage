@@ -184,7 +184,41 @@ pub(crate) fn references_for_symbol(
     symbol: &Symbol,
     modules: &mut dyn FnMut() -> Result<Arc<crate::rust_modules::RustModules>>,
 ) -> Result<Vec<Reference>> {
-    references_for_symbol_named(db, symbol, modules, &mut NamedReferences::default())
+    Ok(references_for_symbol_named(db, symbol, modules, &mut NamedReferences::default())?.into())
+}
+
+/// Candidate rows for one definition: the rows every definition of its name
+/// shares and those only this one adds.
+pub(crate) struct RawReferences {
+    shared: Arc<Vec<Reference>>,
+    own: Vec<Reference>,
+}
+
+impl RawReferences {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Reference> {
+        self.shared.iter().chain(&self.own)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.shared.len() + self.own.len()
+    }
+}
+
+impl From<Vec<Reference>> for RawReferences {
+    fn from(own: Vec<Reference>) -> Self {
+        Self {
+            shared: Arc::default(),
+            own,
+        }
+    }
+}
+
+impl From<RawReferences> for Vec<Reference> {
+    fn from(raw: RawReferences) -> Self {
+        let mut rows = Arc::unwrap_or_clone(raw.shared);
+        rows.extend(raw.own);
+        rows
+    }
 }
 
 /// Rows of [`Database::find_references`] by spelling, kept for one walk so
@@ -262,16 +296,16 @@ pub(crate) fn references_for_symbol_named(
     symbol: &Symbol,
     modules: &mut dyn FnMut() -> Result<Arc<crate::rust_modules::RustModules>>,
     named: &mut NamedReferences,
-) -> Result<Vec<Reference>> {
+) -> Result<RawReferences> {
     let name = crate::bundle::c_abi_function_name(db, symbol)?.unwrap_or(&symbol.name);
-    let mut rows = named.get(db, name)?.as_ref().clone();
-    if symbol.file_path.ends_with(".rs") && rust_imports_name(&rows, &symbol.name) {
-        let aliased = modules()?.alias_references(db, &symbol.name, &rows)?;
-        rows.extend(aliased);
+    let shared = named.get(db, name)?;
+    let mut own = Vec::new();
+    if symbol.file_path.ends_with(".rs") && rust_imports_name(&shared, &symbol.name) {
+        own = modules()?.alias_references(db, &symbol.name, &shared)?;
     }
-    extend_php_qualified_references(db, symbol, &mut rows)?;
+    own.extend(php_qualified_references(db, symbol, shared.iter())?);
     if let Some(owner) = Constructors::default().owner(db, symbol)? {
-        rows.extend(
+        own.extend(
             named
                 .get(db, &owner.name)?
                 .iter()
@@ -281,7 +315,7 @@ pub(crate) fn references_for_symbol_named(
                 .cloned(),
         );
     }
-    Ok(rows)
+    Ok(RawReferences { shared, own })
 }
 
 /// A Rust `use` among `rows` imports something by the bare `name`.
@@ -302,6 +336,16 @@ pub(crate) fn extend_php_qualified_references(
     symbol: &Symbol,
     rows: &mut Vec<Reference>,
 ) -> Result<()> {
+    let added = php_qualified_references(db, symbol, rows.iter())?;
+    rows.extend(added);
+    Ok(())
+}
+
+fn php_qualified_references<'a>(
+    db: &Database,
+    symbol: &Symbol,
+    known: impl Iterator<Item = &'a Reference>,
+) -> Result<Vec<Reference>> {
     if codesage_parser::detect::detect_language(std::path::Path::new(&symbol.file_path))
         != Some(Language::Php)
         || !matches!(
@@ -309,23 +353,21 @@ pub(crate) fn extend_php_qualified_references(
             SymbolKind::Class | SymbolKind::Interface | SymbolKind::Trait | SymbolKind::Enum
         )
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let qualified = if symbol.qualified_name.contains('\\') {
         symbol.qualified_name.clone()
     } else {
         format!("\\{}", symbol.qualified_name)
     };
-    let seen: std::collections::HashSet<_> = rows
-        .iter()
-        .map(|r| (r.from_file.clone(), r.line, r.col, r.kind))
-        .collect();
-    rows.extend(
-        db.find_references(&qualified, None)?
-            .into_iter()
-            .filter(|r| !seen.contains(&(r.from_file.clone(), r.line, r.col, r.kind))),
-    );
-    Ok(())
+    let mut added = db.find_references(&qualified, None)?;
+    if !added.is_empty() {
+        let seen: std::collections::HashSet<_> = known
+            .map(|r| (r.from_file.as_str(), r.line, r.col, r.kind))
+            .collect();
+        added.retain(|r| !seen.contains(&(r.from_file.as_str(), r.line, r.col, r.kind)));
+    }
+    Ok(added)
 }
 
 pub(crate) fn same_symbol(left: &Symbol, right: &Symbol) -> bool {
@@ -392,7 +434,10 @@ pub(crate) mod tests {
         let mut named = NamedReferences::default();
         for init in inits.iter().chain(inits.iter()) {
             let cold = references_for_symbol(&db, init, &mut no_modules).unwrap();
-            let warm = references_for_symbol_named(&db, init, &mut no_modules, &mut named).unwrap();
+            let warm: Vec<Reference> =
+                references_for_symbol_named(&db, init, &mut no_modules, &mut named)
+                    .unwrap()
+                    .into();
             assert_eq!(warm, cold, "{init:?}");
             let class = if init.file_path == "a.py" { "A" } else { "B" };
             assert!(

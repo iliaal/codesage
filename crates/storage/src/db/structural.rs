@@ -56,45 +56,48 @@ pub(crate) fn lazy_column(r: &Reference) -> i64 {
     }
 }
 
-/// CROSS JOIN pins refs as the outer loop. Left to the planner, this
-/// whole-graph query scanned every symbol and probed refs by name, visiting
-/// each call site of a common short name before the kind filter dropped it.
-fn enumerate_file_import_pairs_sql() -> String {
+/// The directives that can name a symbol. CROSS JOIN pins refs as the outer
+/// loop; left to the planner, a join from files visits every call site.
+fn symbol_import_refs_sql() -> String {
     format!(
-        r#"
-        SELECT f_from.path, f_to.path, MIN(r.lazy)
-        FROM refs r
-        CROSS JOIN files f_from ON r.from_file_id = f_from.id
-        CROSS JOIN symbols s ON (
-          s.qualified_name = r.to_name
-          OR (
-            s.name = r.to_name
-            AND NOT EXISTS (
-              SELECT 1
-              FROM symbols s2
-              WHERE s2.name = r.to_name
-                AND s2.file_id <> s.file_id
-                AND NOT (
-                  (s2.kind = 'method' OR (s2.kind = 'function' AND s2.name <> s2.qualified_name))
-                  AND EXISTS (SELECT 1 FROM files f2 WHERE f2.id = s2.file_id AND f2.language = 'c')
-                )
-            )
-          )
-        )
-        CROSS JOIN files f_to ON s.file_id = f_to.id
-        WHERE r.kind IN {IMPORT_EDGE_KINDS_SQL}
-          AND (r.kind IN ('import', 'include', 'inheritance', 'trait_use')
-               OR (r.kind = 'import_binding' AND f_from.language = 'python'))
-          AND NOT (r.kind = 'import' AND f_from.language IN ('go', 'javascript', 'typescript'))
-          AND f_from.language <> 'python'
-          AND NOT (f_to.language = 'c' AND (
-            s.kind = 'method' OR (s.kind = 'function' AND r.to_name <> s.qualified_name)
-          ))
-          AND f_from.path <> f_to.path
-        GROUP BY f_from.path, f_to.path
-    "#
+        "SELECT r.from_file_id, r.to_name, r.lazy
+         FROM refs r
+         CROSS JOIN files f_from ON r.from_file_id = f_from.id
+         WHERE r.kind IN {IMPORT_EDGE_KINDS_SQL}
+           AND (r.kind IN ('import', 'include', 'inheritance', 'trait_use')
+                OR (r.kind = 'import_binding' AND f_from.language = 'python'))
+           AND NOT (r.kind = 'import' AND f_from.language IN ('go', 'javascript', 'typescript'))
+           AND f_from.language <> 'python'"
     )
 }
+
+/// The files defining what a directive naming ?1 joins: every definition with
+/// that qualified name, and the definitions with that bare name when they all
+/// sit in one file.
+const IMPORT_NAME_FILES_SQL: &str = r#"
+    SELECT DISTINCT s.file_id
+    FROM symbols s
+    CROSS JOIN files f_to ON s.file_id = f_to.id
+    WHERE (
+        s.qualified_name = ?1
+        OR (
+          s.name = ?1
+          AND NOT EXISTS (
+            SELECT 1
+            FROM symbols s2
+            WHERE s2.name = ?1
+              AND s2.file_id <> s.file_id
+              AND NOT (
+                (s2.kind = 'method' OR (s2.kind = 'function' AND s2.name <> s2.qualified_name))
+                AND EXISTS (SELECT 1 FROM files f2 WHERE f2.id = s2.file_id AND f2.language = 'c')
+              )
+          )
+        )
+      )
+      AND NOT (f_to.language = 'c' AND (
+        s.kind = 'method' OR (s.kind = 'function' AND ?1 <> s.qualified_name)
+      ))
+"#;
 
 fn python_file_import_refs_sql() -> String {
     format!(
@@ -1280,36 +1283,54 @@ impl Database {
         Ok(self.enumerate_file_import_pairs()?.lazy_only)
     }
 
-    /// Both partitions of the cross-file import graph from one pass over the
-    /// refs x symbols join. `MIN(lazy) = 0` means at least one load-time
-    /// directive joins the pair. Only directives that name a symbol form an
-    /// edge in the join: Python imports resolve by module path, while path specifiers (`./b.js`, `"y.h"`) come from
+    /// Both partitions of the cross-file import graph. A pair is eager when at
+    /// least one load-time directive joins it. Only directives that name a
+    /// symbol form an edge here: Python imports resolve by module path, while
+    /// path specifiers (`./b.js`, `"y.h"`) come from
     /// [`Self::path_import_refs`], and a Go import names a package, never a
-    /// symbol, so it joins nothing.
+    /// symbol, so it joins nothing. Files repeat the same few names, so each
+    /// name's defining files are looked up once.
     pub fn enumerate_file_import_pairs(&self) -> Result<ImportPairs> {
-        let sql = enumerate_file_import_pairs_sql();
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut pairs = ImportPairs::default();
-        for row in stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })? {
-            let (from, to, min_lazy) = row?;
-            if min_lazy == 0 {
-                pairs.eager.push((from, to));
-            } else {
-                pairs.lazy_only.push((from, to));
+        let mut refs = self.conn.prepare(&symbol_import_refs_sql())?;
+        let mut name_files = self.conn.prepare(IMPORT_NAME_FILES_SQL)?;
+        let mut files_by_name: HashMap<String, Vec<i64>> = HashMap::new();
+        let mut lazy_by_edge: HashMap<(i64, i64), bool> = HashMap::new();
+        let mut rows = refs.query([])?;
+        while let Some(row) = rows.next()? {
+            let from: i64 = row.get(0)?;
+            let name = row.get_ref(1)?.as_str()?;
+            let lazy = row.get::<_, i64>(2)? != 0;
+            if !files_by_name.contains_key(name) {
+                let files = name_files
+                    .query_map([name], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                files_by_name.insert(name.to_string(), files);
+            }
+            for to in &files_by_name[name] {
+                if *to != from {
+                    lazy_by_edge
+                        .entry((from, *to))
+                        .and_modify(|known| *known &= lazy)
+                        .or_insert(lazy);
+                }
             }
         }
         let mut merged = self.python_file_import_pairs()?;
-        for pair in pairs.eager {
-            merged.insert(pair, false);
-        }
-        for pair in pairs.lazy_only {
-            merged.entry(pair).or_insert(true);
+        if !lazy_by_edge.is_empty() {
+            let paths = self
+                .conn
+                .prepare("SELECT id, path FROM files")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<HashMap<i64, String>>>()?;
+            for ((from, to), lazy) in lazy_by_edge {
+                let (Some(from), Some(to)) = (paths.get(&from), paths.get(&to)) else {
+                    continue;
+                };
+                merged
+                    .entry((from.clone(), to.clone()))
+                    .and_modify(|known| *known &= lazy)
+                    .or_insert(lazy);
+            }
         }
         let mut pairs = ImportPairs::default();
         for (pair, lazy) in merged {
@@ -2573,6 +2594,23 @@ impl Database {
         Ok(rows)
     }
 
+    /// [`Self::refs_outgoing_for_file_id`] without the rows that say what the
+    /// file uses, which are most of them. A kind this build does not know is
+    /// still an error.
+    pub fn import_refs_for_file_id(&self, file_id: i64) -> Result<Vec<(String, ReferenceKind)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT to_name, kind FROM refs
+             WHERE from_file_id = ?1
+               AND kind NOT IN ('call', 'macro_call', 'function_value', 'value_use',
+                                'instantiation', 'inheritance', 'type_hint', 'route_handler')",
+        )?;
+        let rows = stmt.query_map(params![file_id], |row| {
+            let kind: String = row.get(1)?;
+            Ok((row.get(0)?, row_reference_kind(&kind)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn include_refs_for_file(&self, path: &str, limit: u32) -> Result<Vec<String>> {
         let sql = format!(
             "SELECT to_name FROM refs
@@ -2740,7 +2778,7 @@ mod tests {
     fn whole_graph_import_queries_read_refs_through_the_import_edge_index() {
         let db = Database::open_in_memory().unwrap();
         for (name, sql) in [
-            ("enumerate", super::enumerate_file_import_pairs_sql()),
+            ("symbol_import", super::symbol_import_refs_sql()),
             ("python", super::python_file_import_refs_sql()),
             ("path", super::path_import_refs_sql()),
             ("import_include", super::import_include_refs_all_sql()),

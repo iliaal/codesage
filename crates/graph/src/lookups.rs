@@ -10,7 +10,7 @@ use codesage_protocol::{
 use codesage_storage::Database;
 
 use crate::bundle::{
-    HeaderIncludeDeadline, HeaderIncludes, import_ref_targets_file_with_indexed,
+    CallerImports, HeaderIncludeDeadline, HeaderIncludes, import_ref_targets_file_with_indexed,
     import_ref_targets_symbol_with_modules, import_refs_for_file,
     resolve_callee_definitions_with_modules,
 };
@@ -773,7 +773,7 @@ struct EvidenceCaches<'a> {
     symbols: HashMap<String, Arc<Vec<Symbol>>>,
     caller_indexes: HashMap<String, crate::describe::FileCallerIndex>,
     same_line_collisions: HashMap<String, HashSet<(String, u32)>>,
-    imports: HashMap<String, Arc<Vec<String>>>,
+    imports: HashMap<String, Arc<CallerImports>>,
     outgoing: HashMap<String, Arc<Vec<(String, ReferenceKind)>>>,
     modules: Option<Arc<crate::rust_modules::RustModules>>,
 }
@@ -875,11 +875,11 @@ impl<'a> EvidenceCaches<'a> {
     }
 
     /// The import-shaped refs bundle resolution consumes.
-    fn imports(&mut self, file: &str) -> Result<Arc<Vec<String>>> {
+    fn imports(&mut self, file: &str) -> Result<Arc<CallerImports>> {
         if let Some(cached) = self.imports.get(file) {
             return Ok(Arc::clone(cached));
         }
-        let loaded = Arc::new(import_refs_for_file(self.db, file)?);
+        let loaded = Arc::new(CallerImports::from(import_refs_for_file(self.db, file)?));
         self.imports.insert(file.to_string(), Arc::clone(&loaded));
         Ok(loaded)
     }

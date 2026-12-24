@@ -18,6 +18,9 @@ use crate::search::{
     search_with_rerank_defaults,
 };
 
+mod named;
+pub(crate) use named::{CallerImports, NamedDefinitions};
+
 /// Default-on; opt-out via `CODESAGE_BUNDLE_LINE_NUMBERS=0` (or "false").
 static BUNDLE_LINE_NUMBERS_ENABLED: OnceLock<bool> = OnceLock::new();
 
@@ -1175,7 +1178,7 @@ pub(crate) fn resolve_callee_definitions(
     to_name: &str,
 ) -> Result<Vec<Symbol>> {
     resolve_callee_definitions_with_imports(db, caller_file, to_name, &mut || {
-        Ok(Arc::new(import_refs_for_file(db, caller_file)?))
+        Ok(Arc::new(import_refs_for_file(db, caller_file)?.into()))
     })
 }
 
@@ -1183,7 +1186,7 @@ pub(crate) fn resolve_callee_definitions_with_imports(
     db: &Database,
     caller_file: &str,
     to_name: &str,
-    load_imports: &mut dyn FnMut() -> Result<Arc<Vec<String>>>,
+    load_imports: &mut dyn FnMut() -> Result<Arc<CallerImports>>,
 ) -> Result<Vec<Symbol>> {
     let modules = if caller_file.ends_with(".rs") {
         crate::rust_modules::RustModules::load(db)?
@@ -1205,7 +1208,7 @@ pub(crate) fn resolve_callee_definitions_with_modules(
     db: &Database,
     caller_file: &str,
     to_name: &str,
-    load_imports: &mut dyn FnMut() -> Result<Arc<Vec<String>>>,
+    load_imports: &mut dyn FnMut() -> Result<Arc<CallerImports>>,
     modules: &crate::rust_modules::RustModules,
     kind: Option<ReferenceKind>,
     header_includes: &mut HeaderIncludes,
@@ -1215,7 +1218,11 @@ pub(crate) fn resolve_callee_definitions_with_modules(
         caller_file,
         to_name,
         load_imports,
-        &mut |name| Ok(Arc::new(db.find_symbols(name, None)?)),
+        &mut |name| {
+            Ok(Arc::new(NamedDefinitions::once(
+                db.find_symbols(name, None)?,
+            )))
+        },
         CalleeContext {
             modules,
             kind,
@@ -1238,8 +1245,8 @@ pub(crate) fn resolve_callee_definitions_with_lookup(
     db: &Database,
     caller_file: &str,
     to_name: &str,
-    load_imports: &mut dyn FnMut() -> Result<Arc<Vec<String>>>,
-    find_named: &mut dyn FnMut(&str) -> Result<Arc<Vec<Symbol>>>,
+    load_imports: &mut dyn FnMut() -> Result<Arc<CallerImports>>,
+    find_named: &mut dyn FnMut(&str) -> Result<Arc<NamedDefinitions>>,
     context: CalleeContext<'_>,
 ) -> Result<Vec<Symbol>> {
     let CalleeContext {
@@ -1300,10 +1307,30 @@ pub(crate) fn resolve_callee_definitions_with_lookup(
             && reference_definition_admits(db, caller_file, to_name, kind, symbol)?)
     };
     let named = find_named(to_name)?;
+    let admitted = named.admitted(db, caller_file, caller_language, to_name, kind)?;
+    if let Some(admitted) = &admitted
+        && admitted.visible_everywhere
+        && !is_qualified_symbol_name(to_name)
+    {
+        return resolve_prepared_definitions(
+            db,
+            caller_file,
+            to_name,
+            load_imports,
+            &named,
+            admitted,
+            modules,
+        );
+    }
     let mut all_candidates = Vec::new();
-    for symbol in named.iter() {
-        if admits(symbol)? {
-            all_candidates.push(symbol);
+    match &admitted {
+        Some(admitted) => all_candidates.extend(admitted.all.iter().map(|ix| named.at(*ix))),
+        None => {
+            for symbol in &named.symbols {
+                if admits(symbol)? {
+                    all_candidates.push(symbol);
+                }
+            }
         }
     }
     let mut module_qualified = false;
@@ -1314,7 +1341,7 @@ pub(crate) fn resolve_callee_definitions_with_lookup(
     {
         tail_named = find_named(tail)?;
         let mut tail_candidates = Vec::new();
-        for symbol in tail_named.iter() {
+        for symbol in &tail_named.symbols {
             if admits(symbol)? {
                 tail_candidates.push(symbol);
             }
@@ -1429,6 +1456,52 @@ pub(crate) fn resolve_callee_definitions_with_lookup(
     Ok(php_bound)
 }
 
+/// The end of [`resolve_callee_definitions_with_lookup`] for a bare name whose
+/// admitted definitions are visible from every file: the same selection, made
+/// by looking each import up among the definitions.
+fn resolve_prepared_definitions(
+    db: &Database,
+    caller_file: &str,
+    to_name: &str,
+    load_imports: &mut dyn FnMut() -> Result<Arc<CallerImports>>,
+    named: &NamedDefinitions,
+    admitted: &named::Admitted,
+    modules: &crate::rust_modules::RustModules,
+) -> Result<Vec<Symbol>> {
+    let mut resolved = if admitted.php_classes.is_empty() {
+        Vec::new()
+    } else {
+        let classes = admitted
+            .php_classes
+            .iter()
+            .map(|ix| named.at(*ix))
+            .collect();
+        php_bare_class_bindings(db, caller_file, to_name, classes, load_imports)?
+    };
+    if admitted.others.is_empty() {
+        return Ok(resolved);
+    }
+    let mut kept: Vec<u32>;
+    if admitted.all.len() == 1 {
+        kept = admitted.others.clone();
+    } else {
+        kept = named.in_file(admitted, caller_file).to_vec();
+        let import_refs = load_imports()?;
+        let importer = Importer::new(caller_file);
+        named.extend_with_named(admitted, import_refs.symbol_names(), &mut kept);
+        for import in import_refs.patterns() {
+            let import = ImportRef::new(import, importer);
+            kept.extend(admitted.others.iter().filter(|ix| {
+                prepared_import_targets_symbol(&import, importer, to_name, named.at(**ix), modules)
+            }));
+        }
+        kept.sort_unstable();
+        kept.dedup();
+    }
+    resolved.extend(kept.into_iter().map(|ix| named.at(ix).clone()));
+    Ok(resolved)
+}
+
 fn is_php_class_like(symbol: &Symbol) -> bool {
     matches!(
         symbol.kind,
@@ -1452,7 +1525,7 @@ fn php_bare_class_bindings(
     caller_file: &str,
     to_name: &str,
     classes: Vec<&Symbol>,
-    load_imports: &mut dyn FnMut() -> Result<Arc<Vec<String>>>,
+    load_imports: &mut dyn FnMut() -> Result<Arc<CallerImports>>,
 ) -> Result<Vec<Symbol>> {
     let names =
         if db.file_interpretation_matches(caller_file, crate::index::STRUCTURAL_INTERPRETATION)? {
@@ -1787,19 +1860,19 @@ pub(crate) fn import_refs_for_file(db: &Database, caller_file: &str) -> Result<V
     let mut refs = Vec::new();
     if let Some(file_id) = db.file_id_for_path(caller_file)? {
         let aliases = JsAliases::load(db)?;
-        for (to_name, kind) in db.refs_outgoing_for_file_id(file_id)? {
-            let to_name = aliases.effective(kind, &to_name, caller_file)?.into_owned();
-            if is_package_import(kind, caller_file, &to_name) {
-                continue;
-            }
+        for (to_name, kind) in db.import_refs_for_file_id(file_id)? {
             // Bindings retain evidence when a specifier names a re-exporting barrel.
-            if matches!(
+            if !matches!(
                 kind,
                 ReferenceKind::Import
                     | ReferenceKind::ImportBinding
                     | ReferenceKind::Include
                     | ReferenceKind::TraitUse
             ) {
+                continue;
+            }
+            let to_name = aliases.effective(kind, &to_name, caller_file)?.into_owned();
+            if !is_package_import(kind, caller_file, &to_name) {
                 refs.push(to_name);
             }
         }
@@ -4238,12 +4311,12 @@ mod context_export_tests {
         add("b.rs", Some(Visibility::Module));
         add("c.rs", Some(Visibility::Public));
 
-        let no_imports = &mut || Ok(Arc::new(Vec::new()));
+        let no_imports = &mut || Ok(Arc::default());
         let one_survivor =
             resolve_callee_definitions_with_imports(&db, "a.rs", "parse", no_imports).unwrap();
         assert!(one_survivor.is_empty(), "{one_survivor:?}");
 
-        let mut imported = || Ok(Arc::new(vec!["c::parse".to_string()]));
+        let mut imported = || Ok(Arc::new(vec!["c::parse".to_string()].into()));
         let evidenced =
             resolve_callee_definitions_with_imports(&db, "a.rs", "parse", &mut imported).unwrap();
         assert_eq!(evidenced.len(), 1);

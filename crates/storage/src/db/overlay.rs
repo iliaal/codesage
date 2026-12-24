@@ -80,11 +80,12 @@ impl Database {
     }
 
     pub fn has_structural_overlay(&self) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE name = '__overlay_dirty')",
-            [],
-            |row| row.get(0),
-        )?)
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE name = '__overlay_dirty')",
+            )?
+            .query_row([], |row| row.get(0))?)
     }
 
     pub fn structural_overlay_paths(&self) -> Result<Vec<String>> {
