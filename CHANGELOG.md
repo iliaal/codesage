@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.65.6] - 2026-12-24
+
 ### Fixed
 
 - `codesage mcp` keeps working for clients on MCP 2026-07-28, such as current Claude Code, after the daemon stops or the client has been idle for 4 hours. It exited, and the session had no CodeSage tools until it was restarted.
@@ -1826,5 +1828,7 @@ Initial public release.
 
 [0.65.4]: https://github.com/iliaal/codesage/releases/tag/v0.65.4
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.5...HEAD
 [0.65.5]: https://github.com/iliaal/codesage/releases/tag/v0.65.5
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.6...HEAD
+[0.65.6]: https://github.com/iliaal/codesage/releases/tag/v0.65.6
