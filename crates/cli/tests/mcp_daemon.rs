@@ -571,6 +571,7 @@ fn stop_daemon_and_wait(runtime: &std::path::Path) {
 }
 
 /// The shim spawned the daemon and never reaps it, so an exited daemon stays a zombie.
+/// While `l` marks the zombie, other threads are still exiting and hold its sockets open.
 fn process_running(pid: i32) -> bool {
     let output = Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -578,7 +579,7 @@ fn process_running(pid: i32) -> bool {
         .unwrap();
     let stat = String::from_utf8_lossy(&output.stdout);
     let stat = stat.trim();
-    !stat.is_empty() && !stat.starts_with('Z')
+    !stat.is_empty() && (!stat.starts_with('Z') || stat.contains('l'))
 }
 
 #[test]
