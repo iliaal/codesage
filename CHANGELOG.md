@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.65.3] - 2026-12-23
+
 ### Changed
 
 - The `codesage-retrieval` skill is 4 KB instead of 18 KB, and the project hint asks agents to load it only for patch queries and for answers that report gaps, not before every call. `/codesage-onboard --hint-only --refresh-hint` updates a project's hint.
@@ -1791,5 +1793,7 @@ Initial public release.
 
 [0.65.1]: https://github.com/iliaal/codesage/releases/tag/v0.65.1
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.2...HEAD
 [0.65.2]: https://github.com/iliaal/codesage/releases/tag/v0.65.2
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.3...HEAD
+[0.65.3]: https://github.com/iliaal/codesage/releases/tag/v0.65.3
