@@ -102,3 +102,82 @@ fn go_blank_names_are_no_symbols() {
     let names: Vec<_> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
     assert_eq!(names, ["Kept", "One"]);
 }
+
+#[test]
+fn go_blank_functions_methods_and_types_are_not_symbols() {
+    let source = r#"package sample
+type _ struct{}
+type _ = int
+type (
+    _ interface{}
+    Kept interface{}
+    _ = Kept
+    Alias = Kept
+)
+type Receiver struct{}
+func _() {}
+func KeptFunction() {}
+func (Receiver) _() {}
+func (Receiver) KeptMethod() {}
+"#;
+    let tree = parse_file(source.as_bytes(), Language::Go).unwrap();
+    assert!(!tree.root_node().has_error());
+    let symbols = extract_symbols(&tree, source.as_bytes(), Language::Go, "blank.go").unwrap();
+    let names: Vec<_> = symbols
+        .iter()
+        .map(|symbol| (symbol.name.as_str(), symbol.kind))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("Kept", SymbolKind::Interface),
+            ("Alias", SymbolKind::Constant),
+            ("Receiver", SymbolKind::Struct),
+            ("KeptFunction", SymbolKind::Function),
+            ("KeptMethod", SymbolKind::Method),
+        ]
+    );
+}
+
+#[test]
+fn go_blank_callable_names_have_no_fingerprints_but_keep_references() {
+    use codesage_parser::{fingerprint::file_fingerprints, references::extract_references};
+    use codesage_protocol::ReferenceKind;
+
+    let body = "{ return helper(1) + helper(2) + helper(3) + helper(4) + helper(5) + helper(6) }";
+    let source = format!(
+        "package sample\ntype Receiver struct{{}}\nfunc helper(x int) int {{ return x }}\n\
+         func _() int {body}\nfunc _keep() int {body}\n\
+         func (Receiver) _() int {body}\nfunc (Receiver) _keep() int {body}\n"
+    );
+    let tree = parse_file(source.as_bytes(), Language::Go).unwrap();
+    assert!(!tree.root_node().has_error());
+    let fingerprints = file_fingerprints(&tree, source.as_bytes(), Language::Go);
+    let names: Vec<_> = fingerprints
+        .iter()
+        .map(|fp| (fp.name.as_str(), fp.kind))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("_keep", SymbolKind::Function),
+            ("_keep", SymbolKind::Method)
+        ]
+    );
+    let refs = extract_references(&tree, source.as_bytes(), Language::Go, "blank.go").unwrap();
+    let mut calls: Vec<_> = refs
+        .iter()
+        .filter(|r| r.to_name == "helper" && r.kind == ReferenceKind::Call)
+        .map(|r| r.line)
+        .collect();
+    calls.sort_unstable();
+    assert_eq!(
+        calls,
+        [4; 6]
+            .into_iter()
+            .chain([5; 6])
+            .chain([6; 6])
+            .chain([7; 6])
+            .collect::<Vec<_>>()
+    );
+}
