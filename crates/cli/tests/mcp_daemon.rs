@@ -431,7 +431,8 @@ fn shim_reports_written_requests_and_replays_only_handshake() {
         }
     });
     session.send(r#"{"jsonrpc":"2.0","id":10,"method":"ping"}"#);
-    assert!(next_shim_response(&session, 10).get("result").is_some());
+    let response = next_shim_response(&session, 10);
+    assert!(response.get("result").is_some(), "{response}");
     for id in [11, 12, 15] {
         session.send(&serde_json::json!({"jsonrpc":"2.0","id":id,"method":"ping"}).to_string());
     }
