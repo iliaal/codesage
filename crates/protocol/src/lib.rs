@@ -2966,7 +2966,8 @@ pub struct TraceFrame {
     pub raw: String,
     /// Function or method named by the frame, as printed (path-qualified for
     /// Rust/Java/Go/PHP), or `None` when the frame names none (`<module>`,
-    /// `{main}`, `??`).
+    /// `{main}`, `??`). For gdb and sanitizers, without the return type,
+    /// parameters, and template arguments.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub function: Option<String>,
     /// File named by the frame. Project-relative when it resolved to an indexed

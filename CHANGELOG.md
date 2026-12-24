@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Fixed
+
+- `codesage from-trace` keeps gdb and sanitizer frames of C++ `const` methods, templates, lambdas, operators, and anonymous namespaces, and of source paths with spaces. It dropped them, and gave `operator()` the name `operator`.
+- `codesage from-trace` names a gdb or sanitizer frame's function without template arguments or ABI tags: `Cart::add`, not `Cart::add<int>`.
+
 ## [0.65.4] - 2026-12-24
 
 ### Changed
