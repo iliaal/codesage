@@ -1027,9 +1027,11 @@ pub fn search_page_with_rerank_defaults(
 
     // Boost declarations after blending: the boost is several times the top score,
     // and scaling the scores for the blend would flatten it to 1.0.
+    let test_files = TestFileFlags::load(db, &results)?;
     if definition_boost_enabled() {
         let definitions = indexed_definitions(db, &results, &req.query)?;
-        apply_definition_boost(&mut results, &req.query, &definitions);
+        let holders = definition_holders(&results, &definitions, &test_files);
+        apply_definition_boost(&mut results, &req.query, &holders);
     }
     finish_trace_stage(
         &mut results,
@@ -1039,7 +1041,6 @@ pub fn search_page_with_rerank_defaults(
 
     // Apply penalties after blending; before it, their strength shrinks by 1 - w.
     if path_penalty_enabled() {
-        let test_files = TestFileFlags::load(db, &results)?;
         apply_path_penalties(&mut results, &req.query, &test_files);
     }
     finish_trace_stage(&mut results, "path_penalty", "Path penalties disabled");
@@ -1505,43 +1506,48 @@ fn indexed_definitions(
 }
 
 /// Candidates that hold the first line of an indexed definition: the best one
-/// per definition, product code before tests, at most
+/// per definition, least demoted path first, at most
 /// [`MAX_BOOSTED_INDEXED_DEFINITIONS`].
-fn definition_holders(results: &[SearchResult], definitions: &[(String, u32)]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..results.len()).collect();
-    order.sort_by(|&a, &b| {
-        let is_test = |r: &SearchResult| codesage_parser::discover::is_test_like_path(&r.file_path);
-        is_test(&results[a])
-            .cmp(&is_test(&results[b]))
-            .then_with(|| results[b].score.total_cmp(&results[a].score))
-    });
-    let mut covered: HashSet<&(String, u32)> = HashSet::new();
-    let mut holders = Vec::new();
-    for index in order {
-        let r = &results[index];
-        let held: Vec<_> = definitions
+fn definition_holders(
+    results: &[SearchResult],
+    definitions: &[(String, u32)],
+    test_files: &TestFileFlags,
+) -> Vec<usize> {
+    let held_by = |r: &SearchResult| {
+        definitions
             .iter()
             .filter(|(file, line)| {
                 *file == r.file_path && (r.start_line..=r.end_line).contains(line)
             })
-            .filter(|definition| !covered.contains(definition))
-            .collect();
-        if !held.is_empty() {
-            covered.extend(held);
+            .collect::<Vec<_>>()
+    };
+    let mut candidates: Vec<(usize, f32)> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !held_by(r).is_empty())
+        .map(|(index, r)| {
+            let is_test = test_files.is_test(&r.file_path);
+            (index, path_penalty(&r.file_path, is_test, false))
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| results[b.0].score.total_cmp(&results[a.0].score))
+    });
+    let mut covered = HashSet::new();
+    let mut holders = Vec::new();
+    for (index, _) in candidates {
+        let before = covered.len();
+        covered.extend(held_by(&results[index]));
+        if covered.len() > before {
             holders.push(index);
-            if holders.len() == MAX_BOOSTED_INDEXED_DEFINITIONS {
-                break;
-            }
         }
     }
+    holders.truncate(MAX_BOOSTED_INDEXED_DEFINITIONS);
     holders
 }
 
-fn apply_definition_boost(
-    results: &mut [SearchResult],
-    query: &str,
-    definitions: &[(String, u32)],
-) {
+fn apply_definition_boost(results: &mut [SearchResult], query: &str, definition_holders: &[usize]) {
     if results.is_empty() {
         return;
     }
@@ -1580,15 +1586,13 @@ fn apply_definition_boost(
             .collect::<Vec<_>>()
     });
 
-    let holders = definition_holders(results, definitions);
-
     for symbol_name in &symbols {
         let Some(pattern) = build_definition_pattern(symbol_name) else {
             continue;
         };
         let symbol_lower = symbol_name.to_lowercase();
         for (index, r) in results.iter_mut().enumerate() {
-            if !holders.contains(&index) && !pattern.is_match(&r.content) {
+            if !definition_holders.contains(&index) && !pattern.is_match(&r.content) {
                 continue;
             }
             let mut boost = boost_unit;
@@ -4327,8 +4331,8 @@ mod symbol_boost_tests {
 #[cfg(test)]
 mod definition_boost_tests {
     use super::{
-        SearchResult, apply_definition_boost, build_definition_pattern, definition_holders,
-        extract_symbol_name, is_symbol_query,
+        SearchResult, TestFileFlags, apply_definition_boost, build_definition_pattern,
+        definition_holders, extract_symbol_name, is_symbol_query,
     };
 
     fn mk(file: &str, content: &str, score: f32) -> SearchResult {
@@ -4485,6 +4489,11 @@ mod definition_boost_tests {
         assert!(rs[0].score > rs[1].score);
     }
 
+    fn boost_indexed(rs: &mut [SearchResult], query: &str, definitions: &[(String, u32)]) {
+        let holders = definition_holders(rs, definitions, &TestFileFlags::heuristic(rs));
+        apply_definition_boost(rs, query, &holders);
+    }
+
     #[test]
     fn an_indexed_definition_is_boosted_without_a_declaration_keyword() {
         let chunk = |path: &str, first: u32, score: f32| SearchResult {
@@ -4497,7 +4506,7 @@ mod definition_boost_tests {
             chunk("src/block.c", 1, 0.6),
             chunk("src/block.c", 11, 0.5),
         ];
-        apply_definition_boost(&mut rs, "read_block", &[("src/block.c".into(), 12)]);
+        boost_indexed(&mut rs, "read_block", &[("src/block.c".into(), 12)]);
         let order: Vec<_> = rs
             .iter()
             .map(|r| (r.file_path.as_str(), r.start_line))
@@ -4521,7 +4530,7 @@ mod definition_boost_tests {
             .chain((0..6).map(|i| mk(&format!("docs/start{i}.c"), "run(init);", 0.6)))
             .collect();
         let definitions: Vec<_> = (0..12).map(|i| (format!("ext{i}/init.c"), 1)).collect();
-        apply_definition_boost(&mut rs, "do_init", &definitions);
+        boost_indexed(&mut rs, "do_init", &definitions);
         let first_ten: Vec<_> = rs[..10].iter().map(|r| r.file_path.as_str()).collect();
         assert_eq!(
             first_ten[..5],
@@ -4537,19 +4546,30 @@ mod definition_boost_tests {
     }
 
     #[test]
-    fn overlapping_passages_of_one_definition_and_tests_do_not_use_up_the_places() {
+    fn demoted_files_and_overlapping_passages_do_not_use_up_the_places() {
         let at = |path: &str, first: u32, score: f32| SearchResult {
             start_line: first,
             end_line: first + 20,
             ..mk(path, "", score)
         };
-        let mut rs: Vec<_> = (0..5)
-            .map(|i| at(&format!("tests/t{i}.c"), 1, 0.9))
-            .collect();
-        rs.extend([at("src/a.c", 1, 0.4), at("src/a.c", 10, 0.3)]);
-        let mut definitions: Vec<_> = (0..5).map(|i| (format!("tests/t{i}.c"), 5)).collect();
-        definitions.push(("src/a.c".to_string(), 15));
-        assert_eq!(definition_holders(&rs, &definitions), [5, 0, 1, 2, 3]);
+        for demoted in ["tests/t", "examples/e", "src/inline_tests"] {
+            let mut rs: Vec<_> = (0..5)
+                .map(|i| at(&format!("{demoted}{i}.c"), 1, 0.9))
+                .collect();
+            rs.extend([at("src/a.c", 1, 0.4), at("src/a.c", 10, 0.3)]);
+            let mut definitions: Vec<_> = (0..5).map(|i| (format!("{demoted}{i}.c"), 5)).collect();
+            definitions.push(("src/a.c".to_string(), 15));
+            let flags = TestFileFlags(
+                rs.iter()
+                    .map(|r| (r.file_path.clone(), r.file_path.contains("tests")))
+                    .collect(),
+            );
+            assert_eq!(
+                definition_holders(&rs, &definitions, &flags),
+                [5, 0, 1, 2, 3],
+                "{demoted}"
+            );
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 - Search for one name, such as `read_block` or `Reader::open`, puts its definition first in C and C++ too, where no keyword marks a function definition. A name that is a plain lowercase word, such as `init`, still searches as text. On 210 names from eight projects, the defining file comes first for 89.5% instead of 81.9%.
 - The `codesage-retrieval` skill is 4 KB instead of 18 KB, and the project hint asks agents to load it only for patch queries and for answers that report gaps, not before every call. `/codesage-onboard --hint-only --refresh-hint` updates a project's hint.
+- When one name has more than five definitions, search puts those outside tests, examples, benchmarks, and compatibility code first.
 
 ### Fixed
 
