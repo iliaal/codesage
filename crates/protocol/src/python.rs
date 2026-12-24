@@ -1,7 +1,7 @@
 use crate::ReferenceKind;
 
 pub const BINDING_INTERPRETATION: &str =
-    "codesage/structural/v1;parser-queries=19;extraction=38;trust-boundaries=10";
+    "codesage/structural/v1;parser-queries=19;extraction=39;trust-boundaries=10";
 
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,

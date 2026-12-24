@@ -51,6 +51,10 @@ const MAX_HEAD_TOKENS: usize = 64;
 pub(crate) const C_MACROS: [&[u8]; 4] =
     [b"PHPAPI", b"ZEND_COLD", b"ZEND_FASTCALL", b"ZEND_NORETURN"];
 
+/// Prefix of the attribute macros of `zend_portability.h`, such as
+/// `ZEND_ATTRIBUTE_NONNULL` and `ZEND_ATTRIBUTE_NONNULL_ARGS(1, 2)`.
+const C_ATTRIBUTE_PREFIX: &[u8] = b"ZEND_ATTRIBUTE_";
+
 const C_QUALIFIERS: [&[u8]; 15] = [
     b"const",
     b"volatile",
@@ -166,6 +170,7 @@ pub(crate) fn neutralize_c(source: &[u8]) -> Option<Vec<u8>> {
     if !SUFFIXES
         .iter()
         .chain(C_MACROS.iter())
+        .chain([&C_ATTRIBUTE_PREFIX])
         .any(|s| source.windows(s.len()).any(|w| w == *s))
     {
         return None;
@@ -207,7 +212,9 @@ fn c_function_head(
     for _ in 0..MAX_MACRO_RUN {
         let t = tokens.get(i)?;
         if t.kind != Kind::Ident
-            || !(is_candidate(text(t, source)) || C_MACROS.contains(&text(t, source)))
+            || !(is_candidate(text(t, source))
+                || C_MACROS.contains(&text(t, source))
+                || text(t, source).starts_with(C_ATTRIBUTE_PREFIX))
         {
             break;
         }

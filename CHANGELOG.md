@@ -1,16 +1,23 @@
 ## [Unreleased]
 
+### Changed
+
+- The `codesage-retrieval` skill is 4 KB instead of 18 KB, and the project hint asks agents to load it only for patch queries and for answers that report gaps, not before every call. `/codesage-onboard --hint-only --refresh-hint` updates a project's hint.
+- When one name has more than five definitions, search puts those outside tests, examples, and compatibility code first.
+
+### Fixed
+
+- C functions whose declaration starts with a `ZEND_ATTRIBUTE_*` macro, such as `zend_hash_find` in php-src, now appear in symbol lookup, references, and impact analysis after reindexing.
+- The `find_references` note for same-named definitions names `impact_analysis` as the tool that a handle scopes to one definition; it read as if `find_references` did.
+
 ## [0.65.2] - 2026-12-23
 
 ### Changed
 
 - Search for one name, such as `read_block` or `Reader::open`, puts its definition first in C and C++ too, where no keyword marks a function definition. A name that is a plain lowercase word, such as `init`, still searches as text. On 210 names from eight projects, the defining file comes first for 89.5% instead of 81.9%.
-- The `codesage-retrieval` skill is 4 KB instead of 18 KB, and the project hint asks agents to load it only for patch queries and for answers that report gaps, not before every call. `/codesage-onboard --hint-only --refresh-hint` updates a project's hint.
-- When one name has more than five definitions, search puts those outside tests, examples, benchmarks, and compatibility code first.
 
 ### Fixed
 
-- The `find_references` note for same-named definitions names `impact_analysis` as the tool that a handle scopes to one definition; it read as if `find_references` did.
 - Go package variables declared in a parenthesized `var (...)` block now appear in symbol lookup, references, and impact analysis after reindexing. The blank name `_` is no longer indexed as a Go constant or variable.
 - `codesage from-trace` keeps Node frames from ES modules (`file://` URLs), from absolute paths with spaces or parentheses such as `app/(shop)/page.js`, and of functions printed with a space, such as `get total`.
 - `codesage from-trace` keeps Go frames of generic code, range-over-func bodies, packages with a dot in their last path element, and paths with spaces, and reads the `fp=`, `sp=`, and `pc=` values that `GOTRACEBACK=system` adds. Assembly (`.s`) frames are still skipped.

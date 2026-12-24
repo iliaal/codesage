@@ -60,6 +60,26 @@ ZEND_NORETURN ZEND_API void ZEND_FASTCALL timeout(void) {}\n";
 }
 
 #[test]
+fn c_zend_attribute_macros_do_not_hide_the_function() {
+    let source = "ZEND_ATTRIBUTE_NONNULL ZEND_API zval* ZEND_FASTCALL find(const HashTable *ht, zend_string *key) { return 0; }\n\
+ZEND_ATTRIBUTE_NONNULL_ARGS(1, 2) ZEND_API void ZEND_FASTCALL copy(HashTable *target, HashTable *source, void *ctor) {}\n\
+static ZEND_ATTRIBUTE_UNUSED zend_result unused(void) { return 0; }\n\
+ZEND_ATTRIBUTE_NODISCARD bool checked(void) { return true; }\n";
+    let tree = parse_file(source.as_bytes(), Language::C).unwrap();
+    assert!(
+        !tree.root_node().has_error(),
+        "{}",
+        tree.root_node().to_sexp()
+    );
+    let syms = symbols(source);
+    for (name, line) in [("find", 1), ("copy", 2), ("unused", 3), ("checked", 4)] {
+        let s = function(&syms, name);
+        assert_eq!((s.line_start, s.col_start), (line, 0));
+    }
+    assert_eq!(syms.len(), 4);
+}
+
+#[test]
 fn c_export_macro_multiline_spans_rationale_and_replacement_cover_the_macro() {
     let source = "// WHY: exported for plugins.\r\nPHPAPI\r\nzend_result f(void) { return 0; }\r\n";
     let syms = symbols(source);
