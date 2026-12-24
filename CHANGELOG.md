@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- `codesage daemon stop` no longer waits 5 seconds for connected clients that have nothing running. It still waits up to 5 seconds for running requests.
+
 ## [0.65.5] - 2026-12-24
 
 ### Changed

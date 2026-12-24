@@ -157,7 +157,7 @@ Use `codesage mcp --direct` only when debugging the old single-process stdio pat
 - `codesage daemon` runs the daemon in the foreground (the default action).
 - `codesage daemon status` prints the running daemon's pid, socket path, and log path; exit 1 if not running.
 - `codesage daemon stats --json --recent N` queries the existing same-build daemon without starting one; `N` is 0 through 256. It reports bounded request/execution detail, aggregate outcomes, cache reuse, and current work limits. The internal `daemon_stats` tool is not advertised to agents.
-- `codesage daemon stop` sends SIGTERM, waits up to 10s for cleanup, and reports.
+- `codesage daemon stop` sends SIGTERM, waits up to 10s for cleanup, and reports. The daemon gives running requests up to 5s to finish; connections without one are closed at once, and their shims reconnect on the next request.
 
 Runtime files per daemon: `mcp-<version>-<key>.sock` (Unix socket, 0o600), `mcp-<version>-<key>.pid` (text pid), `mcp-<version>-<key>.lock` (start-lock during spawn), `mcp-<version>-<key>.log` (daemon stdout + stderr). The log is rotated when it crosses 4 MiB; three generations are retained (`.log`, `.log.1`, `.log.2`).
 

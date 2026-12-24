@@ -57,6 +57,10 @@ mod unix {
     /// Leave room within `daemon stop`'s 10-second window for cleanup.
     const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 
+    /// With no work running, connections that moved no byte for this long only
+    /// idle, and shutdown closes them.
+    const SHUTDOWN_QUIET: Duration = Duration::from_millis(250);
+
     /// A panicking timestamp writer leaves the previous value intact, so poison recovery is safe.
     fn lock_clock(mutex: &Mutex<Instant>) -> std::sync::MutexGuard<'_, Instant> {
         mutex
@@ -66,12 +70,32 @@ mod unix {
 
     /// Await every task in `clients`, bounded by `timeout`. Returns how many
     /// tasks were still in flight when the bound expired (those are aborted);
-    /// `0` means a clean drain.
-    async fn drain_client_tasks(clients: &mut JoinSet<()>, timeout: Duration) -> usize {
+    /// `0` means a clean drain. Once `idle` holds, the remaining connections
+    /// have nothing to finish and are closed without waiting for their clients.
+    async fn drain_client_tasks(
+        clients: &mut JoinSet<()>,
+        timeout: Duration,
+        idle: impl Fn() -> bool,
+    ) -> usize {
         if clients.is_empty() {
             return 0;
         }
-        let all_done = async { while clients.join_next().await.is_some() {} };
+        let all_done = async {
+            loop {
+                tokio::select! {
+                    ended = clients.join_next() => {
+                        if ended.is_none() {
+                            return;
+                        }
+                    }
+                    () = sleep(Duration::from_millis(25)) => {
+                        if idle() {
+                            clients.abort_all();
+                        }
+                    }
+                }
+            }
+        };
         if tokio::time::timeout(timeout, all_done).await.is_err() {
             let remaining = clients.len();
             clients.abort_all();
@@ -698,6 +722,10 @@ mod unix {
             let still_in_flight = drain_client_tasks(
                 &mut clients,
                 drain_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                || {
+                    state.active_work() == 0
+                        && lock_clock(&daemon_last_byte).elapsed() >= SHUTDOWN_QUIET
+                },
             )
             .await;
             if still_in_flight > 0 {
@@ -2222,7 +2250,8 @@ mod unix {
                 });
             }
 
-            let still_in_flight = drain_client_tasks(&mut clients, Duration::from_secs(5)).await;
+            let still_in_flight =
+                drain_client_tasks(&mut clients, Duration::from_secs(5), || false).await;
 
             assert_eq!(still_in_flight, 0, "all connections finish within bound");
             assert_eq!(
@@ -2241,7 +2270,7 @@ mod unix {
 
             let started = Instant::now();
             let still_in_flight =
-                drain_client_tasks(&mut clients, Duration::from_millis(100)).await;
+                drain_client_tasks(&mut clients, Duration::from_millis(100), || false).await;
 
             assert_eq!(
                 still_in_flight, 1,
@@ -2254,10 +2283,40 @@ mod unix {
         }
 
         #[tokio::test]
+        async fn drain_client_tasks_closes_connections_that_only_idle() {
+            let mut clients = JoinSet::new();
+            let connection = Arc::new(());
+            let held = connection.clone();
+            clients.spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            });
+            let asked = AtomicUsize::new(0);
+
+            let still_in_flight =
+                drain_client_tasks(&mut clients, Duration::from_secs(600), || {
+                    asked.fetch_add(1, Ordering::SeqCst) == 3
+                })
+                .await;
+
+            assert_eq!(still_in_flight, 0, "an idle connection is not in flight");
+            assert_eq!(
+                asked.load(Ordering::SeqCst),
+                4,
+                "running work is waited for"
+            );
+            assert_eq!(
+                Arc::strong_count(&connection),
+                1,
+                "the connection is closed"
+            );
+        }
+
+        #[tokio::test]
         async fn drain_client_tasks_is_noop_when_no_connections() {
             let mut clients: JoinSet<()> = JoinSet::new();
             assert_eq!(
-                drain_client_tasks(&mut clients, Duration::from_secs(5)).await,
+                drain_client_tasks(&mut clients, Duration::from_secs(5), || false).await,
                 0
             );
         }
@@ -2283,7 +2342,7 @@ mod unix {
 
             let started = Instant::now();
             let still_in_flight =
-                drain_client_tasks(&mut clients, Duration::from_millis(100)).await;
+                drain_client_tasks(&mut clients, Duration::from_millis(100), || false).await;
 
             assert_eq!(
                 still_in_flight, 1,
