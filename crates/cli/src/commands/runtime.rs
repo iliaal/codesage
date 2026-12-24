@@ -46,6 +46,11 @@ pub(crate) fn cmd_daemon(runtime_dir: Option<PathBuf>) -> Result<()> {
     rt.block_on(daemon::run_daemon(runtime_dir))
 }
 
+pub(crate) fn cmd_daemon_ensure(runtime_dir: Option<PathBuf>) -> Result<()> {
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(daemon::run_daemon_ensure(runtime_dir))
+}
+
 pub(crate) fn cmd_daemon_status(runtime_dir: Option<PathBuf>) -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(daemon::run_daemon_status(runtime_dir))

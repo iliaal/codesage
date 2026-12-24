@@ -2,6 +2,8 @@
 
 ### Fixed
 
+- `codesage mcp` keeps working for clients on MCP 2026-07-28, such as current Claude Code, after the daemon stops or the client has been idle for 4 hours. It exited, and the session had no CodeSage tools until it was restarted.
+- A running `codesage mcp` continues on the new build after an upgrade replaces its binary. It exited at the next request.
 - `codesage daemon stop` no longer waits 5 seconds for connected clients that have nothing running. It still waits up to 5 seconds for running requests.
 
 ## [0.65.5] - 2026-12-24

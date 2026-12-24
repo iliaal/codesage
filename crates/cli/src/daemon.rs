@@ -15,10 +15,11 @@ mod proxy;
 #[cfg(unix)]
 mod unix {
     use std::{
-        ffi::OsString,
+        ffi::{OsStr, OsString},
         fs::{self, OpenOptions},
         io::{self, Write},
         os::unix::{
+            ffi::{OsStrExt, OsStringExt},
             fs::{MetadataExt, PermissionsExt},
             process::CommandExt,
         },
@@ -292,6 +293,19 @@ mod unix {
         prepare_runtime_dir(&paths.runtime_dir)?;
         let stream = ensure_daemon(&paths).await?;
         super::proxy::run(&paths, stream, default_project).await
+    }
+
+    /// `codesage daemon ensure`: start this build's daemon unless it runs, and print
+    /// its socket path. A shim of a replaced build calls it on the installed binary.
+    pub(crate) async fn run_daemon_ensure(runtime_dir: Option<PathBuf>) -> Result<()> {
+        let paths = DaemonPaths::for_current_exe(runtime_dir)?;
+        prepare_runtime_dir(&paths.runtime_dir)?;
+        ensure_daemon(&paths).await?;
+        let mut line = paths.socket.into_os_string().into_vec();
+        line.push(b'\n');
+        io::stdout()
+            .write_all(&line)
+            .context("printing the daemon socket path")
     }
 
     /// `codesage daemon status`: print the running daemon's pid + socket
@@ -988,6 +1002,52 @@ mod unix {
         )
     }
 
+    /// Connect a shim that lost its daemon. An upgrade replaces the binary under a
+    /// running shim, which can then no longer start a daemon from its own image, so
+    /// the installed binary starts one and names its socket.
+    pub(super) async fn reconnect_daemon(paths: &DaemonPaths) -> Result<UnixStream> {
+        if let Ok(stream) = UnixStream::connect(&paths.socket).await {
+            return Ok(stream);
+        }
+        let installed = installed_exe()?;
+        if DaemonPaths::for_exe(paths.runtime_dir.clone(), &installed)?.socket == paths.socket {
+            return ensure_daemon(paths).await;
+        }
+        let output = tokio::process::Command::new(&installed)
+            .args(["daemon", "ensure", "--runtime-dir"])
+            .arg(&paths.runtime_dir)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .with_context(|| format!("running {}", installed.display()))?;
+        if !output.status.success() {
+            bail!(
+                "{} could not start its MCP daemon ({}): {}",
+                installed.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim_end()
+            );
+        }
+        let socket = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+        let socket = Path::new(OsStr::from_bytes(socket));
+        UnixStream::connect(socket)
+            .await
+            .with_context(|| format!("connecting to {}", socket.display()))
+    }
+
+    /// The binary now at this process's path. Linux marks a replaced image's path.
+    fn installed_exe() -> Result<PathBuf> {
+        let exe = std::env::current_exe().context("resolving current executable")?;
+        #[cfg(target_os = "linux")]
+        if let Some(path) = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)")
+            && !exe.exists()
+        {
+            return Ok(PathBuf::from(OsStr::from_bytes(path)));
+        }
+        Ok(exe)
+    }
+
     enum LockCleanup {
         HolderAlive,
         HolderDead,
@@ -1424,8 +1484,6 @@ mod unix {
 
     #[cfg(target_os = "linux")]
     fn legacy_daemon_handle(paths: &DaemonPaths, record: DaemonPid) -> Option<rustix::fd::OwnedFd> {
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-
         if super::control::socket_may_be_live(&paths.control) {
             return None;
         }
@@ -2544,8 +2602,8 @@ mod unix {
 
 #[cfg(unix)]
 pub(crate) use unix::{
-    default_runtime_dir, run_daemon, run_daemon_stats, run_daemon_status, run_daemon_stop,
-    run_mcp_shim, running_daemon_socket,
+    default_runtime_dir, run_daemon, run_daemon_ensure, run_daemon_stats, run_daemon_status,
+    run_daemon_stop, run_mcp_shim, running_daemon_socket,
 };
 
 /// No daemon exists off Unix, so no CLI command can borrow its session.
@@ -2567,6 +2625,11 @@ pub(crate) async fn run_mcp_shim(
 
 #[cfg(not(unix))]
 pub(crate) async fn run_daemon(_runtime_dir: Option<PathBuf>) -> Result<()> {
+    bail!("codesage MCP daemon requires Unix domain sockets")
+}
+
+#[cfg(not(unix))]
+pub(crate) async fn run_daemon_ensure(_runtime_dir: Option<PathBuf>) -> Result<()> {
     bail!("codesage MCP daemon requires Unix domain sockets")
 }
 

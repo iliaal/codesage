@@ -611,6 +611,9 @@ enum WatchAction {
 enum DaemonAction {
     /// Run the daemon in the foreground (default if no action is given)
     Run,
+    /// Start this build's daemon unless it runs, and print its socket path
+    #[command(hide = true)]
+    Ensure,
     /// Print the running daemon's pid + socket, or "not running"
     Status,
     /// Print bounded request and execution diagnostics from the running daemon
@@ -1259,7 +1262,7 @@ const EMBEDDER_COMMANDS: &[&str] = &["search", "index", "export", "mcp"];
 
 /// Model-free actions; unknown actions conservatively retain model setup.
 const WATCH_PURE_ACTIONS: &[&str] = &["status", "stop", "start"];
-const DAEMON_PURE_ACTIONS: &[&str] = &["status", "stop"];
+const DAEMON_PURE_ACTIONS: &[&str] = &["ensure", "status", "stop"];
 
 fn uses_embedder() -> bool {
     argv_uses_embedder(std::env::args_os().skip(1))
@@ -1457,6 +1460,7 @@ fn run(cli: Cli) -> Result<()> {
             runtime_dir,
         } => match action.unwrap_or(DaemonAction::Run) {
             DaemonAction::Run => runtime::cmd_daemon(runtime_dir),
+            DaemonAction::Ensure => runtime::cmd_daemon_ensure(runtime_dir),
             DaemonAction::Status => runtime::cmd_daemon_status(runtime_dir),
             DaemonAction::Stats { json, recent } => {
                 runtime::cmd_daemon_stats(runtime_dir, json, usize::from(recent))
@@ -2542,6 +2546,7 @@ mod tests {
             vec!["watch", "status"],
             vec!["watch", "stop"],
             vec!["watch", "start"],
+            vec!["daemon", "ensure"],
             vec!["daemon", "status"],
             vec!["daemon", "stop"],
             vec!["daemon", "--runtime-dir", "/tmp/x", "status"],

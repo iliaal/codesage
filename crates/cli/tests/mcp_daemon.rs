@@ -350,6 +350,104 @@ fn completed_shim_session_reconnects_after_client_idle_ceiling() {
     assert!(session.child.child.try_wait().unwrap().is_none());
 }
 
+/// Clients on MCP 2026-07-28 send no `initialize`: each request names its version.
+fn inline_request(id: u64, method: &str, mut params: Value) -> String {
+    params["_meta"] = serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "codesage-test", "version": "0.0.0"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
+}
+
+fn inline_find_symbol(id: u64, project: &std::path::Path) -> String {
+    let arguments = serde_json::json!({"project": project, "target": "hello_symbol"});
+    inline_request(
+        id,
+        "tools/call",
+        serde_json::json!({"name": "find_symbol", "arguments": arguments}),
+    )
+}
+
+#[test]
+fn inline_protocol_session_reconnects_after_every_daemon_loss() {
+    let runtime = tempfile::tempdir().unwrap();
+    let _cleanup = DaemonCleanup {
+        runtime_dir: runtime.path().to_owned(),
+    };
+    let project = tempfile::tempdir().unwrap();
+    onboard_fixture_project(project.path());
+    let mut session = McpSession::start(runtime.path());
+    let discover = inline_request(1, "server/discover", serde_json::json!({}));
+    let found = session.request(1, &discover);
+    assert!(found.get("result").is_some(), "{found}");
+    for id in [2, 3] {
+        stop_daemon_and_wait(runtime.path());
+        session.send(&inline_find_symbol(id, project.path()));
+        let after = next_shim_response(&session, id);
+        assert_eq!(
+            after["result"]["structuredContent"]["results"][0]["name"], "hello_symbol",
+            "{after}"
+        );
+    }
+    assert!(session.child.child.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn inline_protocol_session_reconnects_after_client_idle_ceiling() {
+    let runtime = tempfile::tempdir().unwrap();
+    let _cleanup = DaemonCleanup {
+        runtime_dir: runtime.path().to_owned(),
+    };
+    let mut session =
+        McpSession::start_with_env(runtime.path(), &[("CODESAGE_CLIENT_IDLE_MAX_SECS", "1")]);
+    session.request(1, &inline_request(1, "tools/list", serde_json::json!({})));
+    thread::sleep(Duration::from_millis(2200));
+    session.send(&inline_request(2, "tools/list", serde_json::json!({})));
+    let response = next_shim_response(&session, 2);
+    assert!(response.get("result").is_some(), "{response}");
+    assert!(session.child.child.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn shim_of_a_replaced_binary_continues_on_the_installed_one() {
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_codesage"));
+    let install = tempfile::tempdir_in(bin.parent().unwrap()).unwrap();
+    let installed = install.path().join("codesage");
+    std::fs::hard_link(bin, &installed).unwrap();
+    let upgrade = install.path().join("codesage.new");
+    std::fs::copy(bin, &upgrade).unwrap();
+
+    let runtime = tempfile::tempdir().unwrap();
+    let _cleanup = DaemonCleanup {
+        runtime_dir: runtime.path().to_owned(),
+    };
+    let project = tempfile::tempdir().unwrap();
+    onboard_fixture_project(project.path());
+    let mut completed = McpSession::start_binary(&installed, runtime.path(), &[]);
+    completed.initialize();
+    let mut inline = McpSession::start_binary(&installed, runtime.path(), &[]);
+    inline.request(1, &inline_find_symbol(1, project.path()));
+
+    std::fs::rename(&upgrade, &installed).unwrap();
+    stop_daemon_and_wait(runtime.path());
+    for session in [&mut completed, &mut inline] {
+        session.send(&inline_find_symbol(2, project.path()));
+        let after = next_shim_response(session, 2);
+        assert_eq!(
+            after["result"]["structuredContent"]["results"][0]["name"], "hello_symbol",
+            "{after}"
+        );
+        assert!(session.child.child.try_wait().unwrap().is_none());
+    }
+    let daemons = std::fs::read_dir(runtime.path())
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "sock"))
+        .count();
+    assert_eq!(daemons, 1, "both shims share the installed binary's daemon");
+}
+
 #[test]
 fn shim_reports_written_requests_and_replays_only_handshake() {
     use std::os::unix::net::UnixListener;
@@ -3173,7 +3271,15 @@ impl McpSession {
     }
 
     fn start_with_env(runtime_dir: &std::path::Path, envs: &[(&str, &str)]) -> Self {
-        let bin = env!("CARGO_BIN_EXE_codesage");
+        let bin = std::path::Path::new(env!("CARGO_BIN_EXE_codesage"));
+        Self::start_binary(bin, runtime_dir, envs)
+    }
+
+    fn start_binary(
+        bin: &std::path::Path,
+        runtime_dir: &std::path::Path,
+        envs: &[(&str, &str)],
+    ) -> Self {
         let mut command = Command::new(bin);
         command
             .arg("mcp")
