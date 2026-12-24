@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.65.2] - 2026-12-23
+
 ### Changed
 
 - Search for one name, such as `read_block` or `Reader::open`, puts its definition first in C and C++ too, where no keyword marks a function definition. A name that is a plain lowercase word, such as `init`, still searches as text. On 210 names from eight projects, the defining file comes first for 89.5% instead of 81.9%.
@@ -1777,5 +1779,7 @@ Initial public release.
 
 [0.65.0]: https://github.com/iliaal/codesage/releases/tag/v0.65.0
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.1...HEAD
 [0.65.1]: https://github.com/iliaal/codesage/releases/tag/v0.65.1
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.2...HEAD
+[0.65.2]: https://github.com/iliaal/codesage/releases/tag/v0.65.2
