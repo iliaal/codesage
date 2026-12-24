@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- The Go blank name `_` is no longer indexed as a function, method, or type, or as a callable fingerprint. References inside blank callable bodies remain indexed after reindexing.
+
 ## [0.65.3] - 2026-12-23
 
 ### Changed
