@@ -278,7 +278,7 @@ pub fn find_references_with_budget(
                 Some(note)
             } else {
                 Some(format!(
-                    "{note} Scope to one with its handle: {}.",
+                    "{note} Scope impact_analysis to one with its handle: {}.",
                     sample_list(&handles, MAX_TARGET_CANDIDATES)
                 ))
             }
@@ -1452,7 +1452,7 @@ mod tests {
         // A qualified name only one of them carries cannot scope the set;
         // a handle per definition can, which is what the note offers.
         assert!(
-            note.ends_with("Scope to one with its handle: sym:a.rs#helper, sym:b.rs#beta::helper."),
+            note.ends_with("Scope impact_analysis to one with its handle: sym:a.rs#helper, sym:b.rs#beta::helper."),
             "{note}"
         );
     }
@@ -2017,7 +2017,7 @@ mod tests {
         assert!(all_bad.ambiguous);
         let note_all_bad = all_bad.note.as_deref().unwrap_or_default();
         assert!(
-            !note_all_bad.contains("Scope to one with its handle"),
+            !note_all_bad.contains("Scope impact_analysis to one with its handle"),
             "ambiguity note must not recommend unparseable handles: {note_all_bad}"
         );
         assert!(!note_all_bad.contains("sym:src/bad1"), "{note_all_bad}");
@@ -2036,7 +2036,7 @@ mod tests {
         assert!(mixed.ambiguous);
         let note_mixed = mixed.note.as_deref().unwrap_or_default();
         assert!(
-            note_mixed.contains("Scope to one with its handle: sym:src/ok.rs#dup."),
+            note_mixed.contains("Scope impact_analysis to one with its handle: sym:src/ok.rs#dup."),
             "ambiguity note must list only usable handles: {note_mixed}"
         );
         assert!(!note_mixed.contains("sym:src/bad"), "{note_mixed}");
@@ -2145,7 +2145,7 @@ mod tests {
         assert!(all_same.ambiguous);
         let note = all_same.note.as_deref().unwrap_or_default();
         assert!(
-            !note.contains("Scope to one with its handle"),
+            !note.contains("Scope impact_analysis to one with its handle"),
             "ambiguity note must not advertise colliding same-line @1 handle: {note}"
         );
 

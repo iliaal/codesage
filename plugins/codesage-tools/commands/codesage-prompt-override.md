@@ -11,8 +11,8 @@ prints a pointer to the current retrieval skill; it no longer maintains a second
 tool-selection policy. Existing callers can continue to consume its text output.
 
 Load the named skill, or read the emitted JSON-string path as file-path data.
-Do not execute that path as shell source. The skill contains tool selection,
-freshness, uncertainty, recovery, ordering, and measured-cost guidance.
+Do not execute that path as shell source. The skill explains freshness,
+lower bounds, and how to build the complete file set for a patch.
 
 Printing the pointer does not change host configuration. Obtain the user's
 authorization before installing it into a persistent prompt setting.

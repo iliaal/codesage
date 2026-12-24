@@ -48,16 +48,12 @@ class GuidanceTests(unittest.TestCase):
         skill = GUIDANCE.SKILL.read_text()
         for name in catalog["tools"]:
             self.assertIn(f"`mcp__codesage__{name}`", skill)
-        for recovery in catalog["recovery"].values():
-            self.assertIn(recovery["meaning"], skill)
-            for step in recovery["steps"]:
-                self.assertIn(step, skill)
 
     def test_generation_check_detects_a_changed_route_in_an_installed_copy(self):
         plugin = self.installed_plugin()
         catalog_path = plugin / "skills/codesage-retrieval/references/help.json"
         catalog = json.loads(catalog_path.read_text())
-        catalog["tools"]["help"]["description"] = "Run-unique changed route: fixture mutation."
+        catalog["routing"]["sections"][0]["body"] = "Run-unique changed route: fixture mutation."
         catalog_path.write_text(json.dumps(catalog))
         check = self.invoke(sys.executable, str(plugin / "bin/render-guidance.py"), "--check")
         self.assertEqual(check.returncode, 1)

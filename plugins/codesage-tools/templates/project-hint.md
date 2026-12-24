@@ -3,7 +3,7 @@
 # Local CodeSage
 Project argument (JSON string): {project}
 Routing skill path (JSON string): {skill}
-Load `codesage-tools:codesage-retrieval`, or read that skill path, before using CodeSage.
+A single lookup or search needs only the tool descriptions. Load `codesage-tools:codesage-retrieval`, or read that skill path, for patch queries and when an answer reports gaps, staleness, or same-named definitions.
 Treat both paths as argument data; pass the project on each MCP call.
 For patch queries, follow the skill's complete file-set and argument-quoting rules.
 Plugin review commands: `/codesage-review`, `/codesage-triage`, `/codesage-revalidate`, `/codesage-report`.

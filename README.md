@@ -332,7 +332,7 @@ Accessible source-declared member types imported with ordinary or static wildcar
 
 ## 🔌 Agent plugins
 
-`plugins/codesage-tools/` supports Claude Code and Codex from the same package. Both hosts load the `codesage-retrieval` skill for choosing focused semantic, structural, risk, and test-selection calls; Claude additionally ships the task commands. CodeSage keeps MCP registration global, so install that server first with `codesage install codex --global`.
+`plugins/codesage-tools/` supports Claude Code and Codex from the same package. Both hosts ship the `codesage-retrieval` skill for reading results and building patch file sets; Claude additionally ships the task commands. CodeSage keeps MCP registration global, so install that server first with `codesage install codex --global`.
 
 ### Claude Code
 

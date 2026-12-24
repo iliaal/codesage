@@ -177,9 +177,9 @@ pub(super) fn advertise(tool: &str, schema: &mut Value) {
         if let Some(property) = schema["properties"].get_mut(alias) {
             property["deprecated"] = json!(true);
             property["description"] = json!(if alias == "verbose" {
-                "Deprecated for one release: true aliases detail=full, false aliases detail=standard. Conflicting explicit detail is E_PARAM."
+                "Deprecated: true aliases detail=full, false aliases detail=standard. Conflicting explicit detail is E_PARAM."
             } else {
-                "Deprecated for one release: true aliases detail=compact, false aliases detail=standard. Conflicting explicit detail is E_PARAM."
+                "Deprecated: true aliases detail=compact, false aliases detail=standard. Conflicting explicit detail is E_PARAM."
             });
         }
     }
