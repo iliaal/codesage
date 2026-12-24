@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.65.5] - 2026-12-24
+
 ### Changed
 
 - `review-inputs` and `rehearse` take less time on uncommitted patches, on average 2.5 seconds instead of 3.2 for 24 patches in a PHP project of 7,300 files.
@@ -1816,5 +1818,7 @@ Initial public release.
 
 [0.65.3]: https://github.com/iliaal/codesage/releases/tag/v0.65.3
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.4...HEAD
 [0.65.4]: https://github.com/iliaal/codesage/releases/tag/v0.65.4
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.5...HEAD
+[0.65.5]: https://github.com/iliaal/codesage/releases/tag/v0.65.5
