@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.65.4] - 2026-12-24
+
 ### Changed
 
 - `review-inputs`, `rehearse`, `risk-diff`, `risk-batch`, `tests-for`, and file impact take less time where many definitions share a name, with the same results. For a 16-file patch in a PHP project of 7,300 files, `review-inputs` takes 5 seconds instead of 22.
@@ -1804,5 +1806,7 @@ Initial public release.
 
 [0.65.2]: https://github.com/iliaal/codesage/releases/tag/v0.65.2
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.3...HEAD
 [0.65.3]: https://github.com/iliaal/codesage/releases/tag/v0.65.3
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.4...HEAD
+[0.65.4]: https://github.com/iliaal/codesage/releases/tag/v0.65.4
