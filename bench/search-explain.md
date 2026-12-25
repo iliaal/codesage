@@ -28,7 +28,8 @@ held. Numeric evidence lives under `signals`:
 The remaining entries show known-symbol and declaration boosts, path penalties,
 version demotion, file/directory saturation, and mention anchoring. Opt-in
 qualified-name, stem, and platform adjustments are recorded when applied.
-`stem_scan` identifies a definition admitted outside dense/BM25 candidates.
+`indexed_definition` identifies a definition of the queried name admitted from
+the index, outside the dense/BM25 candidates.
 `symbol_annotation` reports indexed symbols overlapping the chunk; feature
 ownership and graph risk do not contribute to search ranking.
 

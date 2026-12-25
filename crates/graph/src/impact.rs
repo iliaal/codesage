@@ -1834,6 +1834,8 @@ fn resolve_references_to_symbol(
     let raw = raw.into();
     let mut out = Vec::new();
     let mut cache = HashMap::new();
+    // Rows of one file and spelling are adjacent, so most need no lookup.
+    let mut last: Option<((&str, &str), bool)> = None;
     let mut local = WalkCache::default();
     let identity = symbol_identity_key(sym);
     let go_method = sym.kind == SymbolKind::Method && sym.file_path.ends_with(".go");
@@ -1871,16 +1873,24 @@ fn resolve_references_to_symbol(
         if crate::bundle::is_package_import(r.kind, &r.from_file, &r.to_name) {
             continue;
         }
-        let resolved = match cache.entry((r.from_file.as_str(), r.to_name.as_str())) {
-            std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
-            std::collections::hash_map::Entry::Vacant(open) => {
-                open.insert(match shared.as_deref_mut() {
-                    Some(shared) => shared.resolve(db, &r.from_file, &r.to_name)?,
-                    None => resolved_definition_keys(db, &r.from_file, &r.to_name)?,
-                })
+        let key = (r.from_file.as_str(), r.to_name.as_str());
+        let named = match last {
+            Some((known, named)) if known == key => named,
+            _ => {
+                let resolved = match cache.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(open) => {
+                        open.insert(match shared.as_deref_mut() {
+                            Some(shared) => shared.resolve(db, &r.from_file, &r.to_name)?,
+                            None => resolved_definition_keys(db, &r.from_file, &r.to_name)?,
+                        })
+                    }
+                };
+                resolved.contains(&identity)
             }
         };
-        if resolved.contains(&identity) {
+        last = Some((key, named));
+        if named {
             out.push(r.clone());
         }
     }

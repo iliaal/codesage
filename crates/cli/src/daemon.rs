@@ -15,10 +15,11 @@ mod proxy;
 #[cfg(unix)]
 mod unix {
     use std::{
-        ffi::OsString,
+        ffi::{OsStr, OsString},
         fs::{self, OpenOptions},
         io::{self, Write},
         os::unix::{
+            ffi::{OsStrExt, OsStringExt},
             fs::{MetadataExt, PermissionsExt},
             process::CommandExt,
         },
@@ -57,6 +58,10 @@ mod unix {
     /// Leave room within `daemon stop`'s 10-second window for cleanup.
     const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 
+    /// With no work running, connections that moved no byte for this long only
+    /// idle, and shutdown closes them.
+    const SHUTDOWN_QUIET: Duration = Duration::from_millis(250);
+
     /// A panicking timestamp writer leaves the previous value intact, so poison recovery is safe.
     fn lock_clock(mutex: &Mutex<Instant>) -> std::sync::MutexGuard<'_, Instant> {
         mutex
@@ -66,12 +71,32 @@ mod unix {
 
     /// Await every task in `clients`, bounded by `timeout`. Returns how many
     /// tasks were still in flight when the bound expired (those are aborted);
-    /// `0` means a clean drain.
-    async fn drain_client_tasks(clients: &mut JoinSet<()>, timeout: Duration) -> usize {
+    /// `0` means a clean drain. Once `idle` holds, the remaining connections
+    /// have nothing to finish and are closed without waiting for their clients.
+    async fn drain_client_tasks(
+        clients: &mut JoinSet<()>,
+        timeout: Duration,
+        idle: impl Fn() -> bool,
+    ) -> usize {
         if clients.is_empty() {
             return 0;
         }
-        let all_done = async { while clients.join_next().await.is_some() {} };
+        let all_done = async {
+            loop {
+                tokio::select! {
+                    ended = clients.join_next() => {
+                        if ended.is_none() {
+                            return;
+                        }
+                    }
+                    () = sleep(Duration::from_millis(25)) => {
+                        if idle() {
+                            clients.abort_all();
+                        }
+                    }
+                }
+            }
+        };
         if tokio::time::timeout(timeout, all_done).await.is_err() {
             let remaining = clients.len();
             clients.abort_all();
@@ -268,6 +293,19 @@ mod unix {
         prepare_runtime_dir(&paths.runtime_dir)?;
         let stream = ensure_daemon(&paths).await?;
         super::proxy::run(&paths, stream, default_project).await
+    }
+
+    /// `codesage daemon ensure`: start this build's daemon unless it runs, and print
+    /// its socket path. A shim of a replaced build calls it on the installed binary.
+    pub(crate) async fn run_daemon_ensure(runtime_dir: Option<PathBuf>) -> Result<()> {
+        let paths = DaemonPaths::for_current_exe(runtime_dir)?;
+        prepare_runtime_dir(&paths.runtime_dir)?;
+        ensure_daemon(&paths).await?;
+        let mut line = paths.socket.into_os_string().into_vec();
+        line.push(b'\n');
+        io::stdout()
+            .write_all(&line)
+            .context("printing the daemon socket path")
     }
 
     /// `codesage daemon status`: print the running daemon's pid + socket
@@ -698,6 +736,10 @@ mod unix {
             let still_in_flight = drain_client_tasks(
                 &mut clients,
                 drain_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                || {
+                    state.active_work() == 0
+                        && lock_clock(&daemon_last_byte).elapsed() >= SHUTDOWN_QUIET
+                },
             )
             .await;
             if still_in_flight > 0 {
@@ -958,6 +1000,52 @@ mod unix {
             "codesage MCP daemon failed to start after multiple attempts; see {}",
             paths.log.display()
         )
+    }
+
+    /// Connect a shim that lost its daemon. An upgrade replaces the binary under a
+    /// running shim, which can then no longer start a daemon from its own image, so
+    /// the installed binary starts one and names its socket.
+    pub(super) async fn reconnect_daemon(paths: &DaemonPaths) -> Result<UnixStream> {
+        if let Ok(stream) = UnixStream::connect(&paths.socket).await {
+            return Ok(stream);
+        }
+        let installed = installed_exe()?;
+        if DaemonPaths::for_exe(paths.runtime_dir.clone(), &installed)?.socket == paths.socket {
+            return ensure_daemon(paths).await;
+        }
+        let output = tokio::process::Command::new(&installed)
+            .args(["daemon", "ensure", "--runtime-dir"])
+            .arg(&paths.runtime_dir)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .with_context(|| format!("running {}", installed.display()))?;
+        if !output.status.success() {
+            bail!(
+                "{} could not start its MCP daemon ({}): {}",
+                installed.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim_end()
+            );
+        }
+        let socket = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+        let socket = Path::new(OsStr::from_bytes(socket));
+        UnixStream::connect(socket)
+            .await
+            .with_context(|| format!("connecting to {}", socket.display()))
+    }
+
+    /// The binary now at this process's path. Linux marks a replaced image's path.
+    fn installed_exe() -> Result<PathBuf> {
+        let exe = std::env::current_exe().context("resolving current executable")?;
+        #[cfg(target_os = "linux")]
+        if let Some(path) = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)")
+            && !exe.exists()
+        {
+            return Ok(PathBuf::from(OsStr::from_bytes(path)));
+        }
+        Ok(exe)
     }
 
     enum LockCleanup {
@@ -1396,8 +1484,6 @@ mod unix {
 
     #[cfg(target_os = "linux")]
     fn legacy_daemon_handle(paths: &DaemonPaths, record: DaemonPid) -> Option<rustix::fd::OwnedFd> {
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-
         if super::control::socket_may_be_live(&paths.control) {
             return None;
         }
@@ -2222,7 +2308,8 @@ mod unix {
                 });
             }
 
-            let still_in_flight = drain_client_tasks(&mut clients, Duration::from_secs(5)).await;
+            let still_in_flight =
+                drain_client_tasks(&mut clients, Duration::from_secs(5), || false).await;
 
             assert_eq!(still_in_flight, 0, "all connections finish within bound");
             assert_eq!(
@@ -2241,7 +2328,7 @@ mod unix {
 
             let started = Instant::now();
             let still_in_flight =
-                drain_client_tasks(&mut clients, Duration::from_millis(100)).await;
+                drain_client_tasks(&mut clients, Duration::from_millis(100), || false).await;
 
             assert_eq!(
                 still_in_flight, 1,
@@ -2254,10 +2341,40 @@ mod unix {
         }
 
         #[tokio::test]
+        async fn drain_client_tasks_closes_connections_that_only_idle() {
+            let mut clients = JoinSet::new();
+            let connection = Arc::new(());
+            let held = connection.clone();
+            clients.spawn(async move {
+                let _held = held;
+                std::future::pending::<()>().await;
+            });
+            let asked = AtomicUsize::new(0);
+
+            let still_in_flight =
+                drain_client_tasks(&mut clients, Duration::from_secs(600), || {
+                    asked.fetch_add(1, Ordering::SeqCst) == 3
+                })
+                .await;
+
+            assert_eq!(still_in_flight, 0, "an idle connection is not in flight");
+            assert_eq!(
+                asked.load(Ordering::SeqCst),
+                4,
+                "running work is waited for"
+            );
+            assert_eq!(
+                Arc::strong_count(&connection),
+                1,
+                "the connection is closed"
+            );
+        }
+
+        #[tokio::test]
         async fn drain_client_tasks_is_noop_when_no_connections() {
             let mut clients: JoinSet<()> = JoinSet::new();
             assert_eq!(
-                drain_client_tasks(&mut clients, Duration::from_secs(5)).await,
+                drain_client_tasks(&mut clients, Duration::from_secs(5), || false).await,
                 0
             );
         }
@@ -2283,7 +2400,7 @@ mod unix {
 
             let started = Instant::now();
             let still_in_flight =
-                drain_client_tasks(&mut clients, Duration::from_millis(100)).await;
+                drain_client_tasks(&mut clients, Duration::from_millis(100), || false).await;
 
             assert_eq!(
                 still_in_flight, 1,
@@ -2485,8 +2602,8 @@ mod unix {
 
 #[cfg(unix)]
 pub(crate) use unix::{
-    default_runtime_dir, run_daemon, run_daemon_stats, run_daemon_status, run_daemon_stop,
-    run_mcp_shim, running_daemon_socket,
+    default_runtime_dir, run_daemon, run_daemon_ensure, run_daemon_stats, run_daemon_status,
+    run_daemon_stop, run_mcp_shim, running_daemon_socket,
 };
 
 /// No daemon exists off Unix, so no CLI command can borrow its session.
@@ -2508,6 +2625,11 @@ pub(crate) async fn run_mcp_shim(
 
 #[cfg(not(unix))]
 pub(crate) async fn run_daemon(_runtime_dir: Option<PathBuf>) -> Result<()> {
+    bail!("codesage MCP daemon requires Unix domain sockets")
+}
+
+#[cfg(not(unix))]
+pub(crate) async fn run_daemon_ensure(_runtime_dir: Option<PathBuf>) -> Result<()> {
     bail!("codesage MCP daemon requires Unix domain sockets")
 }
 

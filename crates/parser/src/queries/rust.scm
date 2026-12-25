@@ -13,8 +13,10 @@
 ; Pattern 4: Type alias → Constant (proxy for typedef)
 (type_item name: (type_identifier) @name) @def
 
-; Pattern 5: Const → Constant
-(const_item name: (identifier) @name) @def
+; Pattern 5: Named const → Constant; the anonymous name _ introduces no binding.
+(const_item
+  name: (identifier) @name
+  (#not-eq? @name "_")) @def
 
 ; Pattern 6: Static → Constant
 (static_item name: (identifier) @name) @def

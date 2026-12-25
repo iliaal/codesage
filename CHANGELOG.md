@@ -2,8 +2,41 @@
 
 ### Fixed
 
+- Rust anonymous constants (`const _`) no longer appear as named symbols or targets of discard assignments after reindexing; references in their types and initializers remain indexed.
 - `codesage from-trace` keeps gdb and sanitizer frames of C++ `const` methods, templates, lambdas, operators, and anonymous namespaces, and of source paths with spaces. It dropped them, and gave `operator()` the name `operator`.
 - `codesage from-trace` names a gdb or sanitizer frame's function without template arguments or ABI tags: `Cart::add`, not `Cart::add<int>`.
+
+## [0.65.7] - 2026-12-25
+
+### Removed
+
+- `CODESAGE_STEM_SCAN`. `search` takes the definitions of a name from the index instead of scanning files with a matching name.
+
+### Fixed
+
+- `search` for a single name returns the name's definition when its callers fill the candidate list. Of 869 names in 32 projects, 853 instead of 834 now have their definition in the first ten results.
+- `search` treats a plain word such as `delay` as a name when the index defines it in at most five places.
+- C and C++ functions behind an inlining macro, such as `zend_always_inline`, `pg_noinline`, or `simdjson_inline`, are indexed under their own name, also with PHP's parameter macros such as `EXECUTE_DATA_DC`. In php-src, 99 of 1,019 such functions were missing, among them `add_next_index_zval`. The next `codesage index` reparses every file once.
+- PHP `const A = B;` no longer counts as a definition of `B`. In php-src, 4,768 of 65,209 symbols were such entries.
+- When one name has more than five definitions, `search` puts those in `bench`, `scripts`, and C headers after the others.
+
+## [0.65.6] - 2026-12-24
+
+### Fixed
+
+- `codesage mcp` keeps working for clients on MCP 2026-07-28, such as current Claude Code, after the daemon stops or the client has been idle for 4 hours. It exited, and the session had no CodeSage tools until it was restarted.
+- A running `codesage mcp` continues on the new build after an upgrade replaces its binary. It exited at the next request.
+- `codesage daemon stop` no longer waits 5 seconds for connected clients that have nothing running. It still waits up to 5 seconds for running requests.
+
+## [0.65.5] - 2026-12-24
+
+### Changed
+
+- `review-inputs` and `rehearse` take less time on uncommitted patches, on average 2.5 seconds instead of 3.2 for 24 patches in a PHP project of 7,300 files.
+
+### Fixed
+
+- `review-inputs` and `rehearse` check every patch file they can parse for removed definitions. A long array or expression in a language other than Java could get its file reported as unreadable and skipped.
 
 ## [0.65.4] - 2026-12-24
 
@@ -1813,5 +1846,11 @@ Initial public release.
 
 [0.65.3]: https://github.com/iliaal/codesage/releases/tag/v0.65.3
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.4...HEAD
 [0.65.4]: https://github.com/iliaal/codesage/releases/tag/v0.65.4
+
+[0.65.5]: https://github.com/iliaal/codesage/releases/tag/v0.65.5
+
+[0.65.6]: https://github.com/iliaal/codesage/releases/tag/v0.65.6
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.7...HEAD
+[0.65.7]: https://github.com/iliaal/codesage/releases/tag/v0.65.7

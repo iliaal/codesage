@@ -12,16 +12,20 @@ use tokio::{
     sync::Notify,
 };
 
-use super::unix::{DaemonPaths, SPAWNER_WAIT_CAP, ensure_daemon, proxy_exit_code};
+use super::unix::{DaemonPaths, SPAWNER_WAIT_CAP, proxy_exit_code, reconnect_daemon};
 use crate::mcp::{framing, inject_default_project_line};
 
 const MAX_PENDING_REQUESTS: usize = 1024;
+const PROTOCOL_VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
 
 #[derive(Default)]
 struct Session {
     initialize: Option<Frame>,
     initialized: Option<Frame>,
     initialize_answered: bool,
+    /// The daemon accepted a request that carries its own protocol version. Clients
+    /// on 2026-07-28 or later never send `initialize`, so nothing needs a replay.
+    inline_answered: bool,
     pending: Vec<PendingRequest>,
     pending_bytes: usize,
     recovered_without_response: bool,
@@ -30,6 +34,7 @@ struct Session {
 struct PendingRequest {
     id: Value,
     initialize: bool,
+    inline: bool,
 }
 
 struct Connection {
@@ -49,7 +54,10 @@ impl Connection {
 
 impl Session {
     fn recoverable(&self) -> bool {
-        self.initialize_answered && self.initialized.is_some()
+        match self.initialize {
+            Some(_) => self.initialize_answered && self.initialized.is_some(),
+            None => self.inline_answered,
+        }
     }
 
     fn written(&mut self, frame: &Frame) {
@@ -59,6 +67,7 @@ impl Session {
                 id: id.clone(),
                 initialize: self.initialize.is_none()
                     && frame.message.get("method").and_then(Value::as_str) == Some("initialize"),
+                inline: frame.names_protocol_version(),
             });
         }
     }
@@ -91,6 +100,7 @@ impl Session {
                 self.initialize_answered = frame.message.get("error").is_none();
             } else {
                 self.recovered_without_response = false;
+                self.inline_answered |= pending.inline && frame.message.get("error").is_none();
             }
         }
     }
@@ -125,6 +135,10 @@ impl Frame {
         self.message
             .get("id")
             .filter(|id| id.is_string() || id.is_number())
+    }
+
+    fn names_protocol_version(&self) -> bool {
+        self.message["params"]["_meta"][PROTOCOL_VERSION_META].is_string()
     }
 
     async fn write<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> io::Result<()> {
@@ -254,17 +268,17 @@ async fn lost_request<W: AsyncWrite + Unpin>(
 }
 
 async fn reconnect(paths: &DaemonPaths, session: &Mutex<Session>) -> Result<Connection> {
-    let (mut initialize, mut initialized) = {
+    let handshake = {
         let session = session.lock();
-        (
-            session.initialize.clone().context("missing initialize")?,
-            session.initialized.clone().context("missing initialized")?,
-        )
+        session.initialize.clone().zip(session.initialized.clone())
     };
-    initialize.offset = 0;
-    initialized.offset = 0;
     let recovery = async {
-        let mut connection = Connection::new(ensure_daemon(paths).await?);
+        let mut connection = Connection::new(reconnect_daemon(paths).await?);
+        let Some((mut initialize, mut initialized)) = handshake else {
+            return Ok(connection);
+        };
+        initialize.offset = 0;
+        initialized.offset = 0;
         initialize.write(&mut connection.write).await?;
         let response = connection
             .replies

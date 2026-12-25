@@ -28,7 +28,6 @@ class AblationEnvironmentTests(unittest.TestCase):
             "CODESAGE_DEFINITION_BOOST",
             "CODESAGE_PATH_PENALTY",
             "CODESAGE_QUALIFIED_NAME_BOOST",
-            "CODESAGE_STEM_SCAN",
             "CODESAGE_TEST_QUERY_AWARE",
             "CODESAGE_FILE_SATURATION",
             "CODESAGE_DIR_SATURATION",
@@ -44,7 +43,7 @@ class AblationEnvironmentTests(unittest.TestCase):
             "CODESAGE_QUALIFIED_GROUPS",
         }
         ambient_tuning = dict.fromkeys(tuning_keys, "ambient-only-sentinel")
-        ambient_tuning["CODESAGE_STEM_SCAN"] = ""  # Presence, not truthiness, matters.
+        ambient_tuning["CODESAGE_TEST_QUERY_AWARE"] = ""  # Presence, not truthiness, matters.
         operational = {
             "PATH": os.environ.get("PATH", ""),
             "HOME": "/operational-home",

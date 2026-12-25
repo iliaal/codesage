@@ -322,6 +322,19 @@ pub struct StoredFingerprint {
     pub fp: Vec<u64>,
 }
 
+/// One definition's place, with what a caller needs to rank its file.
+#[derive(Debug, Clone)]
+pub struct DefinitionSite {
+    pub file_path: String,
+    pub language: String,
+    /// Stored flag and the interpretation that wrote it, as in
+    /// [`Database::file_test_flags`].
+    pub is_test_file: bool,
+    pub interpretation: Option<String>,
+    pub qualified_name: String,
+    pub line_start: u32,
+}
+
 fn fp_to_blob(fp: &[u64]) -> Vec<u8> {
     let mut b = Vec::with_capacity(fp.len() * 8);
     for &x in fp {
@@ -1032,6 +1045,31 @@ impl Database {
             "s.name = ?1"
         };
         self.symbols_where(condition, name, kind)
+    }
+
+    /// Where each definition with the bare name `name` starts, in path order.
+    /// Cheaper than [`Database::find_symbols`], which also reads every other
+    /// symbol of each file, so it can serve names with thousands of definitions.
+    pub fn definition_sites(&self, name: &str) -> Result<Vec<DefinitionSite>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT f.path, f.language, f.is_test, f.interpretation, s.qualified_name, s.line_start
+             FROM symbols s JOIN files f ON s.file_id = f.id
+             WHERE s.name = ?1
+             ORDER BY f.path, s.line_start",
+        )?;
+        let sites = stmt
+            .query_map([name], |row| {
+                Ok(DefinitionSite {
+                    file_path: row.get(0)?,
+                    language: row.get(1)?,
+                    is_test_file: row.get(2)?,
+                    interpretation: row.get(3)?,
+                    qualified_name: row.get(4)?,
+                    line_start: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(sites)
     }
 
     /// Definitions whose bare name equals `name` ignoring ASCII case, for
