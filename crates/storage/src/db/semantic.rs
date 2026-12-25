@@ -75,12 +75,6 @@ pub(super) struct ReadVerdict {
     pub(super) version: i64,
 }
 
-/// Opaque comparison token returned by
-/// [`Database::semantic_files_validity_token`]. Components are
-/// `(count, max_rowid, max_indexed_at, sum_path_len, sum_path_first_char)`;
-/// callers only compare tokens for equality, never interpret the fields.
-pub type SemanticValidityToken = (i64, i64, i64, i64, i64);
-
 #[derive(Debug, Clone)]
 pub struct RawSearchRow {
     pub file_path: String,
@@ -1601,37 +1595,6 @@ impl Database {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(paths)
     }
-
-    /// Identity key for process-lifetime caches over this handle's semantic
-    /// content: the database file path plus the active chunk table. `None`
-    /// for in-memory or table-less handles: every in-memory connection is a
-    /// distinct database, so a path-keyed cache entry would alias unrelated
-    /// handles.
-    pub fn semantic_cache_key(&self) -> Option<(String, String)> {
-        if self.chunk_table.is_empty() {
-            return None;
-        }
-        match self.conn.path() {
-            Some(p) if !p.is_empty() => Some((p.to_string(), self.chunk_table.clone())),
-            _ => None,
-        }
-    }
-
-    /// Heuristic path-set token for the active table; reads semantic_files, not vec0.
-    /// Path-length and first-character sums distinguish same-second delete/insert
-    /// batches that reuse the highest rowid and preserve count/indexed_at.
-    /// Renames preserving both sums can still collide; same-second content-only
-    /// re-embeds may also collide, so use only for path-set caches.
-    pub fn semantic_files_validity_token(&self) -> Result<SemanticValidityToken> {
-        let token = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(MAX(indexed_at), 0),
-                    COALESCE(SUM(length(path)), 0), COALESCE(SUM(unicode(path)), 0)
-             FROM semantic_files WHERE chunk_table = ?1",
-            params![&self.chunk_table],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
-        Ok(token)
-    }
 }
 
 #[cfg(test)]
@@ -1721,36 +1684,5 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         db.vacuum()
             .expect("in-memory vacuum must skip the pre-flight");
-    }
-
-    #[test]
-    fn validity_token_differs_when_max_rowid_row_swapped_for_new_path() {
-        let db = Database::open_in_memory().unwrap();
-        db.upsert_semantic_file_hash("aa", "h").unwrap();
-        db.upsert_semantic_file_hash("bbbb", "h").unwrap(); // highest rowid
-        // Pin indexed_at so MAX(indexed_at) can't be what distinguishes the
-        // tokens, isolating the collision to count/rowid.
-        db.conn
-            .execute("UPDATE semantic_files SET indexed_at = 1000", [])
-            .unwrap();
-        let before = db.semantic_files_validity_token().unwrap();
-
-        // Reusing the highest rowid preserves the old three-component token.
-        db.delete_semantic_file_hash("bbbb").unwrap();
-        db.upsert_semantic_file_hash("ccccccc", "h").unwrap();
-        db.conn
-            .execute("UPDATE semantic_files SET indexed_at = 1000", [])
-            .unwrap();
-        let after = db.semantic_files_validity_token().unwrap();
-
-        assert_eq!(
-            (before.0, before.1, before.2),
-            (after.0, after.1, after.2),
-            "count/max_rowid/max_indexed_at must collide — the exact case the old token missed"
-        );
-        assert_ne!(
-            before, after,
-            "path-content components must break the collision"
-        );
     }
 }

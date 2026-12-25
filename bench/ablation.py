@@ -76,7 +76,6 @@ ARMS: dict[str, tuple[dict[str, str], bool]] = {
 # Keep in sync with crates/graph/src/search.rs: mod tuning and qualified_groups_enabled.
 # Arm keys also cover optional fusion-weight patches not present in shipped builds.
 RANKING_ENV_KEYS = {key for overrides, _ in ARMS.values() for key in overrides} | {
-    "CODESAGE_STEM_SCAN",
     "CODESAGE_TEST_QUERY_AWARE",
     "CODESAGE_FILE_SATURATION",
     "CODESAGE_DIR_SATURATION",

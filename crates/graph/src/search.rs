@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use codesage_parser::detect::detect_language;
@@ -9,7 +9,7 @@ use codesage_protocol::{
     Language, SearchConfidence, SearchRequest, SearchResult, SearchResults, SearchScoreSignals,
     SearchTrace, Symbol, SymbolSummary,
 };
-use codesage_storage::{Database, RawSearchRow, SemanticValidityToken, embedding_to_bytes};
+use codesage_storage::{Database, RawSearchRow, embedding_to_bytes};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::Regex;
 
@@ -965,6 +965,11 @@ pub fn search_page_with_rerank_defaults(
         .collect();
 
     let mut results = semantic_results;
+    let definitions = if definition_boost_enabled() {
+        indexed_definitions(db, &req.query, languages, path_filter.as_ref())?
+    } else {
+        Vec::new()
+    };
 
     if has_symbols {
         apply_symbol_boost(&mut results, &known_symbols);
@@ -975,16 +980,7 @@ pub fn search_page_with_rerank_defaults(
         "No matching known query symbol",
     );
 
-    if stem_scan_enabled() {
-        apply_non_candidate_stem_scan(
-            db,
-            &mut results,
-            &req.query,
-            req.explain,
-            languages,
-            path_patterns,
-        )?;
-    }
+    admit_indexed_definitions(db, &mut results, &definitions, &req.query, req.explain)?;
 
     annotate_with_symbols(db, &mut results)?;
     for result in &mut results {
@@ -1029,8 +1025,8 @@ pub fn search_page_with_rerank_defaults(
     // and scaling the scores for the blend would flatten it to 1.0.
     let test_files = TestFileFlags::load(db, &results)?;
     if definition_boost_enabled() {
-        let definitions = indexed_definitions(db, &results, &req.query)?;
-        let holders = definition_holders(&results, &definitions, &test_files);
+        let penalties = PathPenalties::new(&req.query, &results);
+        let holders = definition_holders(&results, &definitions, &penalties);
         apply_definition_boost(&mut results, &req.query, &holders);
     }
     finish_trace_stage(
@@ -1464,45 +1460,130 @@ fn compile_definition_pattern(symbol_name: &str) -> Option<Regex> {
     Regex::new(&pattern).ok()
 }
 
-/// File and first line of each definition of a query that is one bare or
-/// qualified name, as far as the annotated candidates hold it. A C function has
-/// no declaration keyword, so its text alone does not show that it is one.
+/// A place where the index defines the one name a query consists of.
+#[derive(Debug, Clone)]
+struct IndexedDefinition {
+    file_path: String,
+    language: Language,
+    is_test_file: bool,
+    line: u32,
+}
+
+impl IndexedDefinition {
+    fn is_in(&self, r: &SearchResult) -> bool {
+        self.file_path == r.file_path && (r.start_line..=r.end_line).contains(&self.line)
+    }
+
+    fn penalty(&self, penalties: &PathPenalties) -> f32 {
+        penalties.factor(&self.file_path, self.language, self.is_test_file)
+    }
+}
+
+fn is_plain_word(query: &str) -> bool {
+    query.len() >= 3
+        && query.starts_with(|c: char| c.is_ascii_alphabetic())
+        && query.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Every indexed definition of a query that is one bare or qualified name. The
+/// text of a C function has no declaration keyword, so it does not show that it
+/// is one. A plain word such as `delay` counts as a name while the index
+/// defines it in few places; beyond that it says no more than any other word.
 fn indexed_definitions(
     db: &Database,
-    results: &[SearchResult],
     query: &str,
-) -> Result<Vec<(String, u32)>> {
-    if !is_symbol_query(query) {
+    languages: Option<&[Language]>,
+    paths: Option<&GlobSet>,
+) -> Result<Vec<IndexedDefinition>> {
+    let query = query.trim();
+    let is_symbol = is_symbol_query(query);
+    if !is_symbol && !is_plain_word(query) {
         return Ok(Vec::new());
     }
     let joined = |name: &str| name.replace("->", "::").replace(['\\', '.'], "::");
-    let wanted = joined(query.trim());
+    let wanted = joined(query);
     let qualified_tail = format!("::{wanted}");
-    let is_wanted = |name: &str, qualified: &str| {
-        let qualified = joined(qualified);
-        name == wanted || qualified == wanted || qualified.ends_with(&qualified_tail)
-    };
-    let mut files: Vec<String> = results
-        .iter()
-        .filter(|r| {
-            r.symbols
-                .iter()
-                .any(|s| is_wanted(&s.name, &s.qualified_name))
-        })
-        .map(|r| r.file_path.clone())
-        .collect();
-    files.sort_unstable();
-    files.dedup();
-    if files.is_empty() {
+    let is_qualified = wanted.contains("::");
+    let mut sites = db.definition_sites(&extract_symbol_name(query))?;
+    sites.retain(|site| {
+        let qualified = joined(&site.qualified_name);
+        !is_qualified || qualified == wanted || qualified.ends_with(&qualified_tail)
+    });
+    if !is_symbol && sites.len() > MAX_BOOSTED_INDEXED_DEFINITIONS {
         return Ok(Vec::new());
     }
-    Ok(db
-        .symbols_for_files(&files)?
-        .into_values()
-        .flatten()
-        .filter(|s| is_wanted(&s.name, &s.qualified_name))
-        .map(|s| (s.file_path, s.line_start))
+    // Compare stored tags before parsing: unknown tags must not inherit the
+    // display fallback language and bypass an explicit restriction.
+    sites.retain(|site| {
+        languages.is_none_or(|allowed| allowed.iter().any(|l| l.as_str() == site.language))
+            && paths.is_none_or(|filter| filter.is_match(&site.file_path))
+    });
+    Ok(sites
+        .into_iter()
+        .map(|site| IndexedDefinition {
+            is_test_file: crate::index::file_is_test(
+                &site.file_path,
+                site.is_test_file,
+                site.interpretation.as_deref(),
+            ),
+            language: parse_db_language(&site.language),
+            file_path: site.file_path,
+            line: site.line_start,
+        })
         .collect())
+}
+
+/// Add the passages of the best placed definitions that retrieval left out:
+/// callers of a common name can fill every candidate place.
+fn admit_indexed_definitions(
+    db: &Database,
+    results: &mut Vec<SearchResult>,
+    definitions: &[IndexedDefinition],
+    query: &str,
+    explain: bool,
+) -> Result<()> {
+    if results.is_empty() || definitions.is_empty() {
+        return Ok(());
+    }
+    let penalties = PathPenalties::new(query, results);
+    let mut places: Vec<(&IndexedDefinition, f32, bool)> = definitions
+        .iter()
+        .map(|d| (d, d.penalty(&penalties), results.iter().any(|r| d.is_in(r))))
+        .collect();
+    places.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.2.cmp(&a.2)));
+    places.truncate(MAX_BOOSTED_INDEXED_DEFINITIONS);
+    for (definition, _, _) in places {
+        if results.iter().any(|r| definition.is_in(r)) {
+            continue;
+        }
+        let holder = db
+            .chunks_for_file(&definition.file_path)?
+            .into_iter()
+            .filter(|c| (c.start_line..=c.end_line).contains(&definition.line))
+            .max_by_key(|c| c.start_line);
+        if let Some(chunk) = holder {
+            // Definition boosting supplies the initial score.
+            results.push(SearchResult {
+                file_path: chunk.file_path,
+                language: parse_db_language(&chunk.language),
+                content: chunk.content,
+                start_line: chunk.start_line,
+                end_line: chunk.end_line,
+                score: 0.0,
+                symbols: Vec::new(),
+                trace: explain.then(|| {
+                    vec![SearchTrace {
+                        stage: "indexed_definition".into(),
+                        before: None,
+                        after: 0.0,
+                        reason: "Definition of the queried name, admitted from the index outside dense/BM25 candidates".into(),
+                        signals: None,
+                    }]
+                }),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Candidates that hold the first line of an indexed definition: the best one
@@ -1510,35 +1591,31 @@ fn indexed_definitions(
 /// [`MAX_BOOSTED_INDEXED_DEFINITIONS`].
 fn definition_holders(
     results: &[SearchResult],
-    definitions: &[(String, u32)],
-    test_files: &TestFileFlags,
+    definitions: &[IndexedDefinition],
+    penalties: &PathPenalties,
 ) -> Vec<usize> {
-    let held_by = |r: &SearchResult| {
-        definitions
-            .iter()
-            .filter(|(file, line)| {
-                *file == r.file_path && (r.start_line..=r.end_line).contains(line)
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut candidates: Vec<(usize, f32)> = results
+    let held: Vec<Vec<usize>> = results
+        .iter()
+        .map(|r| {
+            (0..definitions.len())
+                .filter(|&d| definitions[d].is_in(r))
+                .collect()
+        })
+        .collect();
+    let mut candidates: Vec<(usize, f32)> = held
         .iter()
         .enumerate()
-        .filter(|(_, r)| !held_by(r).is_empty())
-        .map(|(index, r)| {
-            let is_test = test_files.is_test(&r.file_path);
-            (index, path_penalty(&r.file_path, is_test, false))
-        })
+        .filter_map(|(index, held)| Some((index, definitions[*held.first()?].penalty(penalties))))
         .collect();
     candidates.sort_by(|a, b| {
         b.1.total_cmp(&a.1)
             .then_with(|| results[b.0].score.total_cmp(&results[a.0].score))
     });
-    let mut covered = HashSet::new();
+    let mut covered: HashSet<usize> = HashSet::new();
     let mut holders = Vec::new();
     for (index, _) in candidates {
         let before = covered.len();
-        covered.extend(held_by(&results[index]));
+        covered.extend(&held[index]);
         if covered.len() > before {
             holders.push(index);
         }
@@ -1559,7 +1636,9 @@ fn apply_definition_boost(results: &mut [SearchResult], query: &str, definition_
         return;
     }
 
-    let symbols: Vec<String> = if is_symbol_query(query) {
+    // A plain word has holders only when the index knows it as a name.
+    let is_name = is_symbol_query(query) || !definition_holders.is_empty();
+    let symbols: Vec<String> = if is_name {
         let name = extract_symbol_name(query);
         if name.len() < 2 {
             Vec::new()
@@ -1573,7 +1652,7 @@ fn apply_definition_boost(results: &mut [SearchResult], query: &str, definition_
         return;
     }
 
-    let scale = if is_symbol_query(query) {
+    let scale = if is_name {
         1.0
     } else {
         EMBEDDED_SYMBOL_BOOST_SCALE
@@ -1631,7 +1710,6 @@ fn apply_definition_boost(results: &mut [SearchResult], query: &str, definition_
 mod tuning {
     pub(super) const QUALIFIED_NAME_BOOST: &str = "CODESAGE_QUALIFIED_NAME_BOOST";
     pub(super) const DEFINITION_BOOST: &str = "CODESAGE_DEFINITION_BOOST";
-    pub(super) const STEM_SCAN: &str = "CODESAGE_STEM_SCAN";
     pub(super) const TEST_QUERY_AWARE: &str = "CODESAGE_TEST_QUERY_AWARE";
     pub(super) const PATH_PENALTY: &str = "CODESAGE_PATH_PENALTY";
     pub(super) const FILE_SATURATION: &str = "CODESAGE_FILE_SATURATION";
@@ -1734,186 +1812,6 @@ static DEFINITION_BOOST_ENABLED: OnceLock<bool> = OnceLock::new();
 
 fn definition_boost_enabled() -> bool {
     *DEFINITION_BOOST_ENABLED.get_or_init(|| env_default_on(tuning::DEFINITION_BOOST))
-}
-
-/// Cached lowercase and separator-normalized stems avoid a full path scan per query.
-struct StemIndex {
-    token: SemanticValidityToken,
-    by_lower: HashMap<String, Vec<String>>,
-    by_norm: HashMap<String, Vec<String>>,
-}
-
-impl StemIndex {
-    fn build(db: &Database, token: SemanticValidityToken) -> Result<Self> {
-        let mut by_lower: HashMap<String, Vec<String>> = HashMap::new();
-        let mut by_norm: HashMap<String, Vec<String>> = HashMap::new();
-        for file_path in db.all_chunk_file_paths()? {
-            let Some(stem) = std::path::Path::new(&file_path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-            else {
-                continue;
-            };
-            by_lower
-                .entry(stem.to_lowercase())
-                .or_default()
-                .push(file_path.clone());
-            by_norm
-                .entry(normalize_stem(stem))
-                .or_default()
-                .push(file_path);
-        }
-        Ok(Self {
-            token,
-            by_lower,
-            by_norm,
-        })
-    }
-
-    /// File paths whose stem equals `symbol_lower` (lowercase) or
-    /// `symbol_norm` (separator-stripped), deduped, in stable path order.
-    fn matching_paths(&self, symbol_lower: &str, symbol_norm: &str) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for hit in [
-            self.by_lower.get(symbol_lower),
-            self.by_norm.get(symbol_norm),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            out.extend(hit.iter().cloned());
-        }
-        out.sort();
-        out.dedup();
-        out
-    }
-}
-
-/// (db file path, chunk table); see `Database::semantic_cache_key`.
-type StemCacheKey = (String, String);
-type StemCacheMap = HashMap<StemCacheKey, Arc<StemIndex>>;
-
-/// Cache stems/paths per database and chunk table. The aggregate validity token
-/// is a heuristic invalidator; see SemanticValidityToken for collision limits.
-static STEM_CACHE: LazyLock<Mutex<StemCacheMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn stem_index_from_cache(
-    cache: &Mutex<StemCacheMap>,
-    key: StemCacheKey,
-    db: &Database,
-) -> Result<Arc<StemIndex>> {
-    // Build outside the global lock so one project's rebuild cannot block others.
-    let token = db.semantic_files_validity_token()?;
-    {
-        let cache = cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(hit) = cache.get(&key)
-            && hit.token == token
-        {
-            return Ok(Arc::clone(hit));
-        }
-    }
-    let built = Arc::new(StemIndex::build(db, token)?);
-    let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
-    // Reuse a racing builder's Arc when it has the same validity token.
-    if let Some(hit) = cache.get(&key)
-        && hit.token == token
-    {
-        return Ok(Arc::clone(hit));
-    }
-    cache.insert(key, Arc::clone(&built));
-    Ok(built)
-}
-
-fn stem_index_for(db: &Database) -> Result<Arc<StemIndex>> {
-    match db.semantic_cache_key() {
-        Some(key) => stem_index_from_cache(&STEM_CACHE, key, db),
-        // In-memory handles have no stable process-cache identity.
-        None => {
-            let token = db.semantic_files_validity_token()?;
-            Ok(Arc::new(StemIndex::build(db, token)?))
-        }
-    }
-}
-
-// Recover embedding misses by scanning matching file stems for a definition.
-fn apply_non_candidate_stem_scan(
-    db: &Database,
-    results: &mut Vec<SearchResult>,
-    query: &str,
-    explain: bool,
-    languages: Option<&[Language]>,
-    paths: Option<&[String]>,
-) -> Result<()> {
-    if results.is_empty() || !is_symbol_query(query) {
-        return Ok(());
-    }
-    let symbol_name = extract_symbol_name(query);
-    // Min length 3 keeps short identifiers from matching every stem in the
-    // repo and triggering N file scans.
-    if symbol_name.len() < 3 {
-        return Ok(());
-    }
-    let Some(pattern) = build_definition_pattern(&symbol_name) else {
-        return Ok(());
-    };
-    let symbol_lower = symbol_name.to_lowercase();
-    let symbol_norm = normalize_stem(&symbol_name);
-
-    let candidate_set: HashSet<String> = results.iter().map(|r| r.file_path.clone()).collect();
-
-    let path_filter = paths.map(path_globset).transpose()?;
-    let stem_index = stem_index_for(db)?;
-    let mut injected: Vec<SearchResult> = Vec::new();
-    for file_path in stem_index.matching_paths(&symbol_lower, &symbol_norm) {
-        if candidate_set.contains(&file_path)
-            || path_filter
-                .as_ref()
-                .is_some_and(|filter| !filter.is_match(&file_path))
-        {
-            continue;
-        }
-        let chunks = db.chunks_for_file(&file_path)?;
-        for chunk in chunks {
-            // Compare stored tags before parsing: unknown tags must not inherit
-            // the display fallback language and bypass an explicit restriction.
-            if languages.is_some_and(|allowed| {
-                !allowed
-                    .iter()
-                    .any(|language| language.as_str() == chunk.language)
-            }) {
-                continue;
-            }
-            if pattern.is_match(&chunk.content) {
-                // Definition boosting supplies the initial score after injection.
-                injected.push(SearchResult {
-                    file_path: chunk.file_path,
-                    language: parse_db_language(&chunk.language),
-                    content: chunk.content,
-                    start_line: chunk.start_line,
-                    end_line: chunk.end_line,
-                    score: 0.0,
-                    symbols: Vec::new(),
-                    trace: explain.then(|| vec![SearchTrace {
-                        stage: "stem_scan".into(),
-                        before: None,
-                        after: 0.0,
-                        reason: "Definition admitted by matching file stem outside dense/BM25 candidates".into(),
-                        signals: None,
-                    }]),
-                });
-                break;
-            }
-        }
-    }
-
-    results.extend(injected);
-    Ok(())
-}
-
-static STEM_SCAN_ENABLED: OnceLock<bool> = OnceLock::new();
-
-fn stem_scan_enabled() -> bool {
-    *STEM_SCAN_ENABLED.get_or_init(|| env_default_on(tuning::STEM_SCAN))
 }
 
 // Search-only demotions: structural indexing and reference queries keep these files.
@@ -2176,33 +2074,47 @@ fn query_names_path_or_platform(query: &str) -> bool {
         || query_names_foreign_platform(query, true)
 }
 
-fn apply_path_penalties(results: &mut [SearchResult], query: &str, test_files: &TestFileFlags) {
-    let is_test_query = query_is_test_shaped(query);
-    let auxiliary_files: HashSet<String> = if query_names_path_or_platform(query) {
-        HashSet::new()
-    } else {
-        results
-            .iter()
-            .map(|result| &result.file_path)
-            .filter(|path| auxiliary_path(path))
-            .cloned()
-            .collect()
-    };
-    let demote_php_declaration = php_declaration_demote_enabled();
-    // Require a competing .c implementation; otherwise exempt inline headers get
-    // a free relative boost in header-only projects detected as C.
-    let has_c_implementation = results
-        .iter()
-        .any(|r| r.language == Language::C && r.file_path.ends_with(".c"));
-    for result in results.iter_mut() {
-        let is_test_file = test_files.is_test(&result.file_path);
-        let mut penalty = path_penalty(&result.file_path, is_test_file, is_test_query);
-        if auxiliary_files.contains(&result.file_path) && (!is_test_file || is_test_query) {
+/// Path demotions for one query and candidate set. The ranking and the choice
+/// among several definitions of a name both use them, so that no definition
+/// takes a place it then loses to its path.
+struct PathPenalties {
+    is_test_query: bool,
+    demote_auxiliary: bool,
+    has_c_implementation: bool,
+}
+
+impl PathPenalties {
+    fn new(query: &str, results: &[SearchResult]) -> Self {
+        Self {
+            is_test_query: query_is_test_shaped(query),
+            demote_auxiliary: !query_names_path_or_platform(query),
+            // Require a competing .c implementation; otherwise exempt inline headers get
+            // a free relative boost in header-only projects detected as C.
+            has_c_implementation: results
+                .iter()
+                .any(|r| r.language == Language::C && r.file_path.ends_with(".c")),
+        }
+    }
+
+    fn factor(&self, path: &str, language: Language, is_test_file: bool) -> f32 {
+        let mut penalty = path_penalty(path, is_test_file, self.is_test_query);
+        if self.demote_auxiliary && auxiliary_path(path) && (!is_test_file || self.is_test_query) {
             penalty *= SOFT_PENALTY_STRONG * EXTRA_TEST_DEMOTE_NON_TEST_QUERY;
         }
-        if has_c_implementation {
-            penalty *= declaration_header_penalty(&result.file_path, result.language);
+        if self.has_c_implementation {
+            penalty *= declaration_header_penalty(path, language);
         }
+        penalty
+    }
+}
+
+fn apply_path_penalties(results: &mut [SearchResult], query: &str, test_files: &TestFileFlags) {
+    let penalties = PathPenalties::new(query, results);
+    let is_test_query = penalties.is_test_query;
+    let demote_php_declaration = php_declaration_demote_enabled();
+    for result in results.iter_mut() {
+        let is_test_file = test_files.is_test(&result.file_path);
+        let mut penalty = penalties.factor(&result.file_path, result.language, is_test_file);
         if demote_php_declaration {
             penalty *= php_declaration_penalty(result, query);
         }
@@ -4331,8 +4243,9 @@ mod symbol_boost_tests {
 #[cfg(test)]
 mod definition_boost_tests {
     use super::{
-        SearchResult, TestFileFlags, apply_definition_boost, build_definition_pattern,
-        definition_holders, extract_symbol_name, is_symbol_query,
+        IndexedDefinition, PathPenalties, SearchResult, apply_definition_boost,
+        build_definition_pattern, definition_holders, extract_symbol_name, is_symbol_query,
+        is_test_like_path,
     };
 
     fn mk(file: &str, content: &str, score: f32) -> SearchResult {
@@ -4489,8 +4402,17 @@ mod definition_boost_tests {
         assert!(rs[0].score > rs[1].score);
     }
 
-    fn boost_indexed(rs: &mut [SearchResult], query: &str, definitions: &[(String, u32)]) {
-        let holders = definition_holders(rs, definitions, &TestFileFlags::heuristic(rs));
+    fn defined_at(path: &str, line: u32) -> IndexedDefinition {
+        IndexedDefinition {
+            file_path: path.to_string(),
+            language: codesage_protocol::Language::C,
+            is_test_file: is_test_like_path(path),
+            line,
+        }
+    }
+
+    fn boost_indexed(rs: &mut [SearchResult], query: &str, definitions: &[IndexedDefinition]) {
+        let holders = definition_holders(rs, definitions, &PathPenalties::new(query, rs));
         apply_definition_boost(rs, query, &holders);
     }
 
@@ -4506,7 +4428,7 @@ mod definition_boost_tests {
             chunk("src/block.c", 1, 0.6),
             chunk("src/block.c", 11, 0.5),
         ];
-        boost_indexed(&mut rs, "read_block", &[("src/block.c".into(), 12)]);
+        boost_indexed(&mut rs, "read_block", &[defined_at("src/block.c", 12)]);
         let order: Vec<_> = rs
             .iter()
             .map(|r| (r.file_path.as_str(), r.start_line))
@@ -4529,7 +4451,9 @@ mod definition_boost_tests {
             })
             .chain((0..6).map(|i| mk(&format!("docs/start{i}.c"), "run(init);", 0.6)))
             .collect();
-        let definitions: Vec<_> = (0..12).map(|i| (format!("ext{i}/init.c"), 1)).collect();
+        let definitions: Vec<_> = (0..12)
+            .map(|i| defined_at(&format!("ext{i}/init.c"), 1))
+            .collect();
         boost_indexed(&mut rs, "do_init", &definitions);
         let first_ten: Vec<_> = rs[..10].iter().map(|r| r.file_path.as_str()).collect();
         assert_eq!(
@@ -4552,24 +4476,49 @@ mod definition_boost_tests {
             end_line: first + 20,
             ..mk(path, "", score)
         };
-        for demoted in ["tests/t", "examples/e", "src/inline_tests"] {
+        for demoted in [
+            "tests/t",
+            "examples/e",
+            "src/inline_tests",
+            "bench/b",
+            "scripts/s",
+        ] {
             let mut rs: Vec<_> = (0..5)
                 .map(|i| at(&format!("{demoted}{i}.c"), 1, 0.9))
                 .collect();
             rs.extend([at("src/a.c", 1, 0.4), at("src/a.c", 10, 0.3)]);
-            let mut definitions: Vec<_> = (0..5).map(|i| (format!("{demoted}{i}.c"), 5)).collect();
-            definitions.push(("src/a.c".to_string(), 15));
-            let flags = TestFileFlags(
-                rs.iter()
-                    .map(|r| (r.file_path.clone(), r.file_path.contains("tests")))
-                    .collect(),
-            );
+            let mut definitions: Vec<_> = (0..5)
+                .map(|i| IndexedDefinition {
+                    is_test_file: demoted.contains("tests"),
+                    ..defined_at(&format!("{demoted}{i}.c"), 5)
+                })
+                .collect();
+            definitions.push(defined_at("src/a.c", 15));
             assert_eq!(
-                definition_holders(&rs, &definitions, &flags),
+                definition_holders(&rs, &definitions, &PathPenalties::new("run_all", &rs)),
                 [5, 0, 1, 2, 3],
                 "{demoted}"
             );
         }
+    }
+
+    #[test]
+    fn c_headers_and_test_queries_order_definitions_as_the_ranking_does() {
+        let rs = [
+            ("include/block.h", 0.9),
+            ("src/block.c", 0.4),
+            ("tests/block.c", 0.3),
+        ]
+        .map(|(path, score)| SearchResult {
+            language: codesage_protocol::Language::C,
+            ..mk(path, "", score)
+        });
+        let definitions =
+            ["include/block.h", "src/block.c", "tests/block.c"].map(|path| defined_at(path, 1));
+        let order =
+            |query: &str| definition_holders(&rs, &definitions, &PathPenalties::new(query, &rs));
+        assert_eq!(order("read_block"), [1, 0, 2]);
+        assert_eq!(order("test_block"), [1, 2, 0]);
     }
 
     #[test]
@@ -4589,169 +4538,6 @@ mod definition_boost_tests {
     fn kotlin_fun_keyword_is_recognised() {
         let pat = build_definition_pattern("doStuff").unwrap();
         assert!(pat.is_match("    fun doStuff(): Unit { }"));
-    }
-}
-
-#[cfg(test)]
-mod stem_scan_tests {
-    use super::apply_non_candidate_stem_scan;
-    use codesage_protocol::SearchResult;
-    use codesage_storage::Database;
-
-    fn mk(file: &str, content: &str, score: f32) -> SearchResult {
-        SearchResult {
-            trace: None,
-            file_path: file.to_string(),
-            language: codesage_protocol::Language::Rust,
-            content: content.to_string(),
-            start_line: 1,
-            end_line: 10,
-            score,
-            symbols: Vec::new(),
-        }
-    }
-
-    fn seed(db: &Database) {
-        let zero = vec![0.0f32; codesage_storage::db::DEFAULT_EMBEDDING_DIM];
-        db.insert_chunks(
-            "src/foo_bar.rs",
-            "rust",
-            &[("pub struct FooBar { x: i32 }", 1, 10, zero.as_slice())],
-        )
-        .unwrap();
-        db.insert_chunks(
-            "src/login.rs",
-            "rust",
-            &[(
-                "pub struct LoginController { u: User }",
-                1,
-                10,
-                zero.as_slice(),
-            )],
-        )
-        .unwrap();
-        db.insert_chunks(
-            "src/uses_foo.rs",
-            "rust",
-            &[("let x = FooBar::new();", 1, 10, zero.as_slice())],
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn injects_stem_matched_definition_when_not_in_candidates() {
-        let db = Database::open_in_memory().unwrap();
-        seed(&db);
-        let mut results = vec![mk("src/uses_foo.rs", "let x = FooBar::new();", 0.6)];
-        apply_non_candidate_stem_scan(&db, &mut results, "FooBar", false, None, None).unwrap();
-        let injected = results
-            .iter()
-            .find(|r| r.file_path == "src/foo_bar.rs")
-            .expect("stem-matched definition should be injected");
-        assert!(injected.content.contains("struct FooBar"));
-        assert_eq!(injected.score, 0.0);
-    }
-
-    #[test]
-    fn does_not_inject_when_definition_already_in_candidates() {
-        let db = Database::open_in_memory().unwrap();
-        seed(&db);
-        let mut results = vec![mk("src/foo_bar.rs", "pub struct FooBar { x: i32 }", 0.7)];
-        let before = results.len();
-        apply_non_candidate_stem_scan(&db, &mut results, "FooBar", false, None, None).unwrap();
-        assert_eq!(results.len(), before);
-    }
-
-    #[test]
-    fn skips_stem_match_without_definition_keyword() {
-        let db = Database::open_in_memory().unwrap();
-        let zero = vec![0.0f32; codesage_storage::db::DEFAULT_EMBEDDING_DIM];
-        db.insert_chunks(
-            "src/foo_bar.rs",
-            "rust",
-            &[("// FooBar is documented elsewhere", 1, 5, zero.as_slice())],
-        )
-        .unwrap();
-        let mut results = vec![mk("src/other.rs", "let x = FooBar::new();", 0.6)];
-        apply_non_candidate_stem_scan(&db, &mut results, "FooBar", false, None, None).unwrap();
-        assert!(!results.iter().any(|r| r.file_path == "src/foo_bar.rs"));
-    }
-
-    #[test]
-    fn nl_query_does_not_trigger_scan() {
-        let db = Database::open_in_memory().unwrap();
-        seed(&db);
-        let mut results = vec![mk("src/uses_foo.rs", "let x = FooBar::new();", 0.6)];
-        let before = results.len();
-        apply_non_candidate_stem_scan(&db, &mut results, "how does foo work", false, None, None)
-            .unwrap();
-        assert_eq!(results.len(), before);
-    }
-
-    #[test]
-    fn short_symbol_does_not_trigger_scan() {
-        let db = Database::open_in_memory().unwrap();
-        seed(&db);
-        let mut results = vec![mk("src/uses_foo.rs", "use Fb;", 0.6)];
-        let before = results.len();
-        apply_non_candidate_stem_scan(&db, &mut results, "Fb", false, None, None).unwrap();
-        assert_eq!(results.len(), before);
-    }
-
-    #[test]
-    fn stem_cache_reuses_entry_while_validity_token_is_unchanged() {
-        use super::stem_index_from_cache;
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex};
-
-        let db = Database::open_in_memory().unwrap();
-        seed(&db);
-        db.upsert_semantic_file_hash("src/foo_bar.rs", "h1")
-            .unwrap();
-
-        let cache = Mutex::new(HashMap::new());
-        let key = ("/tmp/test.db".to_string(), "chunks_test".to_string());
-        let first = stem_index_from_cache(&cache, key.clone(), &db).unwrap();
-        let again = stem_index_from_cache(&cache, key, &db).unwrap();
-        assert!(
-            Arc::ptr_eq(&first, &again),
-            "unchanged validity token must reuse the cached index"
-        );
-    }
-
-    #[test]
-    fn stem_cache_rebuilds_when_validity_token_changes() {
-        use super::stem_index_from_cache;
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex};
-
-        let db = Database::open_in_memory().unwrap();
-        seed(&db);
-        db.upsert_semantic_file_hash("src/foo_bar.rs", "h1")
-            .unwrap();
-
-        let cache = Mutex::new(HashMap::new());
-        let key = ("/tmp/test.db".to_string(), "chunks_test".to_string());
-        let first = stem_index_from_cache(&cache, key.clone(), &db).unwrap();
-        assert!(!first.by_lower.contains_key("new_thing"));
-
-        let zero = vec![0.0f32; codesage_storage::db::DEFAULT_EMBEDDING_DIM];
-        db.insert_chunks(
-            "src/new_thing.rs",
-            "rust",
-            &[("pub struct NewThing;", 1, 5, zero.as_slice())],
-        )
-        .unwrap();
-        db.upsert_semantic_file_hash("src/new_thing.rs", "h2")
-            .unwrap();
-
-        let rebuilt = stem_index_from_cache(&cache, key, &db).unwrap();
-        assert!(
-            !Arc::ptr_eq(&first, &rebuilt),
-            "a changed validity token must rebuild the index"
-        );
-        assert!(rebuilt.by_lower.contains_key("new_thing"));
-        assert!(rebuilt.by_norm.contains_key("newthing"));
     }
 }
 
@@ -6788,19 +6574,97 @@ mod explanation_tests {
         let first = |query: &str| rows(query)[0].file_path.clone();
         assert_eq!(first("read_block"), "src/block.c");
         assert_eq!(first("Reader::read_block"), "src/reader.cpp");
+        assert_eq!(
+            rows("read_block").len(),
+            3,
+            "no candidate is admitted twice"
+        );
 
         let sentence = "who runs read_block twice";
         assert!(
-            indexed_definitions(&db, &rows(sentence), sentence)
+            indexed_definitions(&db, sentence, None, None)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            indexed_definitions(&db, &rows(sentence), "read_block")
+            indexed_definitions(&db, "read_block", None, None)
                 .unwrap()
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn a_searched_name_finds_its_definition_outside_the_candidates() {
+        let db = Database::open_in_memory().unwrap();
+        let add = |path: &str, language: Language, text: &str, near: f32, names: &[&str]| {
+            let id = db
+                .upsert_file(&codesage_protocol::FileInfo {
+                    path: path.into(),
+                    language,
+                    content_hash: path.into(),
+                    is_test: false,
+                })
+                .unwrap();
+            let symbols: Vec<Symbol> = names
+                .iter()
+                .map(|name| Symbol {
+                    name: (*name).into(),
+                    qualified_name: (*name).into(),
+                    kind: codesage_protocol::SymbolKind::Function,
+                    file_path: path.into(),
+                    line_start: 3,
+                    line_end: 9,
+                    col_start: 0,
+                    col_end: 0,
+                    rationale: Vec::new(),
+                    visibility: None,
+                    is_test: false,
+                    signature: None,
+                    overloaded: false,
+                    same_line_overload: false,
+                })
+                .collect();
+            db.insert_symbols(id, &symbols).unwrap();
+            let near = embedding(near);
+            db.insert_chunks(path, language.as_str(), &[(text, 1, 9, near.as_slice())])
+                .unwrap();
+        };
+        for i in 0..20 {
+            let text = "x = find_block(find_block(1)); delay(find_block(2)); start(find_block(3));";
+            add(&format!("src/caller{i}.c"), Language::C, text, 0.0, &[]);
+        }
+        add(
+            "src/store.c",
+            Language::C,
+            "API block *CALL find_block(int n) { /* a long body that names nothing */ }",
+            1.0,
+            &["find_block", "delay"],
+        );
+        for i in 0..6 {
+            let path = format!("src/module{i}.c");
+            add(&path, Language::C, "int module(void)", 1.0, &["start"]);
+        }
+        let first = |query: &str, language: Option<Language>, paths: Option<&str>| {
+            let mut req = request(query);
+            req.limit = Some(3);
+            req.explain = true;
+            req.languages = language.map(|l| vec![l]);
+            req.paths = paths.map(|p| vec![p.to_string()]);
+            let page = search_page(&db, &embedding(0.0), None, &req).unwrap();
+            page.results.into_iter().next()
+        };
+        for name in ["find_block", "delay"] {
+            let hit = first(name, Some(Language::C), None).unwrap();
+            assert_eq!(hit.file_path, "src/store.c", "{name}");
+            assert_eq!(hit.trace.as_ref().unwrap()[0].stage, "indexed_definition");
+            assert_chain(&hit);
+        }
+        let hit = first("find_block", None, Some("src/caller*.c")).unwrap();
+        assert!(hit.file_path.starts_with("src/caller"));
+        assert!(first("find_block", Some(Language::Rust), None).is_none());
+        let common = first("start", None, None).unwrap();
+        assert!(common.file_path.starts_with("src/caller"));
     }
 
     #[test]
@@ -6944,30 +6808,6 @@ mod explanation_tests {
     }
 
     #[test]
-    fn stem_injected_rows_start_their_own_trace_without_inventing_dense_evidence() {
-        let db = Database::open_in_memory().unwrap();
-        db.insert_chunks(
-            "src/FooBar.rs",
-            "rust",
-            &[("fn FooBar() {}", 1, 2, embedding(1.0).as_slice())],
-        )
-        .unwrap();
-        let mut rows = vec![row("src/entry.rs", "fn entry() {}", 0.8)];
-        apply_non_candidate_stem_scan(&db, &mut rows, "FooBar", true, None, None).unwrap();
-        assert_eq!(rows.len(), 2);
-        let admitted = &rows[1];
-        assert_eq!(admitted.file_path, "src/FooBar.rs");
-        assert_eq!(admitted.trace.as_ref().unwrap()[0].stage, "stem_scan");
-        assert_chain(admitted);
-        let mut empty = Vec::new();
-        apply_non_candidate_stem_scan(&db, &mut empty, "FooBar", true, None, None).unwrap();
-        assert!(
-            empty.is_empty(),
-            "existing empty-pool behavior is preserved"
-        );
-    }
-
-    #[test]
     fn bare_identifier_lexical_failure_discloses_corrupt_and_dropped_fts_vocab() {
         for populated in [true, false] {
             for mode in [
@@ -7097,7 +6937,7 @@ mod explanation_tests {
     }
 
     #[test]
-    fn empty_paths_filter_behaves_consistently_across_dense_bm25_and_stem_scan() {
+    fn empty_paths_filter_behaves_consistently_across_dense_bm25_and_definitions() {
         let db = Database::open_in_memory().unwrap();
         seed(&db);
         for query in [

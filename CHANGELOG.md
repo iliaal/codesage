@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+### Removed
+
+- `CODESAGE_STEM_SCAN`. `search` takes the definitions of a name from the index instead of scanning files with a matching name.
+
+### Fixed
+
+- `search` for a single name returns the name's definition when its callers fill the candidate list. Of 869 names in 32 projects, 853 instead of 834 now have their definition in the first ten results.
+- `search` treats a plain word such as `delay` as a name when the index defines it in at most five places.
+- When one name has more than five definitions, `search` puts those in `bench`, `scripts`, and C headers after the others.
+
 ## [0.65.6] - 2026-12-24
 
 ### Fixed

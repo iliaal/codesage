@@ -39,11 +39,11 @@ pub use git_hist::{
 };
 pub use overlay::StructuralOverlayFile;
 pub use python_memo::PythonMemoScope;
-pub use semantic::{
-    Compaction, RawSearchRow, SemanticFreshness, SemanticValidityToken, embedding_to_bytes,
-};
+pub use semantic::{Compaction, RawSearchRow, SemanticFreshness, embedding_to_bytes};
 pub use sidecar_verdicts::PathSidecarVerdicts;
-pub use structural::{FingerprintInput, ImportPairs, PythonPackageProbes, StoredFingerprint};
+pub use structural::{
+    DefinitionSite, FingerprintInput, ImportPairs, PythonPackageProbes, StoredFingerprint,
+};
 
 /// Reject unknown stored enums as typed conversion errors; never relabel schema skew.
 pub(super) fn row_enum<T>(
