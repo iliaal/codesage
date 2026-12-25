@@ -8,6 +8,8 @@
 
 - `search` for a single name returns the name's definition when its callers fill the candidate list. Of 869 names in 32 projects, 853 instead of 834 now have their definition in the first ten results.
 - `search` treats a plain word such as `delay` as a name when the index defines it in at most five places.
+- C and C++ functions behind an inlining macro, such as `zend_always_inline`, `pg_noinline`, or `simdjson_inline`, are indexed under their own name, also with PHP's parameter macros such as `EXECUTE_DATA_DC`. In php-src, 99 of 1,019 such functions were missing, among them `add_next_index_zval`. The next `codesage index` reparses every file once.
+- PHP `const A = B;` no longer counts as a definition of `B`. In php-src, 4,768 of 65,209 symbols were such entries.
 - When one name has more than five definitions, `search` puts those in `bench`, `scripts`, and C headers after the others.
 
 ## [0.65.6] - 2026-12-24

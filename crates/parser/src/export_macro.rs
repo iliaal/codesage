@@ -55,6 +55,20 @@ pub(crate) const C_MACROS: [&[u8]; 4] =
 /// `ZEND_ATTRIBUTE_NONNULL` and `ZEND_ATTRIBUTE_NONNULL_ARGS(1, 2)`.
 const C_ATTRIBUTE_PREFIX: &[u8] = b"ZEND_ATTRIBUTE_";
 
+/// Ending, in any case, of the macros that choose inlining, such as
+/// `zend_always_inline`, `pg_noinline`, and `XXH_FORCE_INLINE`.
+const INLINE_SUFFIX: &[u8] = b"inline";
+
+/// Spellings with that ending which the C and C++ grammars read themselves.
+const INLINE_KEYS: [&[u8]; 3] = [b"inline", b"__inline", b"__forceinline"];
+
+/// Endings of the PHP macros that bring their own comma into a parameter or
+/// argument list, as in `int type EXECUTE_DATA_DC OPLINE_DC)`.
+const LIST_SUFFIXES: [&[u8]; 2] = [b"_DC", b"_CC"];
+
+/// Words that open a statement or expression, which a function head never holds.
+const C_STATEMENT_KEYS: [&[u8]; 6] = [b"return", b"goto", b"case", b"else", b"do", b"sizeof"];
+
 const C_QUALIFIERS: [&[u8]; 15] = [
     b"const",
     b"volatile",
@@ -158,11 +172,13 @@ pub(crate) fn neutralize(source: &[u8]) -> Option<Vec<u8>> {
     if !SUFFIXES
         .iter()
         .any(|s| source.windows(s.len()).any(|w| w == *s))
+        && !mentions_shared_macro(source)
     {
         return None;
     }
     let tokens = tokenize(source);
-    let spans = blank_spans(&tokens, source);
+    let mut spans = blank_spans(&tokens, source);
+    spans.extend(shared_spans(&tokens, source));
     overwrite_spans(source, spans)
 }
 
@@ -172,6 +188,7 @@ pub(crate) fn neutralize_c(source: &[u8]) -> Option<Vec<u8>> {
         .chain(C_MACROS.iter())
         .chain([&C_ATTRIBUTE_PREFIX])
         .any(|s| source.windows(s.len()).any(|w| w == *s))
+        && !mentions_shared_macro(source)
     {
         return None;
     }
@@ -199,7 +216,116 @@ pub(crate) fn neutralize_c(source: &[u8]) -> Option<Vec<u8>> {
             i += 1;
         }
     }
+    spans.extend(shared_spans(&tokens, source));
     overwrite_spans(source, spans)
+}
+
+/// Repairs that do not depend on the language.
+fn shared_spans(tokens: &[Token], source: &[u8]) -> Vec<MacroSpan> {
+    let mut spans = list_macro_spans(tokens, source);
+    spans.extend(lone_macro_spans(tokens, source));
+    spans
+}
+
+fn mentions_shared_macro(source: &[u8]) -> bool {
+    source
+        .windows(INLINE_SUFFIX.len() + 1)
+        .any(|w| (w[0].is_ascii_alphanumeric() || w[0] == b'_') && ends_with_inline(w))
+        || LIST_SUFFIXES
+            .iter()
+            .chain([&C_ATTRIBUTE_PREFIX])
+            .any(|s| source.windows(s.len()).any(|w| w == *s))
+        || has_lone_macro_line(source)
+}
+
+fn has_lone_macro_line(source: &[u8]) -> bool {
+    let mut after_macro = false;
+    source
+        .split(|b| *b == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty())
+        .any(|line| {
+            let found = after_macro && line.starts_with(b"#");
+            after_macro = is_macro_word(line);
+            found
+        })
+}
+
+fn is_macro_word(text: &[u8]) -> bool {
+    text.first().is_some_and(u8::is_ascii_uppercase)
+        && text.contains(&b'_')
+        && text
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// A macro with no semicolon between a file-scope declaration and a directive,
+/// such as `ZEND_DIAGNOSTIC_IGNORED_END` above `#endif`. The parser takes it
+/// for the type of the code after the directive and can lose hundreds of lines.
+/// Inside braces the word may be an enumerator or an initializer.
+fn lone_macro_spans(tokens: &[Token], source: &[u8]) -> Vec<MacroSpan> {
+    let mut spans = Vec::new();
+    let mut depth = 0usize;
+    for (i, t) in tokens.iter().enumerate() {
+        match t.kind {
+            Kind::Punct(b'{') => depth += 1,
+            Kind::Punct(b'}') => depth = depth.saturating_sub(1),
+            Kind::Ident
+                if depth == 0
+                    && is_macro_word(text(t, source))
+                    && tokens.get(i + 1).map(|t| t.kind) == Some(Kind::Directive)
+                    && i.checked_sub(1)
+                        .is_some_and(|p| matches!(tokens[p].kind, Kind::Punct(b';' | b'}'))) =>
+            {
+                spans.push((t.start, t.end, Form::Spaces));
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
+fn ends_with_inline(text: &[u8]) -> bool {
+    text.len()
+        .checked_sub(INLINE_SUFFIX.len())
+        .is_some_and(|at| text[at..].eq_ignore_ascii_case(INLINE_SUFFIX))
+}
+
+/// Macros after the last item of a parenthesized list. They expand to further
+/// items, so the text holds no comma before them and the list does not parse.
+fn list_macro_spans(tokens: &[Token], source: &[u8]) -> Vec<MacroSpan> {
+    let is_list_macro = |t: &Token| {
+        let word = text(t, source);
+        t.kind == Kind::Ident
+            && is_macro_word(word)
+            && LIST_SUFFIXES.iter().any(|s| word.ends_with(s))
+    };
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let start = i;
+        while tokens.get(i).is_some_and(is_list_macro) {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        let after_item = start.checked_sub(1).is_some_and(|p| {
+            matches!(
+                tokens[p].kind,
+                Kind::Ident | Kind::Str | Kind::Other | Kind::Punct(b')' | b']')
+            )
+        });
+        if after_item && tokens.get(i).map(|t| t.kind) == Some(Kind::Punct(b')')) {
+            spans.extend(
+                tokens[start..i]
+                    .iter()
+                    .map(|t| (t.start, t.end, Form::Spaces)),
+            );
+        }
+    }
+    spans
 }
 
 fn c_function_head(
@@ -214,7 +340,8 @@ fn c_function_head(
         if t.kind != Kind::Ident
             || !(is_candidate(text(t, source))
                 || C_MACROS.contains(&text(t, source))
-                || text(t, source).starts_with(C_ATTRIBUTE_PREFIX))
+                || text(t, source).starts_with(C_ATTRIBUTE_PREFIX)
+                || is_inline_macro(text(t, source)))
         {
             break;
         }
@@ -240,7 +367,10 @@ fn c_function_head(
         match t.kind {
             Kind::Ident => {
                 let word = text(t, source);
-                if C_MACROS[1..].contains(&word)
+                if C_STATEMENT_KEYS.contains(&word) {
+                    return None;
+                }
+                if (C_MACROS[1..].contains(&word) || is_inline_macro(word))
                     && tokens.get(i + 1).map(|t| t.kind) != Some(Kind::Punct(b'('))
                 {
                     spans.push((t.start, t.end, Form::Spaces));
@@ -309,6 +439,15 @@ fn is_candidate(text: &[u8]) -> bool {
         .any(|s| text.len() >= s.len() + 2 && text.ends_with(s))
 }
 
+fn is_inline_macro(text: &[u8]) -> bool {
+    ends_with_inline(text) && !INLINE_KEYS.contains(&text)
+}
+
+/// A macro the C++ pass blanks at the start of a declaration.
+fn is_cpp_candidate(text: &[u8]) -> bool {
+    is_candidate(text) || is_inline_macro(text) || text.starts_with(C_ATTRIBUTE_PREFIX)
+}
+
 fn text<'a>(t: &Token, source: &'a [u8]) -> &'a [u8] {
     &source[t.start..t.end]
 }
@@ -352,7 +491,7 @@ fn skip_candidates(tokens: &[Token], source: &[u8], mut j: usize) -> usize {
         let Some(t) = tokens.get(j) else {
             break;
         };
-        if t.kind != Kind::Ident || !is_candidate(text(t, source)) {
+        if t.kind != Kind::Ident || !is_cpp_candidate(text(t, source)) {
             break;
         }
         match after_args(tokens, j) {
@@ -373,7 +512,7 @@ fn blank_spans(tokens: &[Token], source: &[u8]) -> Vec<(usize, usize, Form)> {
     while i < tokens.len() {
         let t = tokens[i];
         if t.kind == Kind::Ident
-            && is_candidate(text(&t, source))
+            && is_cpp_candidate(text(&t, source))
             && let Some(next) = after_args(tokens, i)
             && let Some(form) = qualifies(tokens, source, prev.map(|p| &tokens[p]), prev, next)
         {
@@ -476,6 +615,11 @@ fn declarator_head(tokens: &[Token], source: &[u8], head: usize) -> bool {
             return false;
         };
         match t.kind {
+            // Judged, and blanked, on its own when the scan reaches it.
+            Kind::Ident
+                if j > head
+                    && is_cpp_candidate(text(t, source))
+                    && ident_is(tokens.get(j - 1), source, &SPECIFIER_KEYS) => {}
             Kind::Ident => {
                 let word = text(t, source);
                 if word == b"operator" {
@@ -930,6 +1074,30 @@ mod tests {
                 "class A { LIB_API friend void f(A&); void m(); };",
                 &["LIB_API"],
             ),
+            (
+                "static zend_always_inline zend_string *name(zend_ast *ast) { return 0; }",
+                &["zend_always_inline"],
+            ),
+            (
+                "ZEND_ATTRIBUTE_NONNULL static zend_always_inline zend_result del(HashTable *ht) { return 0; }",
+                &["@ZEND_ATTRIBUTE_NONNULL", "zend_always_inline"],
+            ),
+            (
+                "int a;\nLIB_DIAGNOSTIC_END\n#define X\nstatic zval *get() { return 0; }",
+                &["LIB_DIAGNOSTIC_END"],
+            ),
+            (
+                "LIB_FORCE_INLINE T get() { return T(); }",
+                &["@LIB_FORCE_INLINE"],
+            ),
+            (
+                "class A { static lib_really_inline A make(); };",
+                &["lib_really_inline"],
+            ),
+            (
+                "static zval *get(int op, int type EXECUTE_DATA_DC OPLINE_DC) { return f(1 A_CC); }",
+                &["EXECUTE_DATA_DC", "OPLINE_DC", "A_CC"],
+            ),
             ("template class FOO_API Foo<int>;", &[]),
             ("extern template class FOO_API Foo<int>;", &[]),
             ("extern template struct FOO_API Bar<int>;", &[]),
@@ -975,6 +1143,13 @@ mod tests {
             "MY_TYPE_API const x = 1;",
             "MY_TYPE_API volatile y;",
             "MY_TYPE_API const *p;",
+            "static inline int f(int x) { return x; }",
+            "__forceinline int f(int x) { return x; }",
+            "void run_inline(int x);",
+            "void f() { run_inline(1); int is_inline = 1; }",
+            "enum E { A_B,\n#ifdef X\n C_D\n#endif\n};",
+            "int v[] = { 1,\n#ifdef X\n C_D\n#endif\n};",
+            "int v = g(A_DC, B_DC) + (A_DC) + x * (y + A_DC);",
         ] {
             assert_eq!(blanked(src), src, "{src:?} was modified");
             assert!(neutralize(src.as_bytes()).is_none(), "{src:?}");

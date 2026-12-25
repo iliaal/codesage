@@ -80,6 +80,45 @@ ZEND_ATTRIBUTE_NODISCARD bool checked(void) { return true; }\n";
 }
 
 #[test]
+fn c_inline_macros_do_not_hide_the_function() {
+    let source = "static zend_always_inline zend_string *ast_str(zend_ast *ast) { return 0; }\n\
+static zend_never_inline ZEND_COLD void ZEND_FASTCALL cold(const zval *a OPLINE_DC) {}\n\
+zend_never_inline zend_result open_result(void) { return 0; }\n\
+static inline ZEND_ATTRIBUTE_UNUSED zval *obj_ptr(int op) { return 0; }\n\
+static pg_noinline TupleDesc build_desc(int n) { return 0; }\n\
+static __always_inline u32 probe(u32 key) { return key; }\n\
+static XXH_FORCE_INLINE xxh_u64 round64(xxh_u64 acc) { return acc; }\n\
+int run_noinline(int n) { return n; }\n\
+static zval *by_type(int op, int type EXECUTE_DATA_DC OPLINE_DC) { return by_op(op EXECUTE_DATA_CC); }\n\
+#if A\nregister int *data __asm__(REG);\nZEND_DIAGNOSTIC_IGNORED_END\n#endif\n#if B\nint c;\nZEND_DIAGNOSTIC_IGNORED_END\n#else\n#endif\n\
+static zval *after_lone(void) { return 0; }\n";
+    let syms = symbols(source);
+    let names: Vec<_> = syms
+        .iter()
+        .map(|s| (s.name.as_str(), s.line_start))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("ast_str", 1),
+            ("cold", 2),
+            ("open_result", 3),
+            ("obj_ptr", 4),
+            ("build_desc", 5),
+            ("probe", 6),
+            ("round64", 7),
+            ("run_noinline", 8),
+            ("by_type", 9),
+            ("after_lone", 19),
+        ]
+    );
+    assert!(
+        syms.iter()
+            .all(|s| s.kind == SymbolKind::Function && s.col_start == 0)
+    );
+}
+
+#[test]
 fn c_export_macro_multiline_spans_rationale_and_replacement_cover_the_macro() {
     let source = "// WHY: exported for plugins.\r\nPHPAPI\r\nzend_result f(void) { return 0; }\r\n";
     let syms = symbols(source);
@@ -229,6 +268,9 @@ fn c_macro_shaped_types_names_and_unknown_second_types_keep_the_base_tree() {
         "/* PHPAPI zend_result hidden(void) {} */\n",
         "const char *s = \"PHPAPI zend_result hidden(void) {}\";",
         "int f(void) { return ZEND_API; }",
+        "int f(int a) { CHECK_API(a) return check(a); }",
+        "int f(int a) { CHECK_API(a) else check(a); }",
+        "int f(int a) { run_noinline(a); return check(a); }",
     ] {
         let mut parser = tree_sitter::Parser::new();
         parser

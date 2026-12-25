@@ -17,7 +17,7 @@
 (enum_declaration name: (name) @name) @def
 
 ; Pattern 6: Constant → Constant
-(const_declaration (const_element (name) @name)) @def
+(const_declaration (const_element . (name) @name)) @def
 
 ; Pattern 7: Enum case → Constant (PHP 8.1 `case Hearts;`).
 (enum_case name: (name) @name) @def

@@ -29,6 +29,21 @@ fn php_extracts_all_symbol_types() {
 }
 
 #[test]
+fn php_constant_values_are_not_definitions() {
+    let source = b"<?php
+const TOP = PHP_INT_MAX;
+class Limits {
+    const FIRST = OTHER, SECOND = 2;
+    public const int TYPED = UNKNOWN;
+}
+";
+    let tree = parse_file(source, Language::Php).unwrap();
+    let syms = extract_symbols(&tree, source, Language::Php, "limits.php").unwrap();
+    let names: Vec<_> = syms.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["TOP", "Limits", "FIRST", "SECOND", "TYPED"]);
+}
+
+#[test]
 fn php_multi_namespace_blocks_use_enclosing_namespace() {
     let source = br#"<?php
 namespace A;
