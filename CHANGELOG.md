@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.65.7] - 2026-12-25
+
 ### Removed
 
 - `CODESAGE_STEM_SCAN`. `search` takes the definitions of a name from the index instead of scanning files with a matching name.
@@ -1842,5 +1844,7 @@ Initial public release.
 
 [0.65.5]: https://github.com/iliaal/codesage/releases/tag/v0.65.5
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.6...HEAD
 [0.65.6]: https://github.com/iliaal/codesage/releases/tag/v0.65.6
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.7...HEAD
+[0.65.7]: https://github.com/iliaal/codesage/releases/tag/v0.65.7
