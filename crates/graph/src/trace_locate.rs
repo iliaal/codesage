@@ -234,17 +234,13 @@ re!(
     NODE_FRAME,
     r"^\s*at (?:async )?(?:new )?(?:(?P<func>[^\s(][^(]*) \()?(?P<file>(?:node:|[A-Za-z]:)?[^\s():]+|(?:file://)?(?:/?[A-Za-z]:)?[/\\][^:]*):(?P<line>\d+):\d+\)?\s*$"
 );
-// `func` admits C++ `operator delete` / `operator()` / `operator[]`; the
-// repeated paren group swallows a signature `(int, char const*)`, one level
-// of nested function-pointer parens, and gdb's `(this=0x0)` argument list.
-re!(
-    GDB_FRAME,
-    r"^\s*#\d+\s+(?:0x[0-9a-fA-F]+ in )?(?P<func>operator\s*(?:\(\)|\[\]|[^\s(]+)|[^\s(]+)(?:\s*\((?:[^()]|\([^()]*\))*\))*\s+(?:at\s+)?(?P<file>(?:[A-Za-z]:)?[^\s:]+):(?P<line>\d+)"
-);
-re!(
-    GDB_LIB,
-    r"^\s*#\d+\s+0x[0-9a-fA-F]+ in (?P<func>[^\s(]+)\s*\((?P<lib>[^)]*\+0x[0-9a-fA-F]+)\)"
-);
+// The rest of the line is scanned by `cpp_frame`: a C++ signature nests
+// brackets without limit, and both it and the path may hold spaces.
+re!(GDB_HEAD, r"^\s*#\d+\s+(?P<addr>0x[0-9a-fA-F]+ in )?");
+re!(GDB_LOC, r"^(?P<file>(?:[A-Za-z]:)?[^:]+):(?P<line>\d+)");
+re!(GDB_ABSOLUTE, r"^(?:/|[A-Za-z]:[/\\])");
+re!(GDB_RELATIVE, r"^(?:[A-Za-z]:)?[^\s:(][^\s:]*:\d+");
+re!(GDB_MODULE, r"\+0x[0-9a-fA-F]+\)$");
 re!(
     GDB_UNKNOWN,
     r"^\s*#\d+\s+(?:0x[0-9a-fA-F]+ in )?\?\?\s*\(\)"
@@ -494,33 +490,154 @@ fn extract_node(lines: &[&str]) -> Vec<RawFrame> {
         .collect()
 }
 
-fn extract_gdb_asan(lines: &[&str]) -> Vec<RawFrame> {
-    let mut out = Vec::new();
-    for l in lines {
-        if let Some(caps) = GDB_FRAME.captures(l) {
-            out.push(RawFrame {
-                raw: l.trim_end().to_string(),
-                function: cap_str(&caps, "func"),
-                file: cap_str(&caps, "file"),
-                line: cap_u32(&caps, "line"),
+/// End of the token that starts at `i`: a string or character literal, a C++
+/// operator name such as `operator<<`, or one character. Skipping these keeps
+/// the brackets they hold out of the nesting count.
+fn cpp_token_end(s: &str, i: usize) -> usize {
+    let rest = &s.as_bytes()[i..];
+    match rest {
+        [b'"', tail @ ..] => {
+            let mut escaped = false;
+            let close = tail.iter().position(|&c| {
+                let closes = c == b'"' && !escaped;
+                escaped = c == b'\\' && !escaped;
+                closes
             });
-        } else if let Some(caps) = GDB_LIB.captures(l) {
-            out.push(RawFrame {
-                raw: l.trim_end().to_string(),
-                function: cap_str(&caps, "func"),
-                file: None,
-                line: None,
-            });
-        } else if GDB_UNKNOWN.is_match(l) {
-            out.push(RawFrame {
-                raw: l.trim_end().to_string(),
-                function: Some("??".to_string()),
-                file: None,
-                line: None,
-            });
+            // Without a closing quote the rest of the line is one string.
+            close.map_or(s.len(), |n| i + n + 2)
         }
+        [b'\'', _, b'\'', ..] => i + 3,
+        _ if rest.starts_with(b"operator")
+            && !s[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_') =>
+        {
+            let symbol = ["()", "<=>", "->", "<<", ">>", "<", ">"]
+                .into_iter()
+                .find(|op| rest[8..].starts_with(op.as_bytes()));
+            i + 8 + symbol.map_or(0, str::len)
+        }
+        _ => i + s[i..].chars().next().map_or(1, char::len_utf8),
     }
-    out
+}
+
+/// Length of the qualifiers between a parameter list and the `::` of a local
+/// scope, 6 in `Cart::total() const::{lambda()#1}`; `None` without that `::`.
+fn local_scope(after: &str) -> Option<usize> {
+    let mut rest = after;
+    for qualifier in [" const", " volatile", " &", "&"] {
+        rest = rest.strip_prefix(qualifier).unwrap_or(rest);
+    }
+    rest.starts_with("::").then(|| after.len() - rest.len())
+}
+
+/// A gdb or sanitizer frame after its `#N 0x… in ` head. The function is named
+/// as its definition: no return type, parameters, template arguments, ABI tag
+/// or `(anonymous namespace)::`. `None` when the line has no function, or
+/// neither a `file:line` nor, after an address, a `(module+0x…)`.
+fn cpp_frame(sig: &str, has_addr: bool) -> Option<(String, Option<(String, u32)>)> {
+    let b = sig.as_bytes();
+    let mut name = String::new();
+    // A conversion operator's name holds spaces: `operator unsigned long`.
+    let mut conversion = false;
+    // Set by a word ahead of the name, such as a return type.
+    let mut prefixed = false;
+    let mut params_seen = false;
+    let mut open: Vec<u8> = Vec::new();
+    let mut parens = 0usize;
+    let mut group = 0;
+    let mut i = 0;
+    let mut location = None;
+    while i < b.len() {
+        let mut end = cpp_token_end(sig, i);
+        let c = b[i];
+        let close = match c {
+            b'(' => b')',
+            b'[' => b']',
+            b'{' => b'}',
+            // Inside parentheses `<` may be text, as in gdb's `<optimized out>`.
+            b'<' if parens == 0 => b'>',
+            _ => 0,
+        };
+        if close != 0 {
+            if open.is_empty() {
+                group = i;
+            }
+            open.push(close);
+            parens += usize::from(c == b'(');
+        } else if open.last() == Some(&c) {
+            open.pop();
+            parens -= usize::from(c == b')');
+            if open.is_empty() {
+                let text = &sig[group..end];
+                let scope = local_scope(&sig[end..]);
+                let at_scope = name.is_empty() || name.ends_with("::");
+                match c {
+                    b')' if has_addr && GDB_MODULE.is_match(text) => break,
+                    b')' if scope.is_some() => {
+                        end += scope.unwrap_or(0);
+                        if at_scope {
+                            // `ns::(anonymous namespace)::f` is `ns::f`.
+                            name.truncate(name.len().saturating_sub(2));
+                        }
+                    }
+                    b')' if name == "decltype" => {}
+                    b')' => params_seen = true,
+                    b'>' if !at_scope => {}
+                    b']' if params_seen || text.starts_with("[abi:") => {}
+                    _ => name.push_str(text),
+                }
+            }
+        } else if open.is_empty() && c.is_ascii_whitespace() {
+            let rest = sig[end..].trim_start();
+            end = sig.len() - rest.len();
+            let path = rest.strip_prefix("at ").map(str::trim_start);
+            if path.is_some() || GDB_ABSOLUTE.is_match(rest) || GDB_RELATIVE.is_match(rest) {
+                let caps = GDB_LOC.captures(path.unwrap_or(rest))?;
+                location = Some((cap_str(&caps, "file")?, cap_u32(&caps, "line")?));
+                break;
+            }
+            let qualifier = ["const", "volatile", "&", "(", "["]
+                .iter()
+                .any(|q| rest.starts_with(q));
+            conversion |= name == "operator" || name.ends_with("::operator");
+            if params_seen {
+                if !qualifier {
+                    return None;
+                }
+            } else if conversion {
+                name.push(' ');
+            } else if !rest.starts_with(['(', '<']) {
+                name.clear();
+                prefixed = true;
+            }
+        } else if open.is_empty() && !params_seen {
+            name.push_str(&sig[i..end]);
+        }
+        i = end;
+    }
+    let name = name.trim_matches(|c| c == ':' || c == ' ');
+    if i >= b.len() || name.is_empty() || (prefixed && !params_seen) {
+        return None;
+    }
+    Some((name.to_string(), location))
+}
+
+fn extract_gdb_asan(lines: &[&str]) -> Vec<RawFrame> {
+    lines
+        .iter()
+        .filter_map(|l| {
+            let head = GDB_HEAD.captures(l)?;
+            let sig = &l[head.get(0)?.end()..];
+            let (function, location) = cpp_frame(sig, head.name("addr").is_some())
+                .or_else(|| GDB_UNKNOWN.is_match(l).then(|| ("??".to_string(), None)))?;
+            let (file, line) = location.unzip();
+            Some(RawFrame {
+                raw: l.trim_end().to_string(),
+                function: Some(function),
+                file,
+                line,
+            })
+        })
+        .collect()
 }
 
 /// Frames of one detected format, grouped by stack in root-cause-first
@@ -1890,6 +2007,155 @@ SUMMARY: AddressSanitizer: heap-use-after-free /home/u/proj/src/parse.c:123:12 i
         assert_eq!(brief(&frames[5].1), (Some("??"), None, None));
         assert!(name_segments("operator delete").is_empty());
         assert_eq!(name_segments("Foo::bar"), vec!["Foo", "bar"]);
+    }
+
+    #[test]
+    fn cpp_frames_with_nested_signatures_and_spaced_paths_are_kept() {
+        // Shaped after the output of gdb 15 and of GCC 13's sanitizers.
+        for (frame, want) in [
+            // Member functions, and what follows their parameters.
+            (
+                "0x1 in shop::Cart::total(int) const /a.cpp:5:3",
+                "shop::Cart::total /a.cpp:5",
+            ),
+            (
+                "Cart::each(int) const volatile & /a.cpp:5 (app+0x1)",
+                "Cart::each /a.cpp:5",
+            ),
+            ("0x1 in f(int) volatile /a.cpp:5", "f /a.cpp:5"),
+            ("0x1 in f(int) & /a.cpp:5", "f /a.cpp:5"),
+            ("0x1 in f(int) [clone .cold] /a.cpp:5", "f /a.cpp:5"),
+            ("0x1 in f(int) const (this=0x0) at a.cpp:5", "f a.cpp:5"),
+            // Paths.
+            ("0x1 in f /my app (v2)/a.cpp:5:3", "f /my app (v2)/a.cpp:5"),
+            ("f (x=1) at my app/a.cpp:5", "f my app/a.cpp:5"),
+            ("0x1 in f C:\\my app\\a.cpp:5", "f C:\\my app\\a.cpp:5"),
+            ("0x1 in f(int) const src/a.cpp:5", "f src/a.cpp:5"),
+            // Namespaces, templates, return types, ABI tags.
+            (
+                "0x1 in (anonymous namespace)::f(int) /a.cpp:5",
+                "f /a.cpp:5",
+            ),
+            (
+                "0x1 in ns::(anonymous namespace)::f (p=0x0) at a.cpp:5",
+                "ns::f a.cpp:5",
+            ),
+            (
+                "0x1 in P<A<int>, B<(E)1> >::go (this=0x0) at a.cpp:5",
+                "P::go a.cpp:5",
+            ),
+            (
+                "0x1 in unsigned long ns::f<int (*)(A<int>)>(int) /a.cpp:5",
+                "ns::f /a.cpp:5",
+            ),
+            (
+                "0x1 in invoke<int, main()::<lambda(int)>&> /a.cpp:5",
+                "invoke /a.cpp:5",
+            ),
+            ("0x1 in void f<((1)<(4))>(int) /a.cpp:5", "f /a.cpp:5"),
+            (
+                "0x1 in decltype ({parm#1}+{parm#2}) add<int>(int) /a.cpp:5",
+                "add /a.cpp:5",
+            ),
+            (
+                "0x1 in ns::str[abi:cxx11](int) /a.cpp:5",
+                "ns::str /a.cpp:5",
+            ),
+            (
+                "0x1 in <F as Iterator>::next /a.rs:5",
+                "<F as Iterator>::next /a.rs:5",
+            ),
+            ("0x1 in ns::été(int) const /a.cpp:5", "ns::été /a.cpp:5"),
+            // Lambdas and other local scopes.
+            (
+                "0x1 in A::f() const::{lambda(int)#1}::operator()(int) const /a.cpp:5",
+                "A::f::{lambda(int)#1}::operator() /a.cpp:5",
+            ),
+            (
+                "0x1 in main()::<lambda(int)>::operator()(int) const (x=1) at a.cpp:5",
+                "main::<lambda(int)>::operator() a.cpp:5",
+            ),
+            (
+                "0x1 in A::f() volatile::B::g() /a.cpp:5",
+                "A::f::B::g /a.cpp:5",
+            ),
+            ("0x1 in A::f() &::B::g() /a.cpp:5", "A::f::B::g /a.cpp:5"),
+            ("0x1 in A::f() &&::B::g() /a.cpp:5", "A::f::B::g /a.cpp:5"),
+            // Operators.
+            (
+                "0x1 in A::operator< (this=0x0, o=...) at a.cpp:5",
+                "A::operator< a.cpp:5",
+            ),
+            (
+                "0x1 in S& ns::operator<< <C, T<C> >(S&, int) /a.cpp:5",
+                "ns::operator<< /a.cpp:5",
+            ),
+            (
+                "0x1 in call<&A::operator->, int>::f() const /a.cpp:5",
+                "call::f /a.cpp:5",
+            ),
+            (
+                "0x1 in call<&A::operator<=>, int>::f() const /a.cpp:5",
+                "call::f /a.cpp:5",
+            ),
+            (
+                "0x1 in call<&A::operator>>, int>::f() const /a.cpp:5",
+                "call::f /a.cpp:5",
+            ),
+            (
+                "0x1 in call<&A::operator>, int>::f() const /a.cpp:5",
+                "call::f /a.cpp:5",
+            ),
+            (
+                "0x1 in A::operator B<int>() const /a.cpp:5",
+                "A::operator B /a.cpp:5",
+            ),
+            (
+                "0x1 in A::operator bool (this=0x0) at a.cpp:5",
+                "A::operator bool a.cpp:5",
+            ),
+            (
+                "0x1 in myoperator<int>(int) const /a.cpp:5",
+                "myoperator /a.cpp:5",
+            ),
+            (
+                "0x1 in my_operator<int>(int) const /a.cpp:5",
+                "my_operator /a.cpp:5",
+            ),
+            // Brackets, quotes and `at` in gdb's argument values.
+            (r#"0x1 in f (s="a) \" at x.c:1", n=1) at a.c:5"#, "f a.c:5"),
+            (
+                r#"0x1 in f (s="\\", a=39 '\'', b=34 '"', c=40 '(') at a.c:5"#,
+                "f a.c:5",
+            ),
+            (r#"0x1 in f (s="\\") at a.c:5"#, "f a.c:5"),
+            ("0x1 in f (t=12:30, u=1) at a.c:5", "f a.c:5"),
+            // No debug info: the module is no source file.
+            (
+                "0x1 in A::f(int) const (/my app (v2)/a.so+0x1f) (BuildId: ab)",
+                "A::f :0",
+            ),
+            ("0x1 in f (a.so+0x1f)", "f :0"),
+        ] {
+            let got: Vec<String> = located(&format!("#1  {frame}"))
+                .into_iter()
+                .map(|(_, function, file, line)| format!("{function} {file}:{line}"))
+                .collect();
+            assert_eq!(got, [want], "{frame}");
+        }
+        for frame in [
+            "fixed the crash at src/a.c:3",
+            "0x1 in f my dir/a.c:3",
+            "0x1 in f(int) my dir/a.c:3",
+            "f (a.so+0x1f)",
+            "0x1  (/lib/a.so+0x1f)",
+            "0x1 in (/lib/a.so+0x1f)",
+            "0x1 in A::f(int) const",
+            "0x1 in raise () from /lib/libc.so.6",
+            "0x1 in f (s=\"é\\",
+        ] {
+            assert!(parse_trace(&format!("#4  {frame}")).is_none(), "{frame}");
+        }
     }
 
     #[test]
