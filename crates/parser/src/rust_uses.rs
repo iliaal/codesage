@@ -783,6 +783,9 @@ impl Walker<'_> {
                     }
                     items.types.insert(name, Rc::new(declaration));
                 }
+                // Anonymous constants still have their initializers visited,
+                // but introduce no name in the enclosing value namespace.
+                ("const_item", Some(name)) if name == "_" => {}
                 ("const_item" | "static_item", Some(name)) => {
                     let ty = item
                         .child_by_field_name("type")

@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Rust anonymous constants (`const _`) no longer appear as named symbols or targets of discard assignments after reindexing; references in their types and initializers remain indexed.
+
 ## [0.65.7] - 2026-12-25
 
 ### Removed
