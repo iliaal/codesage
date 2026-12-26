@@ -1,6 +1,12 @@
 ## [Unreleased]
 
+### Changed
+
+- `codesage-onboard --refresh-hint` replaces only the marked CodeSage block in `.claude/CLAUDE.md` and keeps your own text. It overwrote the whole file. A file without the block keeps its text and gets the block appended.
+
 ### Fixed
+
+- `codesage-onboard` stops when a hint block in `.claude/CLAUDE.md` or a gitignored `AGENTS.md` has no end marker. In `AGENTS.md` it deleted everything after the begin marker.
 
 - Rust anonymous constants (`const _`) no longer appear as named symbols or targets of discard assignments after reindexing; references in their types and initializers remain indexed.
 - `codesage from-trace` keeps gdb and sanitizer frames of C++ `const` methods, templates, lambdas, operators, and anonymous namespaces, and of source paths with spaces. It dropped them, and gave `operator()` the name `operator`.

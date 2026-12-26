@@ -81,9 +81,9 @@ class GuidanceTests(unittest.TestCase):
         self.assertFalse((self.root / "FORBIDDEN").exists())
         self.assertFalse((project / "FORBIDDEN").exists())
         self.assertFalse((project / ".codesage").exists(), "hint-only must not initialize an index")
-        path.write_text(original + "User note stays unless refresh is requested.\n")
+        path.write_text("Note above.\n" + original + "Note below.\n")
         self.onboard(plugin, project)
-        self.assertIn("User note stays", path.read_text())
+        self.assertEqual(path.read_text(), "Note above.\n" + original + "Note below.\n")
         for host in (".codex-plugin", ".claude-plugin"):
             manifest = plugin / host / "plugin.json"
             metadata = json.loads(manifest.read_text())
@@ -92,7 +92,9 @@ class GuidanceTests(unittest.TestCase):
         self.onboard(plugin, project, "--refresh-hint")
         refreshed = path.read_text()
         self.assertIn("hint-version: 9.8.7 -->", refreshed)
-        self.assertNotIn("User note stays", refreshed)
+        self.assertNotIn(f"hint-version: {GUIDANCE.version(PLUGIN)} --", refreshed)
+        self.assertTrue(refreshed.startswith("Note above.\n<!-- codesage-onboard-hint-begin -->\n"))
+        self.assertTrue(refreshed.endswith("<!-- codesage-onboard-hint-end -->\nNote below.\n"))
         self.assertLess(len(refreshed.splitlines()), 15)
         skill_paragraphs = set(re.split(r"\n\s*\n", GUIDANCE.SKILL.read_text()))
         hint_paragraphs = set(re.split(r"\n\s*\n", refreshed))
@@ -114,6 +116,36 @@ class GuidanceTests(unittest.TestCase):
         self.assertTrue(first.endswith("After\n"))
         self.assertEqual(first.count("<!-- codesage-onboard-hint-begin -->"), 1)
         self.assertIn("Routing skill path (JSON string)", first)
+
+    def test_refresh_keeps_a_file_without_a_marked_block(self):
+        project = self.root / "handwritten"
+        path = project / ".claude/CLAUDE.md"
+        path.parent.mkdir(parents=True)
+        own = b"# My rules\r\nLatin-1 \xe9, no newline at the end"
+        path.write_bytes(own)
+        path.chmod(0o640)
+        result = self.onboard(PLUGIN, project, "--refresh-hint")
+        self.assertIn("had no marked CodeSage block", result.stderr)
+        first = path.read_bytes()
+        self.assertTrue(first.startswith(own + b"\n\n---\n\n<!-- codesage-onboard-hint-begin -->\n"))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.onboard(PLUGIN, project, "--refresh-hint")
+        self.assertEqual(path.read_bytes(), first)
+
+    def test_refresh_leaves_a_block_without_its_end_marker_alone(self):
+        project = self.root / "repository"
+        subprocess.run(["git", "init", "-q", str(project)], check=True)
+        text = "Before\n<!-- codesage-onboard-hint-begin -->\nold\nMy rule\n"
+        (project / ".claude").mkdir()
+        for name in (".claude/CLAUDE.md", "AGENTS.md"):
+            with self.subTest(file=name):
+                (project / name).write_text(text)
+                (project / ".gitignore").write_text("AGENTS.md\n")
+                result = self.invoke("bash", str(PLUGIN / "bin/codesage-onboard"), str(project),
+                                     "--codesage-bin", "/bin/false", "--hint-only", "--refresh-hint")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("without its end marker", result.stderr)
+                self.assertEqual((project / name).read_text(), text)
 
     def test_ignored_agents_probe_does_not_execute_fsmonitor_command(self):
         project = self.root / "monitored"

@@ -25,7 +25,7 @@ with command identifier `onboard`. Pass the project path and each parsed option
 as separate JSON strings; `$ARGUMENTS` supplies argument data, not shell source.
 The plugin does not install `codesage-onboard` on `PATH`.
 
-The script runs seven steps: global MCP registration (idempotent), `codesage init`, set device in `config.toml`, `codesage index`, install git hooks (if repo), `codesage git-index` for V2b history (if repo), and write the agent hint. The hint lands in `.claude/CLAUDE.md` by default, or in a marked block inside a gitignored `AGENTS.md` if the repo keeps one. `--refresh-hint` overwrites an existing hint; `--hint-only` rewrites just the hint and skips MCP registration, init, indexing, and hooks.
+The script runs seven steps: global MCP registration (idempotent), `codesage init`, set device in `config.toml`, `codesage index`, install git hooks (if repo), `codesage git-index` for V2b history (if repo), and write the agent hint. The hint lands in `.claude/CLAUDE.md` by default, or in a marked block inside a gitignored `AGENTS.md` if the repo keeps one. `--refresh-hint` replaces the marked CodeSage block of an existing hint file and keeps the rest of it, or appends the block when the file has none; `--hint-only` rewrites just the hint and skips MCP registration, init, indexing, and hooks.
 
 Indexing on CUDA is fast (seconds to a few minutes for most repos). On CPU it's 5-10× slower. If the script looks like it will run longer than ~2 minutes, use `run_in_background: true` and poll the output file.
 
