@@ -1017,14 +1017,20 @@ fn render_unfinished_overlap(brief: &codesage_protocol::EditBrief, direct: bool)
             return "branch overlap: not checked for manifest, lock, generated, or vendored files\n"
                 .to_string();
         }
-        let note = overlap.note.as_deref().unwrap_or_default();
+        if overlap.complete {
+            return String::new();
+        }
+        let suffix = overlap
+            .note
+            .as_deref()
+            .filter(|note| !note.is_empty())
+            .map_or_else(String::new, |note| format!(" {note}"));
         return match overlap.total_refs {
-            _ if overlap.complete => String::new(),
-            Some(total) => format!(
-                "branch overlap: no match in {} of {total} refs. {note}\n",
+            Some(total) if overlap.scanned_refs > 0 => format!(
+                "branch overlap: no match in {} of {total} refs.{suffix}\n",
                 overlap.scanned_refs
             ),
-            None => format!("branch overlap: not checked. {note}\n"),
+            _ => format!("branch overlap: not checked.{suffix}\n"),
         };
     }
     match (overlap.scanned_refs, overlap.total_refs) {
@@ -1088,6 +1094,40 @@ mod tests {
                 "branch overlap: 12 of 40 refs checked without a match, time limit reached\n"
             );
         }
+    }
+
+    #[test]
+    fn unfinished_overlap_with_zero_compared_refs_reports_not_checked() {
+        let render = |overlap: codesage_protocol::BranchOverlapReport| {
+            let brief = codesage_protocol::EditBrief {
+                file_path: "a.rs".to_string(),
+                branch_overlap: Some(overlap),
+                ..Default::default()
+            };
+            render_unfinished_overlap(&brief, true)
+        };
+        let all_skipped = codesage_protocol::BranchOverlapReport {
+            scanned_refs: 0,
+            total_refs: Some(1),
+            complete: false,
+            note: Some("1 ref has no unique merge base and was skipped.".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render(all_skipped),
+            "branch overlap: not checked. 1 ref has no unique merge base and was skipped.\n"
+        );
+        let partial = codesage_protocol::BranchOverlapReport {
+            scanned_refs: 1,
+            total_refs: Some(2),
+            complete: false,
+            note: Some("1 ref has no unique merge base and was skipped.".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            render(partial),
+            "branch overlap: no match in 1 of 2 refs. 1 ref has no unique merge base and was skipped.\n"
+        );
     }
 
     fn paths_owned(paths: &[&str]) -> Vec<String> {

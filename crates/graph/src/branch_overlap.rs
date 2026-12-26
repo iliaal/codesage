@@ -84,8 +84,18 @@ fn scan(
     let candidate_set: HashSet<&str> = candidates.iter().copied().collect();
     let mut probes = probe_refs(root, head, &candidates, deadline).into_iter();
     let mut seen = BTreeSet::new();
+    let mut skipped_shas = HashSet::new();
+    let mut skipped_refs = 0usize;
     for (sha, branch) in considered {
-        if !seen.insert(*sha) || !candidate_set.contains(sha) {
+        if !seen.insert(*sha) {
+            if skipped_shas.contains(sha) {
+                skipped_refs += 1;
+            } else {
+                report.scanned_refs += 1;
+            }
+            continue;
+        }
+        if !candidate_set.contains(sha) {
             report.scanned_refs += 1;
             continue;
         }
@@ -93,8 +103,8 @@ fn scan(
             .next()
             .unwrap_or_else(|| Err(anyhow!("ref was not probed")))?;
         if probe.bases.len() != 1 {
-            report.note = Some("Some refs have no unique merge base and were skipped.".to_string());
-            report.scanned_refs += 1;
+            skipped_shas.insert(*sha);
+            skipped_refs += 1;
             continue;
         }
         let base = probe.bases[0].as_str();
@@ -127,14 +137,21 @@ fn scan(
             }
         }
     }
-    report.complete = report.scanned_refs == refs.len() && report.note.is_none();
-    if report.scanned_refs < refs.len() {
+    if skipped_refs > 0 {
+        report.note = Some(if skipped_refs == 1 {
+            "1 ref has no unique merge base and was skipped.".to_string()
+        } else {
+            format!("{skipped_refs} refs have no unique merge base and were skipped.")
+        });
+    }
+    if considered.len() < refs.len() {
         let note = report.note.get_or_insert_with(String::new);
         if !note.is_empty() {
             note.push(' ');
         }
         note.push_str(&format!("Only the newest {MAX_REFS} refs were considered."));
     }
+    report.complete = report.scanned_refs == refs.len() && report.note.is_none();
     Ok(())
 }
 
@@ -792,6 +809,73 @@ mod tests {
             assert!(!report.complete, "{file}: {report:?}");
             assert!(report.note.unwrap().contains("no unique merge base"));
         }
+    }
+
+    #[test]
+    fn skipped_refs_without_merge_base_are_not_counted_as_scanned() {
+        let origin = tempfile::tempdir().unwrap();
+        command(origin.path(), &["init", "-b", "main"]);
+        std::fs::write(origin.path().join("shared.rs"), "base\n").unwrap();
+        command(origin.path(), &["add", "."]);
+        command(origin.path(), &["commit", "-m", "base"]);
+        command(origin.path(), &["checkout", "-b", "sibling"]);
+        std::fs::write(origin.path().join("shared.rs"), "sibling\n").unwrap();
+        command(origin.path(), &["commit", "-am", "sibling"]);
+        command(origin.path(), &["checkout", "main"]);
+        std::fs::write(origin.path().join("current.rs"), "current\n").unwrap();
+        command(origin.path(), &["add", "."]);
+        command(origin.path(), &["commit", "-m", "current"]);
+
+        let clone = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", origin.path().display());
+        command(
+            clone.path(),
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                "--no-single-branch",
+                &url,
+                ".",
+            ],
+        );
+        let shallow = branch_overlap(clone.path(), &["shared.rs".into()], Duration::from_secs(60));
+        assert_eq!(shallow.total_refs, Some(1), "{shallow:?}");
+        assert_eq!(shallow.scanned_refs, 0, "{shallow:?}");
+        assert!(!shallow.complete, "{shallow:?}");
+        assert_eq!(
+            shallow.note.as_deref(),
+            Some("1 ref has no unique merge base and was skipped.")
+        );
+        let summary = branch_overlap_summary(&shallow);
+        assert!(summary.contains("scanned 0/1 refs"), "{summary}");
+        assert!(
+            summary.contains("1 ref has no unique merge base and was skipped."),
+            "{summary}"
+        );
+
+        let (dir, base, _) = fixture();
+        let root = dir.path();
+        side(root, &base, "sibling", &["shared.rs"]);
+        command(root, &["checkout", "--orphan", "orphan"]);
+        command(root, &["rm", "-rf", "."]);
+        std::fs::write(root.join("orphan.rs"), "orphan\n").unwrap();
+        command(root, &["add", "."]);
+        command(root, &["commit", "-m", "orphan"]);
+        let orphan = command(root, &["rev-parse", "HEAD"]);
+        command(root, &["checkout", "current"]);
+        command(root, &["update-ref", "refs/remotes/origin/orphan", &orphan]);
+
+        let mixed = branch_overlap(root, &["shared.rs".into()], Duration::from_secs(60));
+        assert_eq!(mixed.total_refs, Some(4), "{mixed:?}");
+        assert_eq!(mixed.scanned_refs, 2, "{mixed:?}");
+        assert_eq!(mixed.matching_branches, 1, "{mixed:?}");
+        assert!(!mixed.complete, "{mixed:?}");
+        assert_eq!(
+            mixed.note.as_deref(),
+            Some("2 refs have no unique merge base and were skipped.")
+        );
     }
 
     #[test]
