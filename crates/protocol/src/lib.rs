@@ -2956,9 +2956,10 @@ pub struct TraceFrame {
     /// causes, and `Suppressed:` blocks (siblings, not causes) after all of
     /// them. Python: the first traceback printed (the one `During handling …`
     /// / `The above exception was the direct cause …` refers back to); an
-    /// exception group's own traceback follows its sub-exceptions'. ASan:
-    /// the access stack, then `freed by`, then `previously allocated by`. Go:
-    /// the `[running]` goroutine, then the rest as printed. Rust: one stack
+    /// exception group's own traceback follows its sub-exceptions'. In a
+    /// `faulthandler` dump, `Current thread` comes before the other threads.
+    /// ASan: the access stack, then `freed by`, then `previously allocated by`.
+    /// Go: the `[running]` goroutine, then the rest as printed. Rust: one stack
     /// per `thread '…' panicked at` header. PHP `Next` chains: as printed.
     /// `FromTraceReport.root_cause_first` says whether stack 0 is a cause or
     /// merely first.
@@ -3013,18 +3014,19 @@ pub struct FromTraceReport {
     /// `go`, `node`, `gdb-asan`, or `unknown` when no line parsed.
     pub format: String,
     /// Always `innermost-first`: `frames[0]` is the innermost frame of stack
-    /// 0 (see `TraceFrame.stack` and `root_cause_first`). Python and Xdebug
-    /// print outermost-first and are reversed to match.
+    /// 0 (see `TraceFrame.stack` and `root_cause_first`). Python tracebacks and
+    /// Xdebug print outermost-first and are reversed to match.
     pub order: String,
     /// Stacks found in the input (1 for a plain trace; more for Java
-    /// `Caused by`, Python chained tracebacks, ASan freed/allocated stacks,
-    /// Go goroutine dumps, Rust multi-thread panics, PHP `Next` chains).
+    /// `Caused by`, Python chained tracebacks and `faulthandler` threads, ASan
+    /// freed/allocated stacks, Go goroutine dumps, Rust multi-thread panics,
+    /// PHP `Next` chains).
     pub stacks: usize,
     /// True when the format's semantics make stack 0 the root cause (a Java
     /// cause chain; a Go dump whose `[running]` goroutine was found). False
-    /// when stack 0 is simply the first printed. Set by format even for a
-    /// single-stack report (true for any Java trace), where it carries no
-    /// ordering information. Always present.
+    /// when stack 0 only comes first in `TraceFrame.stack`'s order. Set by
+    /// format even for a single-stack report (true for any Java trace), where
+    /// it carries no ordering information. Always present.
     pub root_cause_first: bool,
     /// Frames recognized in the input before `limit` was applied.
     pub parsed: usize,

@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### Fixed
+
+- `codesage from-trace` reads Python `faulthandler` dumps, as printed on a crash or by pytest's `faulthandler_timeout`: innermost frame first, one stack per thread, `Current thread` ahead of the other threads. It listed them outermost first, as one stack, without function names.
+- `codesage from-trace` starts a new stack at the one `logging` prints for `stack_info=True` and at each asyncio `Task.print_stack()`. It joined them to the traceback or stack before them.
+- `codesage from-trace` reads gdb's `py-bt` innermost frame first. It reversed the frames.
+
 ## [0.66.0] - 2026-12-26
 
 ### Changed

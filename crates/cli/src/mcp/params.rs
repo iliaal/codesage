@@ -588,7 +588,7 @@ pub struct FromTraceParams {
     #[schemars(description = PROJECT_ARG_DESC)]
     pub project: String,
     #[schemars(
-        description = "The stack trace or sanitizer report, pasted verbatim (Python traceback, PHP fatal + `#N` frames or Xdebug `Call Stack`, Rust backtrace, Java/Kotlin `at` lines, Go goroutine dump, Node/JS `at` lines, gdb/ASan/UBSan `#N` frames). Chained reports (`Caused by:`, `During handling …`, `freed by thread`, several goroutines) are split into stacks. Unrecognized lines are skipped."
+        description = "The stack trace or sanitizer report, pasted verbatim (Python traceback or `faulthandler` dump, PHP fatal + `#N` frames or Xdebug `Call Stack`, Rust backtrace, Java/Kotlin `at` lines, Go goroutine dump, Node/JS `at` lines, gdb/ASan/UBSan `#N` frames). Chained reports (`Caused by:`, `During handling …`, `freed by thread`, several goroutines) are split into stacks. Unrecognized lines are skipped."
     )]
     pub trace: String,
     #[schemars(
