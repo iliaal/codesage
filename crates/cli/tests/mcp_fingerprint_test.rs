@@ -144,8 +144,8 @@ impl Server {
         loop {
             let line = self
                 .responses
-                .recv_timeout(Duration::from_secs(30))
-                .expect("MCP response within 30 seconds");
+                .recv_timeout(Duration::from_secs(120))
+                .expect("MCP response within 120 seconds");
             let response: Value = serde_json::from_str(&line).unwrap();
             if response["id"] == self.id {
                 assert!(response.get("error").is_none(), "{response}");

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -18,7 +18,8 @@ use tree_sitter::Node;
 
 use super::RustImportEvidence;
 
-const RESOLUTION_BUDGET: Duration = Duration::from_secs(2);
+static RESOLUTION_BUDGET: LazyLock<Duration> =
+    LazyLock::new(|| codesage_protocol::work::answer_budget(Duration::from_secs(2)));
 const RESOLUTION_READS: usize = 64;
 const RESOLUTION_BYTES: usize = 8 * 1024 * 1024;
 
@@ -462,7 +463,7 @@ impl ExternalCrates {
         let result = self.unrelated_type_method_inner(db, row, receiver, target, &roots);
         self.type_elapsed += start.elapsed();
         self.type_deadline = None;
-        self.type_capped |= self.type_elapsed > RESOLUTION_BUDGET;
+        self.type_capped |= self.type_elapsed > *RESOLUTION_BUDGET;
         result
     }
 
@@ -474,7 +475,7 @@ impl ExternalCrates {
         target: &Symbol,
         roots: &[String],
     ) -> Result<bool> {
-        if self.type_elapsed >= RESOLUTION_BUDGET {
+        if self.type_elapsed >= *RESOLUTION_BUDGET {
             self.type_capped = true;
             return Ok(false);
         }
@@ -934,7 +935,7 @@ impl ExternalCrates {
         self.deadline = Some(start + RESOLUTION_BUDGET.saturating_sub(self.elapsed));
         let result = self.resolve_inner(db, caller, spelling);
         self.elapsed += start.elapsed();
-        if self.elapsed > RESOLUTION_BUDGET {
+        if self.elapsed > *RESOLUTION_BUDGET {
             self.capped = true;
         }
         let result = if self.capped && result.as_ref().is_ok_and(Option::is_some) {

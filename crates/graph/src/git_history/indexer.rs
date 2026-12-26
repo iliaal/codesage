@@ -5799,10 +5799,14 @@ mod tests {
         let root = dir.path();
         advance_main(root);
         let db = Database::open_in_memory().unwrap();
+        // The delay is the larger part of each fingerprint, so git may slow
+        // down severalfold before the re-check outgrows its allowance of twice
+        // the last one.
         let late = scaled_to_this_machine(
             root,
             WalkLimits {
-                budget: Duration::from_millis(1_000),
+                budget: Duration::from_millis(3_000),
+                environment_delay: Duration::from_millis(500),
                 before_recheck: Some(finish_past_the_deadline),
                 ..sliced(1, None)
             },

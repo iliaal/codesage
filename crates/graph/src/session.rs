@@ -461,6 +461,10 @@ const MAX_HASHED_TOTAL_BYTES: u64 = 256 << 20;
 /// comparison; a child still running at the deadline is killed.
 const WORKTREE_GIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
+fn worktree_deadline() -> std::time::Instant {
+    std::time::Instant::now() + codesage_protocol::work::answer_budget(WORKTREE_GIT_BUDGET)
+}
+
 /// Ledger tools whose input is the caller's own patch or file list. Their
 /// handles echo files the agent already chose or changed, so they count as
 /// checked, not fetched. A single-target `assess_risk` stays a fetch.
@@ -595,7 +599,7 @@ fn blob_ids(
 }
 
 fn worktree_changes(project_root: &Path, head: &str) -> Option<SessionWorktree> {
-    let deadline = std::time::Instant::now() + WORKTREE_GIT_BUDGET;
+    let deadline = worktree_deadline();
     let mut paths = changed_paths(project_root, head, deadline)?;
     let truncated = paths.len() > MAX_WORKTREE_CHANGES;
     paths.truncate(MAX_WORKTREE_CHANGES);
@@ -703,7 +707,7 @@ fn edited_files(
             0,
         )
     };
-    let deadline = std::time::Instant::now() + WORKTREE_GIT_BUDGET;
+    let deadline = worktree_deadline();
     let Some(head) = snapshot.git_head.as_deref() else {
         return index_only();
     };

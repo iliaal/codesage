@@ -1,5 +1,11 @@
-# Debug builds multiply short answer limits by this factor, so tests that start the
-# real binary pass on a busy machine. Release builds ignore it. A test of a limit
-# passes its own budget instead (see `answer_budget` in crates/protocol/src/work.rs).
+# Limits for tests that start the real binary or index this repository, so they pass
+# on a busy machine. Cargo sets both for `cargo run` too: a debug build started that
+# way has these limits, not those of the installed program. A variable that is
+# already set wins, so `CODESAGE_TEST_ANSWER_BUDGET_FACTOR=1` restores the first.
 [env]
+# Debug builds multiply short answer limits by this factor; release builds ignore it.
+# A test of a limit passes its own budget instead (see `answer_budget` in
+# crates/protocol/src/work.rs).
 CODESAGE_TEST_ANSWER_BUDGET_FACTOR = "60"
+# The longest history limit CodeSage accepts, instead of the default 20 s.
+CODESAGE_GIT_HISTORY_TIMEOUT_MS = "600000"

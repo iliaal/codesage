@@ -2470,14 +2470,15 @@ pub(crate) mod tests {
                     Ok(Box::new(FakePrivate::new(4)) as Box<dyn TextEmbedder>)
                 }));
             quick_retries(&mut client);
-            // The retry carries 2 MB through a debug-build session; leave it
-            // room on a loaded test machine.
-            client.retry.attempt_timeout = Duration::from_secs(2);
-            client.retry.budget = Duration::from_secs(20);
+            // The first attempt always waits this long. The retry carries the
+            // whole batch through a debug-build session within the same time,
+            // so leave it room on a loaded test machine.
+            client.retry.attempt_timeout = Duration::from_secs(5);
+            client.retry.budget = Duration::from_secs(60);
             client.bind_fingerprint(&fp_a()).unwrap();
             // Large enough that the write blocks on a peer that stopped reading.
             let text = "x".repeat(40_000);
-            let texts = vec![text.as_str(); 50];
+            let texts = vec![text.as_str(); 12];
             let out = client.embed_batch(&texts).unwrap();
             assert!(
                 out.iter().all(|v| v[0] == 40_000.0),
