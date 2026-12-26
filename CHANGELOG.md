@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.67.0] - 2026-12-26
+
 ### Added
 
 - Python scripts without a file extension, such as `bin/tool` with `#!/usr/bin/env python3`, are indexed. `codesage status`, drift checks and the watcher follow when the shebang line is added or removed.
@@ -1899,5 +1901,7 @@ Initial public release.
 
 [0.65.8]: https://github.com/iliaal/codesage/releases/tag/v0.65.8
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.66.0...HEAD
 [0.66.0]: https://github.com/iliaal/codesage/releases/tag/v0.66.0
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.67.0...HEAD
+[0.67.0]: https://github.com/iliaal/codesage/releases/tag/v0.67.0
