@@ -8,6 +8,7 @@
 ### Fixed
 
 - Model downloads work behind an HTTP proxy on a machine that cannot resolve outside names. CodeSage resolved the host itself and asked the proxy to connect to an IP address.
+- `codesage from-trace` reads Python exception groups, such as those of `asyncio.TaskGroup`: one stack per traceback, sub-exceptions before their group. It skipped their frames, and reported none when the trace held no other.
 
 ## [0.65.8] - 2026-12-25
 

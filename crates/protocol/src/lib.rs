@@ -2955,7 +2955,8 @@ pub struct TraceFrame {
     /// deepest `Caused by:` is stack 0, the primary exception last among the
     /// causes, and `Suppressed:` blocks (siblings, not causes) after all of
     /// them. Python: the first traceback printed (the one `During handling …`
-    /// / `The above exception was the direct cause …` refers back to). ASan:
+    /// / `The above exception was the direct cause …` refers back to); an
+    /// exception group's own traceback follows its sub-exceptions'. ASan:
     /// the access stack, then `freed by`, then `previously allocated by`. Go:
     /// the `[running]` goroutine, then the rest as printed. Rust: one stack
     /// per `thread '…' panicked at` header. PHP `Next` chains: as printed.
