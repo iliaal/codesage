@@ -121,7 +121,7 @@ pub fn reap_orphan_lock(root: &Path) -> Result<Option<HookLockState>> {
             .and_then(|m| SystemTime::now().duration_since(m).ok())
             .is_some_and(|age| age.as_secs() >= STALE_LOCK_SECS)
     {
-        let _ = std::fs::remove_dir(&mutex);
+        let _ = std::fs::remove_dir_all(&mutex);
     }
     match std::fs::create_dir(&mutex) {
         Ok(()) => {}

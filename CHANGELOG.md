@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### Fixed
+
+- `codesage from-trace` reads Python `faulthandler` dumps, as printed on a crash or by pytest's `faulthandler_timeout`: innermost frame first, one stack per thread, `Current thread` ahead of the other threads. It listed them outermost first, as one stack, without function names.
+- `codesage from-trace` starts a new stack at the one `logging` prints for `stack_info=True` and at each asyncio `Task.print_stack()`. It joined them to the traceback or stack before them.
+- `codesage from-trace` reads gdb's `py-bt` innermost frame first. It reversed the frames.
+
+## [0.66.0] - 2026-12-26
+
 ### Changed
 
 - Model downloads use the system's `curl`, 7.68 or newer, and the first download of a model needs it. Without it, the error prints the `hf download` command that fills the cache. Cached models need no `curl`.
@@ -11,12 +19,10 @@
 - `find-references` and impact analysis include awaited TypeScript calls with type arguments, such as `await svc.verify<string>("x")`. In one frontend project 243 of 231,682 calls were missing. The next `codesage index` reparses every file once.
 - Rust test detection and MCP service mapping read `test` in `cfg(all(...))` as a predicate, not as text inside a string literal, and find test gates that a comment or a literal parenthesis hid.
 - Git hooks index a commit or branch switch that happens while an earlier hook run is still indexing. They skipped it, and the index stayed behind until the next hook: after 9 of 60 bursts of two to five quick commits, now after none of 200. Rerun `codesage install-hooks` in each project to update its hooks.
+- Two git hooks that start at the same moment no longer index at the same time on Ubuntu 25.10 and later, whose `mkdir` can report success to both.
 - Git hooks started by Husky update the git history also when the index pass fails.
 - Model downloads work behind an HTTP proxy on a machine that cannot resolve outside names. CodeSage resolved the host itself and asked the proxy to connect to an IP address.
 - `codesage from-trace` reads Python exception groups, such as those of `asyncio.TaskGroup`: one stack per traceback, sub-exceptions before their group. It skipped their frames, and reported none when the trace held no other.
-- `codesage from-trace` reads Python `faulthandler` dumps, as printed on a crash or by pytest's `faulthandler_timeout`: innermost frame first, one stack per thread, `Current thread` ahead of the other threads. It listed them outermost first, as one stack, without function names.
-- `codesage from-trace` starts a new stack at the one `logging` prints for `stack_info=True` and at each asyncio `Task.print_stack()`. It joined them to the traceback or stack before them.
-- `codesage from-trace` reads gdb's `py-bt` innermost frame first. It reversed the frames.
 
 ### Security
 
@@ -1885,5 +1891,7 @@ Initial public release.
 
 [0.65.7]: https://github.com/iliaal/codesage/releases/tag/v0.65.7
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.8...HEAD
 [0.65.8]: https://github.com/iliaal/codesage/releases/tag/v0.65.8
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.66.0...HEAD
+[0.66.0]: https://github.com/iliaal/codesage/releases/tag/v0.66.0
