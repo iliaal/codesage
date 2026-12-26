@@ -348,6 +348,77 @@ fn javascript_reexport_inheritance_and_instantiation() {
 }
 
 #[test]
+fn typescript_awaited_generic_calls_name_the_callee_once() {
+    let src = r#"import * as svc from "./svc";
+import { convert as fn } from "./convert";
+class Client {
+  async run<T>(x: T) {
+    await svc.verify<string>("x");
+    svc.verify<string>("x");
+    await svc.verify("x");
+    await fn<T>(x);
+    await a.b.c<T>();
+    await this.x<T>();
+    await svc?.verify<T>();
+    await svc.verify?.<T>();
+    await fn?.<T>(x);
+    (await svc).verify<T>();
+    await svc.verify;
+  }
+}"#;
+    let refs = refs_from_source(src, Language::TypeScript);
+    let calls: Vec<_> = refs
+        .iter()
+        .filter(|r| r.kind == ReferenceKind::Call)
+        .map(|r| (r.line, r.col, r.to_name.as_str()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (5, 14, "verify"),
+            (6, 8, "verify"),
+            (7, 14, "verify"),
+            (8, 10, "convert"),
+            (9, 14, "c"),
+            (10, 15, "x"),
+            (11, 15, "verify"),
+            (12, 14, "verify"),
+            (13, 10, "convert"),
+            (14, 16, "verify"),
+        ]
+    );
+    let bindings: Vec<_> = refs
+        .iter()
+        .filter(|r| r.kind == ReferenceKind::ImportBinding && r.to_name == "verify")
+        .map(|r| (r.line, r.col))
+        .collect();
+    assert_eq!(bindings, [(15, 14)]);
+}
+
+#[test]
+fn typescript_await_keeps_tagged_templates_and_constructors_distinct() {
+    let src = "async function run() {
+  await svc.tag`text`;
+  await svc.tag<T>`text`;
+  await new Client<T>();
+  await svc.verify<T>;
+}";
+    let refs = refs_from_source(src, Language::TypeScript);
+    let uses: Vec<_> = refs
+        .iter()
+        .filter(|r| r.kind != ReferenceKind::TypeHint)
+        .map(|r| (r.line, r.kind, r.to_name.as_str()))
+        .collect();
+    assert_eq!(
+        uses,
+        [
+            (2, ReferenceKind::Call, "tag"),
+            (4, ReferenceKind::Instantiation, "Client"),
+        ]
+    );
+}
+
+#[test]
 fn typescript_reexport_inheritance_and_instantiation() {
     let src = "export { a } from \"./m\";\nclass Foo extends Bar {}\nconst x = new Baz();\n";
     let refs = refs_from_source(src, Language::TypeScript);

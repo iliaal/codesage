@@ -2,12 +2,13 @@
 //! specifiers, and renamed JS/TS imports bind their uses to the imported item.
 
 use codesage_graph::{
-    file_import_pairs, full_index, impact_analysis, incremental_index, index_files,
-    list_dependencies, trace_call_path,
+    file_import_pairs, find_references, full_index, impact_analysis, incremental_index,
+    index_files, list_dependencies, trace_call_path,
 };
 use codesage_parser::discover::content_hash;
 use codesage_protocol::{
-    CallPathRequest, FileInfo, ImpactRequest, ImpactTarget, Language, ReferenceKind,
+    CallPathRequest, FileInfo, FindReferencesRequest, ImpactRequest, ImpactTarget, Language,
+    ReferenceKind,
 };
 use codesage_storage::Database;
 use std::path::Path;
@@ -519,6 +520,34 @@ fn a_renamed_import_never_binds_to_a_same_file_declaration_of_its_name() {
     )
     .unwrap();
     assert!(!report.found, "{report:?}");
+}
+
+#[test]
+fn awaited_generic_call_in_tsx_resolves_through_the_namespace_import() {
+    let (_dir, db) = index_tree(&[
+        ("svc.ts", "export function verify<T>(x: T) { return x; }"),
+        ("other.ts", "export function verify() {}"),
+        (
+            "view.tsx",
+            r#"import * as svc from "./svc";
+export async function check() {
+  return <span>{await svc.verify<string>("x")}</span>;
+}"#,
+        ),
+    ]);
+    let rows = find_references(
+        &db,
+        &FindReferencesRequest {
+            symbol_name: "verify".into(),
+            kind: None,
+        },
+    )
+    .unwrap()
+    .results;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, ReferenceKind::Call);
+    assert_eq!(rows[0].from_symbol.as_deref(), Some("check"));
+    assert_eq!(rows[0].to.as_deref(), Some("sym:svc.ts#verify"));
 }
 
 #[test]

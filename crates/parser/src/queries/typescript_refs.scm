@@ -9,11 +9,20 @@
   arguments: (arguments (string) @ref)
   (#eq? @_fn "require"))
 
+; With type arguments, `await` can wrap the callee instead of the call.
 ; Pattern 2: function call (simple identifier)
-(call_expression function: (identifier) @ref)
+(call_expression
+  function: [
+    (identifier) @ref
+    (await_expression (identifier) @ref)
+  ])
 
 ; Pattern 3: function call (member expression like obj.method())
-(call_expression function: (member_expression property: (property_identifier) @ref))
+(call_expression
+  function: [
+    (member_expression property: (property_identifier) @ref)
+    (await_expression (member_expression property: (property_identifier) @ref))
+  ])
 
 ; Pattern 4: re-export (export { x } from "./mod" / export * from "./mod")
 (export_statement source: (string) @ref)

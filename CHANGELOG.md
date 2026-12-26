@@ -4,15 +4,20 @@
 
 - Model downloads use the system's `curl`, 7.68 or newer, and the first download of a model needs it. Without it, the error prints the `hf download` command that fills the cache. Cached models need no `curl`.
 - Model downloads trust the system's CA certificates instead of a built-in list, work through SOCKS and HTTPS proxies, and no longer refuse redirects to private network addresses. An `http://` endpoint ignores uppercase `HTTP_PROXY`, as curl does.
+- A model outside the built-in list is not downloaded from a server that reports neither size nor digest for its files.
 
 ### Fixed
 
-- Rust parser and MCP service mapping treat `test` in `cfg(all(...))` as a predicate, not text inside a string literal; comments and literal parentheses no longer hide real test gates. The next `codesage index` reparses files and refreshes feature mapping.
-- Git hooks index a commit that is made while an earlier hook run is still indexing. They skipped it, and the index stayed behind until the next hook. It was behind after 9 of 60 bursts of two to five quick commits; now after none of 200. The same holds after switching to another branch and back during a run. Rerun `codesage install-hooks` in each project to update its hooks.
-- Git hooks do not write their stamps or log through a symlink that a branch checked out during the run puts at `.codesage` or one of their files. They checked for links only when they started.
-- Git hooks that Husky starts run the history pass also when the index pass fails.
+- `find-references` and impact analysis include awaited TypeScript calls with type arguments, such as `await svc.verify<string>("x")`. In one frontend project 243 of 231,682 calls were missing. The next `codesage index` reparses every file once.
+- Rust test detection and MCP service mapping read `test` in `cfg(all(...))` as a predicate, not as text inside a string literal, and find test gates that a comment or a literal parenthesis hid.
+- Git hooks index a commit or branch switch that happens while an earlier hook run is still indexing. They skipped it, and the index stayed behind until the next hook: after 9 of 60 bursts of two to five quick commits, now after none of 200. Rerun `codesage install-hooks` in each project to update its hooks.
+- Git hooks started by Husky update the git history also when the index pass fails.
 - Model downloads work behind an HTTP proxy on a machine that cannot resolve outside names. CodeSage resolved the host itself and asked the proxy to connect to an IP address.
 - `codesage from-trace` reads Python exception groups, such as those of `asyncio.TaskGroup`: one stack per traceback, sub-exceptions before their group. It skipped their frames, and reported none when the trace held no other.
+
+### Security
+
+- Git hooks no longer write through a symlink that a branch checked out during a hook run puts at `.codesage` or a file in it. They checked for links only at the start.
 
 ## [0.65.8] - 2026-12-25
 

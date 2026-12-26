@@ -578,17 +578,26 @@ fn js_ts_receiver_gated_pattern(language: Language, pattern: usize) -> bool {
 /// must not emit a second row for it. The inner receiver of a chained call
 /// (`axios.CancelToken` in `axios.CancelToken.source()`) is not a callee and
 /// stays.
-fn member_is_callee(property: &Node) -> bool {
+fn member_is_callee(property: &Node, language: Language) -> bool {
     let Some(member) = property.parent() else {
         return false;
     };
-    let Some(call) = member.parent() else {
+    let Some(parent) = member.parent() else {
         return false;
+    };
+    let (callee, call) = if language == Language::TypeScript && parent.kind() == "await_expression"
+    {
+        let Some(call) = parent.parent() else {
+            return false;
+        };
+        (parent, call)
+    } else {
+        (member, parent)
     };
     call.kind() == "call_expression"
         && call
             .child_by_field_name("function")
-            .is_some_and(|f| f.id() == member.id())
+            .is_some_and(|f| f.id() == callee.id())
 }
 
 /// Node kinds whose body defers an import directive to call time. Only
@@ -1757,7 +1766,7 @@ fn tree_references(
 
         // Pattern 16 (JS and TS): a member expression in callee position is
         // already pattern 3's `Call` row.
-        if imports_js_ts && p.pattern == 16 && member_is_callee(&p.node) {
+        if imports_js_ts && p.pattern == 16 && member_is_callee(&p.node, language) {
             continue;
         }
 
