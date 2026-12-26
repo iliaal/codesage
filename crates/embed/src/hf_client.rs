@@ -1394,11 +1394,12 @@ mod tests {
         let err = get(500).expect_err("curl never answers");
         assert!(err.chain().any(|c| c.is::<HfTimeoutError>()), "{err:#}");
         let pid = std::fs::read_to_string(pid).unwrap();
-        #[cfg(target_os = "linux")]
-        assert!(
-            !Path::new("/proc").join(pid.trim()).exists(),
-            "curl must be killed and waited for"
-        );
+        let alive = Command::new("sh")
+            .args(["-c", "kill -0 \"$0\"", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!alive.success(), "curl must be killed and waited for");
         assert!(unlocked(&blobs.join(format!("{digest}.lock"))));
     }
 
