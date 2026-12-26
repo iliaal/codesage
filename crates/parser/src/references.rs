@@ -1,7 +1,7 @@
 use std::sync::LazyLock;
 
 use anyhow::Result;
-use codesage_protocol::python::PythonBindings;
+use codesage_protocol::python::{PythonBindingTarget, PythonBindings, PythonReferenceBinding};
 use codesage_protocol::{Language, Reference, ReferenceKind};
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Node, Query, QueryCursor, Tree};
@@ -865,8 +865,8 @@ pub fn extract_references_and_bindings(
     file_path: &str,
 ) -> Result<(Vec<Reference>, PythonBindings)> {
     let dead = crate::preproc::DeadRegions::scan(tree.root_node(), source, language);
-    let mut refs = tree_references(tree, source, language, file_path, &dead)?;
     let mut bindings = PythonBindings::default();
+    let mut refs = tree_references(tree, source, language, file_path, &dead, &mut bindings)?;
     if language == Language::Go {
         let (uses, found) = crate::go_uses::go_uses(tree, source, file_path)?;
         refs.extend(uses);
@@ -897,7 +897,14 @@ pub fn extract_references_and_bindings(
     {
         let tree = crate::parse::parse_file(&conditions, language)?;
         let dead = crate::preproc::DeadRegions::scan(tree.root_node(), source, language);
-        let extra = tree_references(&tree, source, language, file_path, &dead)?;
+        let extra = tree_references(
+            &tree,
+            source,
+            language,
+            file_path,
+            &dead,
+            &mut PythonBindings::default(),
+        )?;
         let before = refs.len();
         let existing: std::collections::HashSet<(u32, u32, ReferenceKind, String)> = refs
             .iter()
@@ -1556,6 +1563,7 @@ fn rust_macro_argument_refs(
                 Language::Rust,
                 file_path,
                 &crate::preproc::DeadRegions::default(),
+                &mut PythonBindings::default(),
             )?;
             rust_macro_argument_refs(
                 fragment.tree.root_node(),
@@ -1586,6 +1594,28 @@ fn tree_references(
     language: Language,
     file_path: &str,
     dead: &crate::preproc::DeadRegions,
+    bindings: &mut PythonBindings,
+) -> Result<Vec<Reference>> {
+    let mut js_private_classes = JsPrivateClassCache::default();
+    tree_references_with_private_cache(
+        tree,
+        source,
+        language,
+        file_path,
+        dead,
+        bindings,
+        &mut js_private_classes,
+    )
+}
+
+fn tree_references_with_private_cache(
+    tree: &Tree,
+    source: &[u8],
+    language: Language,
+    file_path: &str,
+    dead: &crate::preproc::DeadRegions,
+    bindings: &mut PythonBindings,
+    js_private_classes: &mut JsPrivateClassCache,
 ) -> Result<Vec<Reference>> {
     codesage_protocol::work::checkpoint()?;
     let kind_map = ref_kind_map_for(language);
@@ -1798,6 +1828,7 @@ fn tree_references(
 
         // Grouped-import leaves are captured bare; prepend the enclosing base
         // path so the stored name resolves the same way a flat import does.
+        let mut private_binding: Option<(String, u32)> = None;
         let to_name = match language {
             Language::Go
                 if kind == ReferenceKind::Call && ref_node.kind() == "selector_expression" =>
@@ -1860,6 +1891,23 @@ fn tree_references(
                     stripped.to_string()
                 }
             }
+            Language::JavaScript | Language::TypeScript
+                if kind == ReferenceKind::Call
+                    && ref_node.kind() == "private_property_identifier" =>
+            {
+                match js_private_classes.target(ref_node, stripped, source) {
+                    Some((Some(class_name), line)) => {
+                        let target_name = format!("{class_name}.{stripped}");
+                        private_binding = Some((target_name.clone(), line));
+                        target_name
+                    }
+                    Some((None, line)) => {
+                        private_binding = Some((stripped.to_string(), line));
+                        stripped.to_string()
+                    }
+                    None => stripped.to_string(),
+                }
+            }
             // A use of a renamed import (`import { x as y }`, `const { x: y }
             // = require(..)`) names the imported item, so `y()` binds as `x()`.
             Language::JavaScript | Language::TypeScript
@@ -1880,6 +1928,19 @@ fn tree_references(
         };
 
         let (row, col) = columns.node_start(&ref_node);
+        if let Some((target_name, definition_line)) = private_binding {
+            bindings.references.push(PythonReferenceBinding {
+                to_name: target_name.clone(),
+                kind,
+                line: row + 1,
+                col,
+                target: PythonBindingTarget {
+                    name: target_name,
+                    definition_line: Some(definition_line),
+                    ..Default::default()
+                },
+            });
+        }
         let directive = matches!(
             kind,
             ReferenceKind::Import | ReferenceKind::ImportBinding | ReferenceKind::Include
@@ -2002,6 +2063,100 @@ fn rust_path_assignment(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
         pending.extend(node.named_children(&mut cursor));
     }
     false
+}
+
+#[derive(Default)]
+struct JsPrivateClassCache {
+    classes: std::collections::HashMap<
+        usize,
+        (
+            Option<String>,
+            std::collections::HashMap<String, Option<u32>>,
+        ),
+    >,
+    #[cfg(test)]
+    member_visits: usize,
+}
+
+impl JsPrivateClassCache {
+    /// Resolve a JS/TS private identifier call (`#name`) to the nearest
+    /// lexically enclosing class body that declares `#name` as a callable
+    /// method. A private field or write-only setter of the same name shadows
+    /// outer declarations and leaves the call unbound. Each class body is
+    /// scanned at most once per file.
+    fn target(
+        &mut self,
+        node: Node<'_>,
+        name: &str,
+        source: &[u8],
+    ) -> Option<(Option<String>, u32)> {
+        let mut current = node.parent();
+        while let Some(ancestor) = current {
+            if matches!(
+                ancestor.kind(),
+                "class_declaration" | "abstract_class_declaration" | "class"
+            ) && let Some(body) = ancestor.child_by_field_name("body")
+                && body.start_byte() <= node.start_byte()
+                && node.end_byte() <= body.end_byte()
+            {
+                let class_id = ancestor.id();
+                if !self.classes.contains_key(&class_id) {
+                    let class_name = ancestor
+                        .child_by_field_name("name")
+                        .and_then(|n| n.utf8_text(source).ok())
+                        .map(str::to_string);
+                    let mut members: std::collections::HashMap<String, Option<u32>> =
+                        std::collections::HashMap::new();
+                    let mut cursor = body.walk();
+                    for member in body.named_children(&mut cursor) {
+                        #[cfg(test)]
+                        {
+                            self.member_visits += 1;
+                        }
+                        match member.kind() {
+                            "method_definition" => {
+                                if let Some(m_name) = member.child_by_field_name("name")
+                                    && m_name.kind() == "private_property_identifier"
+                                {
+                                    let member_name =
+                                        crate::parse::node_text_lossy(&m_name, source);
+                                    let mut tokens = member.walk();
+                                    let is_setter = member.children(&mut tokens).any(|child| {
+                                        !child.is_named()
+                                            && child.kind() == "set"
+                                            && child.end_byte() <= m_name.start_byte()
+                                    });
+                                    let entry = members.entry(member_name).or_insert(None);
+                                    if !is_setter && entry.is_none() {
+                                        *entry = Some(member.start_position().row as u32 + 1);
+                                    }
+                                }
+                            }
+                            "field_definition" | "public_field_definition" => {
+                                let f_name = member
+                                    .child_by_field_name("property")
+                                    .or_else(|| member.child_by_field_name("name"));
+                                if let Some(n) = f_name
+                                    && n.kind() == "private_property_identifier"
+                                {
+                                    let member_name = crate::parse::node_text_lossy(&n, source);
+                                    members.entry(member_name).or_insert(None);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.classes.insert(class_id, (class_name, members));
+                }
+                let (class_name, members) = &self.classes[&class_id];
+                if let Some(&callable_line) = members.get(name) {
+                    return callable_line.map(|line| (class_name.clone(), line));
+                }
+            }
+            current = ancestor.parent();
+        }
+        None
+    }
 }
 
 /// Strip matching quotes, preserving partial one-byte captures from malformed input.
@@ -2951,5 +3106,35 @@ function later() { (function* () { require('./nested'); })().next(); }
         let refs = refs_from_source(src, Language::TypeScript);
         assert_eq!(rows(&refs, "data", ReferenceKind::ImportBinding), 0);
         assert_eq!(rows(&refs, "Header", ReferenceKind::ImportBinding), 0);
+    }
+
+    #[test]
+    fn js_private_method_extraction_scans_each_class_body_once() {
+        let mut src = String::from("class Big {\n  #send() {}\n");
+        for i in 0..64 {
+            src.push_str(&format!("  m{i}() {{ this.#send(); }}\n"));
+        }
+        src.push_str("}\n");
+        let bytes = src.as_bytes();
+        let tree = crate::parse::parse_file(bytes, Language::JavaScript).unwrap();
+        let dead = crate::preproc::DeadRegions::scan(tree.root_node(), bytes, Language::JavaScript);
+        let mut bindings = super::PythonBindings::default();
+        let mut cache = super::JsPrivateClassCache::default();
+        let refs = super::tree_references_with_private_cache(
+            &tree,
+            bytes,
+            Language::JavaScript,
+            "big.js",
+            &dead,
+            &mut bindings,
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(rows(&refs, "Big.#send", ReferenceKind::Call), 64);
+        assert_eq!(bindings.references.len(), 64);
+        assert_eq!(
+            cache.member_visits, 65,
+            "class members must be scanned once per file, not once per private call"
+        );
     }
 }

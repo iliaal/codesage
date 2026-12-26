@@ -10,8 +10,8 @@
 ; Pattern 2: function call (simple identifier)
 (call_expression function: (identifier) @ref)
 
-; Pattern 3: function call (member expression like obj.method())
-(call_expression function: (member_expression property: (property_identifier) @ref))
+; Pattern 3: function call (member expression like obj.method() or obj.#method())
+(call_expression function: (member_expression property: [(property_identifier) (private_property_identifier)] @ref))
 
 ; Pattern 4: re-export (export { x } from "./mod" / export * from "./mod")
 (export_statement source: (string) @ref)

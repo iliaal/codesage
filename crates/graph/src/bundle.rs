@@ -1711,6 +1711,95 @@ pub(crate) fn reference_kind_admits(
     }
 }
 
+/// True for a JS/TS private method spelling (`#save` or `Class.#save`).
+pub(crate) fn is_js_private_name(name: &str) -> bool {
+    name.starts_with('#') || name.contains(".#")
+}
+
+/// True for a call row whose spelling names a JS/TS private method.
+pub(crate) fn is_js_private_reference(row: &codesage_protocol::Reference) -> bool {
+    row.kind == ReferenceKind::Call
+        && is_js_private_name(&row.to_name)
+        && matches!(
+            codesage_parser::detect::detect_language(std::path::Path::new(&row.from_file)),
+            Some(Language::JavaScript | Language::TypeScript)
+        )
+}
+
+#[derive(Default)]
+pub(crate) struct JsPrivateMethodCache {
+    files: HashMap<String, JsPrivateFileMethods>,
+    #[cfg(test)]
+    file_loads: usize,
+}
+
+struct JsPrivateFileMethods {
+    interpretation_matches: bool,
+    by_name_and_line: HashMap<(String, u32), Vec<Symbol>>,
+    by_name: HashMap<String, Vec<Symbol>>,
+}
+
+impl JsPrivateMethodCache {
+    /// Resolve a JS/TS private method call strictly to the lexically enclosing
+    /// class's private method in the same file. Under the current
+    /// interpretation, an absent per-callsite binding means the call targets a
+    /// private field or has no enclosing declaration and stays unbound. When
+    /// multiple private methods share the matched name and declaration line,
+    /// the call stays unresolved rather than binding to both.
+    pub(crate) fn resolve(
+        &mut self,
+        db: &Database,
+        row: &codesage_protocol::Reference,
+    ) -> Result<Vec<Symbol>> {
+        let target = db.python_reference_binding(row)?;
+        if !self.files.contains_key(&row.from_file) {
+            let interpretation_matches = db.file_interpretation_matches(
+                &row.from_file,
+                crate::index::STRUCTURAL_INTERPRETATION,
+            )?;
+            let mut by_name_and_line: HashMap<(String, u32), Vec<Symbol>> = HashMap::new();
+            let mut by_name: HashMap<String, Vec<Symbol>> = HashMap::new();
+            for sym in db.symbols_for_file(&row.from_file)? {
+                if sym.kind == SymbolKind::Method && sym.name.starts_with('#') {
+                    by_name_and_line
+                        .entry((sym.qualified_name.clone(), sym.line_start))
+                        .or_default()
+                        .push(sym.clone());
+                    by_name
+                        .entry(sym.qualified_name.clone())
+                        .or_default()
+                        .push(sym);
+                }
+            }
+            #[cfg(test)]
+            {
+                self.file_loads += 1;
+            }
+            self.files.insert(
+                row.from_file.clone(),
+                JsPrivateFileMethods {
+                    interpretation_matches,
+                    by_name_and_line,
+                    by_name,
+                },
+            );
+        }
+        let file = &self.files[&row.from_file];
+        let matched = match target {
+            None if file.interpretation_matches => return Ok(Vec::new()),
+            None => file.by_name.get(&row.to_name),
+            Some(target) => match target.definition_line {
+                Some(line) => file.by_name_and_line.get(&(target.name, line)),
+                None => file.by_name.get(&target.name),
+            },
+        };
+        Ok(match matched.map(Vec::as_slice) {
+            Some([only]) => vec![only.clone()],
+            _ => Vec::new(),
+        })
+    }
+}
+
 pub(crate) fn reference_definition_admits(
     db: &Database,
     caller_file: &str,
@@ -1720,6 +1809,9 @@ pub(crate) fn reference_definition_admits(
 ) -> Result<bool> {
     if !reference_kind_admits(caller_file, kind, symbol) {
         return Ok(false);
+    }
+    if symbol.name.starts_with('#') {
+        return Ok(symbol.file_path == caller_file && symbol.qualified_name == spelling);
     }
     if symbol.kind == SymbolKind::Method && is_c_definition(db, symbol)? {
         // A C extension macro's qualified display name identifies its body,
@@ -1788,6 +1880,9 @@ pub(crate) fn is_header_static(symbol: &Symbol) -> bool {
 pub(crate) fn visibility_admits(sym: &Symbol, caller_file: &str) -> bool {
     if sym.file_path == caller_file {
         return true;
+    }
+    if sym.name.starts_with('#') {
+        return false;
     }
     match sym.visibility {
         None | Some(Visibility::Public | Visibility::Private | Visibility::Protected) => true,
@@ -4732,6 +4827,36 @@ mod context_export_tests {
         assert!(
             defs.is_empty(),
             "chunk 1..2 must not fall back to reversed (2, 1) or non-overlapping (3, 4): {defs:?}"
+        );
+    }
+
+    #[test]
+    fn js_private_method_cache_loads_file_symbols_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = String::from("class Big {\n  #send() {}\n");
+        for i in 0..50 {
+            src.push_str(&format!("  m{i}() {{ this.#send(); }}\n"));
+        }
+        src.push_str("}\n");
+        std::fs::write(dir.path().join("big.js"), src).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        crate::full_index(dir.path(), &db, &[], false).unwrap();
+
+        let rows = db
+            .find_references("Big.#send", Some(ReferenceKind::Call))
+            .unwrap();
+        assert_eq!(rows.len(), 50);
+
+        let mut cache = JsPrivateMethodCache::default();
+        for row in &rows {
+            let resolved = cache.resolve(&db, row).unwrap();
+            assert_eq!(resolved.len(), 1);
+            assert_eq!(resolved[0].qualified_name, "Big.#send");
+        }
+        assert_eq!(
+            cache.file_loads, 1,
+            "resolving 50 private calls in one file must load its symbols once"
         );
     }
 }

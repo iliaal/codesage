@@ -401,6 +401,9 @@ pub fn extract_symbols(
             Language::C | Language::Cpp => c_visibility(&def_node, source, language, file_path),
             Language::Php => php_visibility(&def_node, source),
             Language::Java => java_visibility(&def_node),
+            Language::JavaScript | Language::TypeScript if name.starts_with('#') => {
+                Some(Visibility::Private)
+            }
             _ => None,
         };
 
@@ -1457,7 +1460,8 @@ fn find_parent_class_name<'a>(node: &Node, source: &'a [u8]) -> Option<&'a str> 
     let mut current = node.parent();
     while let Some(parent) = current {
         match parent.kind() {
-            "class_definition"
+            "class"
+            | "class_definition"
             | "class_declaration"
             | "abstract_class_declaration"
             | "trait_declaration"

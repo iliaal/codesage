@@ -10,7 +10,10 @@ use anyhow::Result;
 use codesage_protocol::{Language, ReferenceKind, Symbol, Visibility};
 use codesage_storage::Database;
 
-use super::{is_header_static, is_php_class_like, language_admits, reference_definition_admits};
+use super::{
+    is_header_static, is_js_private_name, is_php_class_like, language_admits,
+    reference_definition_admits,
+};
 
 /// The import rows of one caller file, sorted.
 #[derive(Debug, Default)]
@@ -172,7 +175,10 @@ impl NamedDefinitions {
         let Some(prepared) = &self.prepared else {
             return Ok(None);
         };
-        if kind == Some(ReferenceKind::FunctionValue) || caller_file.ends_with(".rs") {
+        if kind == Some(ReferenceKind::FunctionValue)
+            || caller_file.ends_with(".rs")
+            || is_js_private_name(spelling)
+        {
             return Ok(None);
         }
         let traits = CallerTraits {
@@ -203,6 +209,7 @@ impl NamedDefinitions {
             admitted.names.add(&symbol.qualified_name);
             admitted.names.add(&symbol.name);
             admitted.visible_everywhere &= !is_header_static(symbol)
+                && !symbol.name.starts_with('#')
                 && matches!(
                     symbol.visibility,
                     None | Some(Visibility::Public | Visibility::Private | Visibility::Protected)

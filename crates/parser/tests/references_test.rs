@@ -941,3 +941,49 @@ fn cpp_if_zero_with_no_endif_masks_nothing() {
     let refs = refs_from_source(src, Language::Cpp);
     assert!(has_ref(&refs, "kept_t", ReferenceKind::Call), "{refs:?}");
 }
+
+#[test]
+fn js_and_ts_private_method_calls_extract_with_enclosing_class() {
+    let js = r#"class Store {
+  #save() {}
+  static #flush() {}
+  save() {}
+  run(other) {
+    this.#save();
+    other.#save();
+    Store.#flush();
+    this.save();
+  }
+}
+"#;
+    let ts = r#"class Store {
+  async #save<T>(): Promise<void> {}
+  static #flush(): void {}
+  save(): void {}
+  async run(other: Store): Promise<void> {
+    await this.#save<string>();
+    other.#save();
+    Store.#flush();
+    this.save();
+  }
+}
+"#;
+    for (lang, src) in [(Language::JavaScript, js), (Language::TypeScript, ts)] {
+        let refs = refs_from_source(src, lang);
+        let calls: Vec<_> = refs
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::Call)
+            .map(|r| (r.line, r.to_name.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (6, "Store.#save"),
+                (7, "Store.#save"),
+                (8, "Store.#flush"),
+                (9, "save"),
+            ],
+            "{lang:?}: {refs:?}"
+        );
+    }
+}

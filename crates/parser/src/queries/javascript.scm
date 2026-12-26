@@ -5,7 +5,7 @@
 (class_declaration name: (identifier) @name) @def
 
 ; Pattern 2: Method definition → Method
-(method_definition name: (property_identifier) @name) @def
+(method_definition name: [(property_identifier) (private_property_identifier)] @name) @def
 
 ; Pattern 3: Exported const/let → Constant
 (export_statement declaration: (lexical_declaration (variable_declarator name: (identifier) @name) @def))

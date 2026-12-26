@@ -140,11 +140,18 @@ fn extract_dotted_identifier_tokens(query: &str) -> Vec<&str> {
             continue;
         }
         let after_dot = i + 1;
-        if after_dot >= bytes.len() || !is_id_start(bytes[after_dot]) {
+        if after_dot >= bytes.len() {
             continue;
         }
-        let second_start = after_dot;
-        i = after_dot;
+        let second_start = if bytes[after_dot] == b'#' {
+            after_dot + 1
+        } else {
+            after_dot
+        };
+        if second_start >= bytes.len() || !is_id_start(bytes[second_start]) {
+            continue;
+        }
+        i = second_start;
         while i < bytes.len() && is_id_body(bytes[i]) {
             i += 1;
         }
@@ -268,7 +275,7 @@ fn extract_qualified_name_groups(query: &str) -> Vec<QualifiedName<'_>> {
         let mut parts = vec![&query[start..end]];
         loop {
             let suffix = &query[end..];
-            let separator_len = if suffix.starts_with("::") {
+            let separator_len = if suffix.starts_with("::") || suffix.starts_with(".#") {
                 2
             } else if suffix.starts_with(['\\', '.']) {
                 1
@@ -283,6 +290,7 @@ fn extract_qualified_name_groups(query: &str) -> Vec<QualifiedName<'_>> {
             let next = &query[next_start..next_end];
             // Keep sentence abbreviations out of the dotted-identifier gate.
             if suffix.starts_with('.')
+                && !suffix.starts_with(".#")
                 && (parts.last().unwrap().chars().count() < 3 || next.chars().count() < 3)
             {
                 break;
@@ -1138,10 +1146,20 @@ fn finish_trace_stage(results: &mut [SearchResult], stage: &str, reason: &str) {
     }
 }
 
+fn trim_query_symbol_token(token: &str) -> &str {
+    let trimmed = token.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
+    let trimmed =
+        trimmed.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '#');
+    match trimmed.strip_prefix('#') {
+        Some(rest) if rest.starts_with(|c: char| c.is_alphabetic() || c == '_') => trimmed,
+        _ => trimmed.trim_start_matches('#'),
+    }
+}
+
 fn extract_known_symbols(db: &Database, query: &str) -> Result<Vec<String>> {
     let mut known = Vec::new();
     for token in query.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
-        let token = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+        let token = trim_query_symbol_token(token);
         if token.len() < 3 || !looks_like_identifier(token) {
             continue;
         }
@@ -1153,6 +1171,13 @@ fn extract_known_symbols(db: &Database, query: &str) -> Result<Vec<String>> {
 }
 
 fn looks_like_identifier(s: &str) -> bool {
+    if let Some(rest) = s.strip_prefix('#') {
+        let Some(first) = rest.chars().next() else {
+            return false;
+        };
+        return (first.is_alphabetic() || first == '_')
+            && rest.chars().all(|c| c.is_alphanumeric() || c == '_');
+    }
     let first = match s.chars().next() {
         Some(c) => c,
         None => return false,
@@ -1363,7 +1388,7 @@ fn symbol_query_re() -> &'static Regex {
     SYMBOL_QUERY_RE.get_or_init(|| {
         // Qualification, underscores, or capitals distinguish symbols from prose.
         Regex::new(
-            r"^(?:[A-Za-z_][A-Za-z0-9_]*(?:(?:::|\\|->|\.)[A-Za-z_][A-Za-z0-9_]*)+|_[A-Za-z0-9_]*|[A-Za-z][A-Za-z0-9]*[A-Z_][A-Za-z0-9_]*|[A-Z][A-Za-z0-9]*)$",
+            r"^(?:[A-Za-z_][A-Za-z0-9_]*(?:(?:::|\\|->)[A-Za-z_][A-Za-z0-9_]*|\.#?[A-Za-z_][A-Za-z0-9_]*)+|#[A-Za-z_][A-Za-z0-9_]*|_[A-Za-z0-9_]*|[A-Za-z][A-Za-z0-9]*[A-Z_][A-Za-z0-9_]*|[A-Z][A-Za-z0-9]*)$",
         )
         .expect("symbol query regex compile")
     })
@@ -2442,30 +2467,44 @@ fn is_mention_segment(s: &str) -> bool {
         && chars.all(|c| c.is_alphanumeric() || c == '_')
 }
 
+fn is_mention_member(s: &str, allow_private: bool) -> bool {
+    if allow_private && let Some(rest) = s.strip_prefix('#') {
+        let mut chars = rest.chars();
+        return chars
+            .next()
+            .is_some_and(|first| first.is_alphabetic() || first == '_')
+            && chars.all(|c| c.is_alphanumeric() || c == '_');
+    }
+    is_mention_segment(s)
+}
+
 fn symbol_mention(token: &str) -> Option<QueryMention> {
-    let (owner, member, stem_fallback) = if let Some((o, m)) = token.rsplit_once("::") {
-        (o, m, true)
-    } else if let Some((o, m)) = token.rsplit_once('\\') {
-        (o, m, true)
-    } else {
-        let (o, m) = token.rsplit_once('.')?;
-        // `Cargo.toml`, `README.md`: a file, not a member access.
-        if MENTION_NON_CODE_EXTENSIONS.contains(&m) {
-            return None;
-        }
-        let ambiguous_with_extension = m.chars().count() <= MENTION_DOTTED_MEMBER_AMBIGUOUS_LEN
-            && m.chars().all(|c| c.is_ascii_lowercase());
-        if ambiguous_with_extension {
-            return None;
-        }
-        (o, m, false)
-    };
+    let (owner, member, stem_fallback, allow_private) =
+        if let Some((o, m)) = token.rsplit_once("::") {
+            (o, m, true, false)
+        } else if let Some((o, m)) = token.rsplit_once('\\') {
+            (o, m, true, false)
+        } else {
+            let (o, m) = token.rsplit_once('.')?;
+            // `Cargo.toml`, `README.md`: a file, not a member access.
+            if MENTION_NON_CODE_EXTENSIONS.contains(&m) {
+                return None;
+            }
+            let ambiguous_with_extension = m.chars().count() <= MENTION_DOTTED_MEMBER_AMBIGUOUS_LEN
+                && m.chars().all(|c| c.is_ascii_lowercase());
+            if ambiguous_with_extension {
+                return None;
+            }
+            (o, m, false, true)
+        };
     // A deeper scope (`a::b::Type::method`) keeps only the innermost owner.
     let owner = owner.rsplit(['.', ':', '\\']).next().unwrap_or(owner);
-    (is_mention_segment(owner) && is_mention_segment(member)).then(|| QueryMention::Symbol {
-        owner: owner.to_string(),
-        member: member.to_string(),
-        stem_fallback,
+    (is_mention_segment(owner) && is_mention_member(member, allow_private)).then(|| {
+        QueryMention::Symbol {
+            owner: owner.to_string(),
+            member: member.to_string(),
+            stem_fallback,
+        }
     })
 }
 

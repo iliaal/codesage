@@ -153,6 +153,7 @@ pub(crate) struct WalkCache {
     last_reference_candidates: Option<((String, String, ReferenceKind), Vec<Symbol>)>,
     symbols_named: SymbolsNamed,
     caller_symbols: CallerSymbols,
+    js_private: crate::bundle::JsPrivateMethodCache,
     #[cfg(test)]
     hits: usize,
     /// Reference rows the walk's level loop examined.
@@ -474,6 +475,13 @@ impl WalkCache {
         row: &Reference,
         target: Option<&DefinitionKey>,
     ) -> Result<Vec<Symbol>> {
+        if crate::bundle::is_js_private_reference(row) {
+            let mut resolved = self.js_private.resolve(db, row)?;
+            if let Some(target) = target {
+                resolved.retain(|candidate| symbol_identity_key(candidate) == *target);
+            }
+            return Ok(resolved);
+        }
         if row.from_file.ends_with(".rs")
             && let Some(mut resolved) = self.rust_modules(db)?.declared_targets(db, row)?
         {
@@ -1900,6 +1908,7 @@ fn resolve_references_to_symbol(
 pub(crate) fn needs_reference_resolution(row: &Reference) -> bool {
     codesage_protocol::python::is_python_path(&row.from_file)
         || crate::go_modules::scoped_reference(row)
+        || crate::bundle::is_js_private_reference(row)
         || matches!(
             row.kind,
             ReferenceKind::Instantiation | ReferenceKind::FunctionValue | ReferenceKind::ValueUse

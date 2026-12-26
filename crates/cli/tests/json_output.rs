@@ -200,3 +200,87 @@ fn features_list_searches_the_text_of_one_tag() {
         }
     }
 }
+
+#[test]
+fn cli_find_symbol_and_find_references_accept_private_method_names_and_handles() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/store.ts"),
+        "class Alpha {\n  #save() {}\n  run() { this.#save(); }\n}\n\
+         class Beta {\n  #save() {}\n  run() { this.#save(); }\n}\n",
+    )
+    .unwrap();
+    init_project(root);
+
+    let run = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_codesage"))
+            .current_dir(root)
+            .env("CODESAGE_WATCH", "0")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{args:?} emitted invalid JSON ({e}): {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    };
+    let idx = Command::new(env!("CARGO_BIN_EXE_codesage"))
+        .current_dir(root)
+        .env("CODESAGE_WATCH", "0")
+        .args(["index", "--no-semantic"])
+        .output()
+        .unwrap();
+    assert!(
+        idx.status.success(),
+        "index failed: {}",
+        String::from_utf8_lossy(&idx.stderr)
+    );
+
+    let alpha_handle = "sym:src/store.ts#Alpha.%23save";
+    let beta_handle = "sym:src/store.ts#Beta.%23save";
+
+    let by_bare = run(&["find-symbol", "#save", "--json"]);
+    assert_eq!(by_bare["results"].as_array().unwrap().len(), 2, "{by_bare}");
+
+    for target in ["Alpha.#save", alpha_handle] {
+        let sym = run(&["find-symbol", target, "--json"]);
+        let rows = sym["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{target}: {sym}");
+        assert_eq!(rows[0]["name"], "#save");
+        assert_eq!(rows[0]["qualified_name"], "Alpha.#save");
+        assert_eq!(rows[0]["handle"], alpha_handle);
+    }
+
+    let bare_refs = run(&["find-references", "#save", "--json"]);
+    let bare_rows = bare_refs["results"].as_array().unwrap();
+    assert_eq!(bare_rows.len(), 2, "{bare_refs}");
+    assert!(
+        bare_rows
+            .iter()
+            .any(|r| r["from_symbol"] == "Alpha.run" && r["to"] == alpha_handle),
+        "{bare_refs}"
+    );
+    assert!(
+        bare_rows
+            .iter()
+            .any(|r| r["from_symbol"] == "Beta.run" && r["to"] == beta_handle),
+        "{bare_refs}"
+    );
+
+    for target in ["Alpha.#save", alpha_handle] {
+        let refs = run(&["find-references", target, "--json"]);
+        let rows = refs["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{target}: {refs}");
+        assert_eq!(rows[0]["from_symbol"], "Alpha.run");
+        assert_eq!(rows[0]["to"], alpha_handle);
+    }
+}

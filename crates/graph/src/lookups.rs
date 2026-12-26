@@ -122,6 +122,9 @@ pub fn find_references_with_budget(
         let names = definitions
             .iter()
             .map(|symbol| {
+                if symbol.name.starts_with('#') && !symbol.qualified_name.is_empty() {
+                    return Ok(symbol.qualified_name.as_str());
+                }
                 Ok(crate::bundle::c_abi_function_name(db, symbol)?.unwrap_or(&symbol.name))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -444,6 +447,7 @@ fn attach_handles(
     let mut resolved_pairs = HashSet::new();
     let mut go_calls = crate::go_modules::GoCalls::with_deadline(deadline);
     let mut header_includes = HeaderIncludes::with_deadline(deadline);
+    let mut js_private = crate::bundle::JsPrivateMethodCache::default();
     for (index, row) in rows.iter_mut().enumerate() {
         codesage_protocol::work::checkpoint()?;
         if redirectable.get(index) == Some(&false) {
@@ -477,6 +481,25 @@ fn attach_handles(
             continue;
         }
         if crate::bundle::is_package_import(row.kind, &row.from_file, &row.to_name) {
+            continue;
+        }
+        if crate::bundle::is_js_private_reference(row) {
+            let pair = (row.from_file.clone(), row.to_name.clone());
+            if !resolved_pairs.contains(&pair) && resolved_pairs.len() >= MAX_TO_RESOLUTION_PAIRS {
+                capped = true;
+                continue;
+            }
+            let candidates = js_private.resolve(db, row)?;
+            match candidates.as_slice() {
+                [only] => {
+                    row.to = caches.unique_handle(only)?;
+                    resolved_targets[index] = Some(symbol_identity(only));
+                }
+                _ => {
+                    row.to = None;
+                }
+            }
+            resolved_pairs.insert(pair);
             continue;
         }
         if row.from_file.ends_with(".rs")

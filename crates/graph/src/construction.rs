@@ -129,7 +129,12 @@ impl Constructors {
         db: &Database,
         symbol: &Symbol,
     ) -> Result<Vec<String>> {
-        let mut names = vec![symbol.name.clone()];
+        let name = if symbol.name.starts_with('#') && !symbol.qualified_name.is_empty() {
+            symbol.qualified_name.clone()
+        } else {
+            symbol.name.clone()
+        };
+        let mut names = vec![name];
         if let Some(owner) = self.owner(db, symbol)?
             && owner.name != symbol.name
         {
@@ -297,7 +302,11 @@ pub(crate) fn references_for_symbol_named(
     modules: &mut dyn FnMut() -> Result<Arc<crate::rust_modules::RustModules>>,
     named: &mut NamedReferences,
 ) -> Result<RawReferences> {
-    let name = crate::bundle::c_abi_function_name(db, symbol)?.unwrap_or(&symbol.name);
+    let name = if symbol.name.starts_with('#') && !symbol.qualified_name.is_empty() {
+        symbol.qualified_name.as_str()
+    } else {
+        crate::bundle::c_abi_function_name(db, symbol)?.unwrap_or(&symbol.name)
+    };
     let shared = named.get(db, name)?;
     let mut own = Vec::new();
     if symbol.file_path.ends_with(".rs") && rust_imports_name(&shared, &symbol.name) {

@@ -17,11 +17,11 @@
     (await_expression (identifier) @ref)
   ])
 
-; Pattern 3: function call (member expression like obj.method())
+; Pattern 3: function call (member expression like obj.method() or obj.#method())
 (call_expression
   function: [
-    (member_expression property: (property_identifier) @ref)
-    (await_expression (member_expression property: (property_identifier) @ref))
+    (member_expression property: [(property_identifier) (private_property_identifier)] @ref)
+    (await_expression (member_expression property: [(property_identifier) (private_property_identifier)] @ref))
   ])
 
 ; Pattern 4: re-export (export { x } from "./mod" / export * from "./mod")

@@ -1052,3 +1052,113 @@ fn cpp_if_zero_with_no_endif_keeps_later_symbols() {
     assert!(has_symbol(&syms, "Kept", SymbolKind::Class), "{syms:?}");
     assert!(has_symbol(&syms, "kept", SymbolKind::Function), "{syms:?}");
 }
+
+#[test]
+fn js_and_ts_private_methods_extract_for_all_modifiers_and_skip_arrow_fields() {
+    let js = r#"class Store {
+  #save() {}
+  static #load() {}
+  async #sync() {}
+  *#items() {}
+  async *#stream() {}
+  static async *#all() {}
+  get #value() { return 1; }
+  set #value(v) {}
+  static get #version() { return 1; }
+  static set #version(v) {}
+  save() {}
+  #arrow = () => {};
+  pubArrow = () => {};
+}
+export default class DefaultStore {
+  #save() {}
+}
+class Card {
+  #render() { return <div />; }
+}
+"#;
+    let ts = r#"class Store {
+  #save(): void {}
+  static #load(): void {}
+  async #sync(): Promise<void> {}
+  *#items(): Generator<number> { yield 1; }
+  async *#stream(): AsyncGenerator<number> { yield 1; }
+  static async *#all(): AsyncGenerator<number> { yield 1; }
+  get #value(): number { return 1; }
+  set #value(v: number) {}
+  static get #version(): number { return 1; }
+  static set #version(v: number) {}
+  save(): void {}
+  #arrow = (): number => 1;
+  pubArrow = (): number => 1;
+}
+export default class DefaultStore {
+  #save(): void {}
+}
+class Card {
+  #render() { return <div />; }
+}
+"#;
+    for (lang, src) in [(Language::JavaScript, js), (Language::TypeScript, ts)] {
+        let parsed = codesage_parser::parse::parse_file_tolerant(src.as_bytes(), lang).unwrap();
+        assert!(!parsed.degraded, "{lang:?} fixture had syntax errors");
+        let syms = extract_symbols(&parsed.tree, src.as_bytes(), lang, "store").unwrap();
+
+        for name in [
+            "#save", "#load", "#sync", "#items", "#stream", "#all", "#value", "#version",
+        ] {
+            let expected_qn = format!("Store.{name}");
+            let matched: Vec<_> = syms
+                .iter()
+                .filter(|s| s.qualified_name == expected_qn)
+                .collect();
+            let expected_count = if matches!(name, "#value" | "#version") {
+                2
+            } else {
+                1
+            };
+            assert_eq!(
+                matched.len(),
+                expected_count,
+                "{lang:?} {expected_qn}: {syms:?}"
+            );
+            for sym in matched {
+                assert_eq!(sym.name, name, "{lang:?}: {sym:?}");
+                assert_eq!(sym.kind, SymbolKind::Method, "{lang:?}: {sym:?}");
+                assert_eq!(
+                    sym.visibility,
+                    Some(codesage_protocol::Visibility::Private),
+                    "{lang:?}: {sym:?}"
+                );
+            }
+        }
+        assert!(
+            syms.iter().any(|s| {
+                s.name == "#save"
+                    && s.qualified_name == "DefaultStore.#save"
+                    && s.kind == SymbolKind::Method
+            }),
+            "{lang:?} DefaultStore.#save missing: {syms:?}"
+        );
+        assert!(
+            syms.iter().any(|s| {
+                s.name == "#render"
+                    && s.qualified_name == "Card.#render"
+                    && s.kind == SymbolKind::Method
+            }),
+            "{lang:?} Card.#render missing: {syms:?}"
+        );
+        assert!(
+            syms.iter().any(|s| {
+                s.name == "save" && s.qualified_name == "Store.save" && s.kind == SymbolKind::Method
+            }),
+            "{lang:?} public Store.save control missing: {syms:?}"
+        );
+        for field in ["#arrow", "pubArrow"] {
+            assert!(
+                !syms.iter().any(|s| s.name == field),
+                "{lang:?} field {field} must not be indexed: {syms:?}"
+            );
+        }
+    }
+}
