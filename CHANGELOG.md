@@ -5,6 +5,7 @@
 - Rust anonymous constants (`const _`) no longer appear as named symbols or targets of discard assignments after reindexing; references in their types and initializers remain indexed.
 - `codesage from-trace` keeps gdb and sanitizer frames of C++ `const` methods, templates, lambdas, operators, and anonymous namespaces, and of source paths with spaces. It dropped them, and gave `operator()` the name `operator`.
 - `codesage from-trace` names a gdb or sanitizer frame's function without template arguments or ABI tags: `Cart::add`, not `Cart::add<int>`.
+- `codesage from-trace` reads Python exception groups, such as those of `asyncio.TaskGroup`: one stack per traceback, sub-exceptions before their group. It skipped their frames, and reported none when the trace held no other.
 
 ## [0.65.7] - 2026-12-25
 

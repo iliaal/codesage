@@ -45,9 +45,13 @@ enum Location {
 /// innermost frame of the root cause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StackOrder {
-    /// The first stack printed is the root cause (Python chained tracebacks,
-    /// ASan access → freed → allocated, PHP `Next` exception chains).
+    /// The first stack printed is the root cause (ASan access → freed →
+    /// allocated, PHP `Next` exception chains).
     AsPrinted,
+    /// As printed, but an exception group's own stack comes after those of its
+    /// sub-exceptions: the group is raised where the failures were collected,
+    /// often inside `asyncio.TaskGroup` (Python).
+    GroupsLast,
     /// The last stack printed is the root cause (Java `Caused by:` chains).
     Reversed,
     /// The `[running]` goroutine first, the rest as printed.
@@ -85,7 +89,7 @@ const FORMATS: &[Format] = &[
         extract: extract_python,
         reversed: true,
         separator: Some(&PY_SEP),
-        stack_order: StackOrder::AsPrinted,
+        stack_order: StackOrder::GroupsLast,
         languages: &[Language::Python],
         qualified_names_absolute: false,
     },
@@ -169,11 +173,16 @@ macro_rules! re {
 
 // Optional Windows drive letter ahead of a path, so `C:\src\a.js:1:2` keeps
 // its drive instead of splitting at the first colon.
+//
+// An exception group prints its frames behind a `|` margin.
 re!(
     PY_FRAME,
-    r#"^\s*File "(?P<file>[^"]+)", line (?P<line>\d+)(?:, in (?P<func>\S+))?"#
+    r#"^\s*(?:\|\s*)?File "(?P<file>[^"]+)", line (?P<line>\d+)(?:, in (?P<func>\S+))?"#
 );
-re!(PY_SEP, r"^\s*Traceback \(most recent call last\):");
+re!(
+    PY_SEP,
+    r"^\s*(?:(?:[+|]\s*)?(?:Exception Group )?Traceback \(most recent call last\):|\+-{16}|(?:\|\s*)?(?:During handling of the above exception|The above exception was the direct cause))"
+);
 re!(
     PHP_FRAME,
     r"^\s*#\d+\s+(?P<file>[^\s(]+)\((?P<line>\d+)\): (?P<func>[^(]+)\("
@@ -655,7 +664,8 @@ pub struct ParsedTrace {
 struct Chunk<'a> {
     header: Option<&'a str>,
     /// Leading whitespace of the header line: Java nests a suppressed
-    /// exception's own `Caused by:` under the `Suppressed:` indent.
+    /// exception's own `Caused by:` under the `Suppressed:` indent, Python a
+    /// sub-exception's traceback under its group's.
     indent: usize,
     lines: Vec<&'a str>,
 }
@@ -705,10 +715,30 @@ fn parse_with(f: &Format, lines: &[&str]) -> Parsed {
             }
             (chunk.header, chunk.indent, frames)
         })
-        .filter(|(_, _, frames)| !frames.is_empty())
+        // A frameless Python chunk, a group's `+---- 2 ----` rule or a chain
+        // message, still tells which groups are complete.
+        .filter(|(_, _, frames)| !frames.is_empty() || f.stack_order == StackOrder::GroupsLast)
         .collect();
     let (ordered, root_cause_first): (Vec<Vec<RawFrame>>, bool) = match f.stack_order {
         StackOrder::AsPrinted => (stacks.into_iter().map(|(_, _, s)| s).collect(), false),
+        StackOrder::GroupsLast => {
+            let mut done: Vec<Vec<RawFrame>> = Vec::new();
+            // Groups whose sub-exceptions are still being read, innermost last.
+            let mut open: Vec<(usize, Vec<RawFrame>)> = Vec::new();
+            for (header, indent, frames) in stacks {
+                while let Some((_, group)) = open.pop_if(|(group, _)| *group >= indent) {
+                    done.push(group);
+                }
+                if header.is_some_and(|h| h.contains("Exception Group Traceback")) {
+                    open.push((indent, frames));
+                } else {
+                    done.push(frames);
+                }
+            }
+            done.extend(open.into_iter().rev().map(|(_, group)| group));
+            done.retain(|frames| !frames.is_empty());
+            (done, false)
+        }
         StackOrder::Reversed => {
             // Reverse the primary cause chain. Suppressed exceptions and their
             // nested causes remain last in printed order.
@@ -3044,6 +3074,189 @@ SUMMARY: AddressSanitizer: heap-use-after-free /home/u/proj/src/parse.c:123:12 i
         assert_eq!(frames.len(), 2);
         assert_eq!((frames[0].0, brief(&frames[0].1).0), (0, Some("connect")));
         assert_eq!((frames[1].0, brief(&frames[1].1).0), (1, Some("boot")));
+    }
+
+    #[test]
+    fn python_exception_group_puts_the_failed_tasks_before_the_group() {
+        // Python 3.13, two failing tasks in an `asyncio.TaskGroup`.
+        let trace = r#"  + Exception Group Traceback (most recent call last):
+  |   File "/srv/shop/page.py", line 17, in <module>
+  |     asyncio.run(page())
+  |     ~~~~~~~~~~~^^^^^^^^
+  |   File "/usr/lib/python3.13/asyncio/runners.py", line 196, in run
+  |     return runner.run(main)
+  |            ~~~~~~~~~~^^^^^^
+  |   File "/usr/lib/python3.13/asyncio/runners.py", line 119, in run
+  |     return self._loop.run_until_complete(task)
+  |            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  |   File "/usr/lib/python3.13/asyncio/base_events.py", line 726, in run_until_complete
+  |     return future.result()
+  |            ~~~~~~~~~~~~~^^
+  |   File "/srv/shop/page.py", line 13, in page
+  |     async with asyncio.TaskGroup() as tasks:
+  |                ~~~~~~~~~~~~~~~~~^^
+  |   File "/usr/lib/python3.13/asyncio/taskgroups.py", line 71, in __aexit__
+  |     return await self._aexit(et, exc)
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |   File "/usr/lib/python3.13/asyncio/taskgroups.py", line 173, in _aexit
+  |     raise BaseExceptionGroup(
+  |     ...<2 lines>...
+  |     ) from None
+  | ExceptionGroup: unhandled errors in a TaskGroup (2 sub-exceptions)
+  +-+---------------- 1 ----------------
+    | Traceback (most recent call last):
+    |   File "/srv/shop/page.py", line 8, in load_cart
+    |     return {}[uid]
+    |            ~~^^^^^
+    | KeyError: 7
+    |
+    | The above exception was the direct cause of the following exception:
+    |
+    | Traceback (most recent call last):
+    |   File "/srv/shop/page.py", line 10, in load_cart
+    |     raise RuntimeError("cart") from e
+    | RuntimeError: cart
+    +---------------- 2 ----------------
+    | Traceback (most recent call last):
+    |   File "/srv/shop/page.py", line 4, in load_user
+    |     raise ValueError(uid)
+    | ValueError: 7
+    +------------------------------------
+"#;
+        assert_eq!(frames_of(trace).0, "python");
+        let page = "/srv/shop/page.py";
+        let lib = "/usr/lib/python3.13/asyncio";
+        let taskgroups = format!("{lib}/taskgroups.py");
+        let runners = format!("{lib}/runners.py");
+        assert_eq!(
+            located(trace),
+            [
+                row(0, "load_cart", page, 8),
+                row(1, "load_cart", page, 10),
+                row(2, "load_user", page, 4),
+                row(3, "_aexit", &taskgroups, 173),
+                row(3, "__aexit__", &taskgroups, 71),
+                row(3, "page", page, 13),
+                row(
+                    3,
+                    "run_until_complete",
+                    &format!("{lib}/base_events.py"),
+                    726
+                ),
+                row(3, "run", &runners, 119),
+                row(3, "run", &runners, 196),
+                row(3, "<module>", page, 17),
+            ]
+        );
+
+        let db = Database::open_in_memory().unwrap();
+        let load_cart = sym(
+            "load_cart",
+            "load_cart",
+            SymbolKind::Function,
+            "page.py",
+            6,
+            10,
+        );
+        seed(&db, "page.py", Language::Python, &[load_cart]);
+        let first = &run_limit(&db, trace, Some(1)).frames[0];
+        assert_eq!(first.status, TraceFrameStatus::Resolved);
+        assert_eq!(first.symbol.as_ref().unwrap().name, "load_cart");
+        assert_eq!(
+            first.raw,
+            "    |   File \"/srv/shop/page.py\", line 8, in load_cart"
+        );
+    }
+
+    #[test]
+    fn python_nested_exception_groups_follow_their_own_sub_exceptions() {
+        // Python 3.13, source lines cut. `outer` holds five groups. Those named
+        // `bare` were never raised, so they print no traceback of their own;
+        // the third has a raised group as its cause, the fourth as its context.
+        let trace = r#"  + Exception Group Traceback (most recent call last):
+  |   File "/srv/shop/groups.py", line 20, in <module>
+  | ExceptionGroup: outer (5 sub-exceptions)
+  +-+---------------- 1 ----------------
+    | Exception Group Traceback (most recent call last):
+    |   File "/srv/shop/groups.py", line 9, in group
+    | ExceptionGroup: raised (1 sub-exception)
+    +-+---------------- 1 ----------------
+      | Traceback (most recent call last):
+      |   File "/srv/shop/groups.py", line 3, in error
+      | ValueError: 1
+      +------------------------------------
+    +---------------- 2 ----------------
+    | ExceptionGroup: bare (1 sub-exception)
+    +-+---------------- 1 ----------------
+      | Traceback (most recent call last):
+      |   File "/srv/shop/groups.py", line 3, in error
+      | ValueError: 2
+      +------------------------------------
+    +---------------- 3 ----------------
+    | Exception Group Traceback (most recent call last):
+    |   File "/srv/shop/groups.py", line 9, in group
+    | ExceptionGroup: raised (1 sub-exception)
+    +-+---------------- 1 ----------------
+      | Traceback (most recent call last):
+      |   File "/srv/shop/groups.py", line 3, in error
+      | ValueError: 4
+      +------------------------------------
+    |
+    | The above exception was the direct cause of the following exception:
+    |
+    | ExceptionGroup: bare (1 sub-exception)
+    +-+---------------- 1 ----------------
+      | Traceback (most recent call last):
+      |   File "/srv/shop/groups.py", line 3, in error
+      | ValueError: 3
+      +------------------------------------
+    +---------------- 4 ----------------
+    | Exception Group Traceback (most recent call last):
+    |   File "/srv/shop/groups.py", line 9, in group
+    | ExceptionGroup: raised (1 sub-exception)
+    +-+---------------- 1 ----------------
+      | Traceback (most recent call last):
+      |   File "/srv/shop/groups.py", line 3, in error
+      | ValueError: 6
+      +------------------------------------
+    |
+    | During handling of the above exception, another exception occurred:
+    |
+    | ExceptionGroup: bare (1 sub-exception)
+    +-+---------------- 1 ----------------
+      | Traceback (most recent call last):
+      |   File "/srv/shop/groups.py", line 3, in error
+      | ValueError: 5
+      +------------------------------------
+    +---------------- 5 ----------------
+    | Exception Group Traceback (most recent call last):
+    |   File "/srv/shop/groups.py", line 9, in group
+    | ExceptionGroup: raised (1 sub-exception)
+    +-+---------------- 1 ----------------
+      | Traceback (most recent call last):
+      |   File "/srv/shop/groups.py", line 3, in error
+      | ValueError: 7
+      +------------------------------------
+"#;
+        let at = |function, line| move |stack| row(stack, function, "/srv/shop/groups.py", line);
+        let (error, group, outer) = (at("error", 3), at("group", 9), at("<module>", 20));
+        assert_eq!(
+            located(trace),
+            [
+                error(0),
+                group(1),
+                error(2),
+                error(3),
+                group(4),
+                error(5),
+                error(6),
+                group(7),
+                error(8),
+                error(9),
+                group(10),
+                outer(11),
+            ]
+        );
     }
 
     #[test]
