@@ -8,8 +8,20 @@ use codesage_protocol::python::{
 use codesage_protocol::{Reference, ReferenceKind, Symbol, SymbolKind};
 use codesage_storage::Database;
 
+/// True for `.py`/`.pyi` paths and for indexed extensionless Python scripts.
+/// Known non-Python extensions return false without querying the database.
+pub(crate) fn is_python_file(db: &Database, path: &str) -> Result<bool> {
+    if codesage_protocol::python::is_python_path(path) {
+        return Ok(true);
+    }
+    if !codesage_parser::detect::is_extensionless(std::path::Path::new(path)) {
+        return Ok(false);
+    }
+    db.file_language_matches(path, codesage_protocol::Language::Python)
+}
+
 pub(crate) fn resolve_reference(db: &Database, row: &Reference) -> Result<Option<Vec<Symbol>>> {
-    if !codesage_protocol::python::is_python_path(&row.from_file) {
+    if !is_python_file(db, &row.from_file)? {
         return Ok(None);
     }
     if !db.file_interpretation_matches(&row.from_file, crate::index::STRUCTURAL_INTERPRETATION)? {

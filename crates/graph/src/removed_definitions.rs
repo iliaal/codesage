@@ -473,7 +473,7 @@ fn broken_caller(
     if survivors.is_empty() {
         return Ok(Some(evidenced));
     }
-    if !evidenced || codesage_protocol::python::is_python_path(&row.from_file) {
+    if !evidenced || crate::python_bindings::is_python_file(after.0, &row.from_file)? {
         return Ok(None);
     }
     let imports = imported_files(&mut caches.after_imports, after.0, &row.from_file)?;

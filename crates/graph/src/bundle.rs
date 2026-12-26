@@ -1269,7 +1269,7 @@ pub(crate) fn resolve_callee_definitions_with_lookup(
             return Ok(resolved);
         }
     }
-    if codesage_protocol::python::is_python_path(caller_file) {
+    if crate::python_bindings::is_python_file(db, caller_file)? {
         let mut resolved = Vec::new();
         let mut seen = HashSet::new();
         for row in db.references_in_file_range(caller_file, 1, u32::MAX)? {

@@ -40,6 +40,7 @@ pub(crate) fn resolve_outgoing(
         go,
         go_headers,
     };
+    let entry_is_python = crate::python_bindings::is_python_file(db, &entry.file_path)?;
     for name in raw.imports.iter().chain(&raw.test_imports) {
         let mut exclusively_self = true;
         for is_test in [false, true] {
@@ -50,8 +51,7 @@ pub(crate) fn resolve_outgoing(
                     row.to_name == *name
                         && row.is_test == is_test
                         && (matches!(row.kind, ReferenceKind::Import | ReferenceKind::Include)
-                            || row.kind == ReferenceKind::ImportBinding
-                                && codesage_protocol::python::is_python_path(&entry.file_path))
+                            || row.kind == ReferenceKind::ImportBinding && entry_is_python)
                 })
                 .collect();
             if sites.is_empty() {
@@ -186,7 +186,7 @@ fn resolve_site(
     evidence: &RustImportEvidence,
 ) -> Result<(BTreeSet<String>, bool)> {
     let mut files = BTreeSet::new();
-    if codesage_protocol::python::is_python_path(&row.from_file) {
+    if crate::python_bindings::is_python_file(db, &row.from_file)? {
         files.extend(db.python_import_targets_indexed(
             row,
             indexed.paths,

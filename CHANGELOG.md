@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- Extensionless files with a Python shebang (`#!/usr/bin/python`, `#!/usr/bin/env python3`, `env -S`, `python3.12`) are indexed as Python across discovery, incremental indexing, coverage, `codesage status`, drift checks, and the live watcher (including shebang add, replace, or remove); working-tree overlays cover edits, shebang removal, and deletion of already-indexed scripts only.
+
 ### Fixed
 
 - `codesage from-trace` reads Python `faulthandler` dumps, as printed on a crash or by pytest's `faulthandler_timeout`: innermost frame first, one stack per thread, `Current thread` ahead of the other threads. It listed them outermost first, as one stack, without function names.

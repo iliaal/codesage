@@ -45,6 +45,17 @@ fn parse_one(
         "{} changed after header routing; retry indexing",
         file_info.path
     );
+    if codesage_parser::detect::is_extensionless(Path::new(&file_info.path)) {
+        ensure!(
+            codesage_parser::detect::detect_language_for_bytes(
+                Path::new(&file_info.path),
+                false,
+                &snapshot.bytes,
+            ) == Some(file_info.language),
+            "{} changed shebang during indexing; retry indexing",
+            file_info.path
+        );
+    }
     let mut info = file_info.clone();
     info.content_hash = snapshot.content_hash;
     parse_source(&info, &snapshot.bytes, java_context)

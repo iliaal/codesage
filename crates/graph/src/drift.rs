@@ -959,7 +959,9 @@ impl IndexableFilter {
     }
 
     fn admits(&self, rel_path: &str) -> bool {
-        codesage_parser::detect::detect_language(Path::new(rel_path)).is_some()
+        let path = Path::new(rel_path);
+        (codesage_parser::detect::detect_language(path).is_some()
+            || codesage_parser::detect::is_extensionless(path))
             && !rel_path.split('/').any(|segment| segment.starts_with('.'))
             && !path_or_ancestor_excluded(&self.excludes, rel_path)
     }
@@ -1307,14 +1309,31 @@ fn compare_head_blobs(
                     out.record(path);
                 }
             }
-            // An added file: discovery would index a blob under its size cap,
-            // so its bytes need not be read. A gitlink or an oversized blob is
-            // skipped by the indexer too.
+            // An added file: discovery indexes known-extension blobs under the
+            // size cap without reading them, and extensionless blobs only when
+            // their leading bytes carry a recognized Python shebang.
             (Some((is_blob, size)), None) => {
+                let mut remaining = size + 1;
                 if is_blob && size <= MAX_INDEXABLE_FILE_BYTES {
-                    out.record(path);
+                    if codesage_parser::detect::is_extensionless(Path::new(path)) {
+                        let want =
+                            size.min(codesage_parser::detect::SHEBANG_PREFIX_BYTES as u64) as usize;
+                        let mut prefix = [0u8; codesage_parser::detect::SHEBANG_PREFIX_BYTES];
+                        if want > 0 && reader.read_exact(&mut prefix[..want]).is_err() {
+                            incomplete = true;
+                            break;
+                        }
+                        remaining -= want as u64;
+                        if codesage_parser::detect::detect_language_from_shebang(&prefix[..want])
+                            .is_some()
+                        {
+                            out.record(path);
+                        }
+                    } else {
+                        out.record(path);
+                    }
                 }
-                if !skip_exactly(&mut reader, size + 1) {
+                if !skip_exactly(&mut reader, remaining) {
                     incomplete = true;
                     break;
                 }

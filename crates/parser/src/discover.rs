@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
@@ -12,8 +12,11 @@ use codesage_protocol::{CoverageSurvey, FileInfo, Language};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use sha2::{Digest, Sha256};
 
-use crate::detect::detect_language_with_dialect;
-use crate::source::IndexableFile;
+use crate::detect::{
+    SHEBANG_PREFIX_BYTES, detect_language_from_shebang, detect_language_with_dialect,
+    is_extensionless,
+};
+use crate::source::{IndexableFile, read_indexable_file_prefix};
 
 /// Bound per-file allocation even when generated files evade exclusion patterns.
 pub const MAX_INDEXABLE_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -74,6 +77,11 @@ pub fn discover_files_report_with_context(
     };
 
     let walker = discover_walker(root, excludes.clone()).build_parallel();
+    let previous_python: HashSet<&str> = previous
+        .iter()
+        .filter(|file| file.language == Language::Python && is_extensionless(Path::new(&file.path)))
+        .map(|file| file.path.as_str())
+        .collect();
 
     let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let (tx, rx) = mpsc::channel::<FileInfo>();
@@ -87,6 +95,7 @@ pub fn discover_files_report_with_context(
         let cache_tx = cache_tx.clone();
         let excludes = excludes.clone();
         let first_err = &first_err;
+        let previous_python = &previous_python;
         let root = root.clone();
         Box::new(move |entry| {
             use ignore::WalkState;
@@ -104,20 +113,23 @@ pub fn discover_files_report_with_context(
                 return WalkState::Continue;
             }
             let path = entry.path();
-            let Some(language) = detect_language_with_dialect(path, false) else {
+            let ext_lang = detect_language_with_dialect(path, false);
+            if ext_lang.is_none() && !is_extensionless(path) {
                 return WalkState::Continue;
-            };
+            }
             let Some(rel_path) = project_relative_path(&root, path) else {
-                let reason = if path.strip_prefix(&root).is_ok() {
-                    "skipping discovered path unsupported by handles"
-                } else {
-                    "skipping discovered path outside project root"
-                };
-                tracing::warn!(
-                    root = %format_path_for_log(&root),
-                    path = %format_path_for_log(path),
-                    "{reason}"
-                );
+                if ext_lang.is_some() {
+                    let reason = if path.strip_prefix(&root).is_ok() {
+                        "skipping discovered path unsupported by handles"
+                    } else {
+                        "skipping discovered path outside project root"
+                    };
+                    tracing::warn!(
+                        root = %format_path_for_log(&root),
+                        path = %format_path_for_log(path),
+                        "{reason}"
+                    );
+                }
                 return WalkState::Continue;
             };
             if let Some(ref exc) = excludes
@@ -125,38 +137,84 @@ pub fn discover_files_report_with_context(
             {
                 return WalkState::Continue;
             }
-            if let Ok(meta) = entry.metadata()
-                && meta.len() > MAX_INDEXABLE_FILE_BYTES
+            let meta_len = entry.metadata().ok().map(|meta| meta.len());
+            if let Some(len) = meta_len
+                && len > MAX_INDEXABLE_FILE_BYTES
             {
-                tracing::warn!(
-                    path = %rel_path,
-                    bytes = meta.len(),
-                    cap = MAX_INDEXABLE_FILE_BYTES,
-                    "skipping oversized file"
-                );
+                if ext_lang.is_some() {
+                    tracing::warn!(
+                        path = %rel_path,
+                        bytes = len,
+                        cap = MAX_INDEXABLE_FILE_BYTES,
+                        "skipping oversized file"
+                    );
+                }
                 return WalkState::Continue;
             }
-            let (hash, observation, reused, bytes_hashed) =
-                match hash_indexable_file(&root, Path::new(&rel_path), cache.get(&rel_path)) {
-                    Ok(Some(c)) => c,
-                    Ok(None) => {
-                        tracing::warn!(
-                            path = %rel_path,
-                            cap = MAX_INDEXABLE_FILE_BYTES,
-                            "skipping oversized file (post-read or TOCTOU growth)"
-                        );
+            let (language, (hash, observation, reused, bytes_hashed)) = match ext_lang {
+                Some(language) => {
+                    let obs = match hash_indexable_file(
+                        &root,
+                        Path::new(&rel_path),
+                        cache.get(&rel_path),
+                    ) {
+                        Ok(Some(c)) => c,
+                        Ok(None) => {
+                            tracing::warn!(
+                                path = %rel_path,
+                                cap = MAX_INDEXABLE_FILE_BYTES,
+                                "skipping oversized file (post-read or TOCTOU growth)"
+                            );
+                            return WalkState::Continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                path = %rel_path,
+                                error = %e,
+                                "skipping unreadable file"
+                            );
+                            let _ = failed_tx.send(rel_path);
+                            return WalkState::Continue;
+                        }
+                    };
+                    (language, obs)
+                }
+                None => {
+                    let was_indexed = previous_python.contains(rel_path.as_str());
+                    if !was_indexed && meta_len.is_some_and(|len| len < 2) {
                         return WalkState::Continue;
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            path = %rel_path,
-                            error = %e,
-                            "skipping unreadable file"
-                        );
-                        let _ = failed_tx.send(rel_path);
-                        return WalkState::Continue;
+                    match discover_extensionless_python(
+                        was_indexed,
+                        || {
+                            read_indexable_file_prefix(
+                                &root,
+                                Path::new(&rel_path),
+                                SHEBANG_PREFIX_BYTES,
+                            )
+                        },
+                        || {
+                            hash_indexable_file(
+                                &root,
+                                Path::new(&rel_path),
+                                was_indexed.then(|| cache.get(&rel_path)).flatten(),
+                            )
+                        },
+                    ) {
+                        ExtensionlessHash::Python(obs) => (Language::Python, obs),
+                        ExtensionlessHash::Skip => return WalkState::Continue,
+                        ExtensionlessHash::Failed(e) => {
+                            tracing::warn!(
+                                path = %rel_path,
+                                error = %e,
+                                "skipping unreadable file"
+                            );
+                            let _ = failed_tx.send(rel_path);
+                            return WalkState::Continue;
+                        }
                     }
-                };
+                }
+            };
             let _ = cache_tx.send((rel_path.clone(), observation, reused, bytes_hashed));
             let is_test = is_test_like_path(&rel_path);
             if tx
@@ -330,6 +388,46 @@ pub fn hash_indexable_file(
         _ => None,
     };
     Ok(Some((hash, observation, false, source.bytes.len() as u64)))
+}
+
+enum ExtensionlessHash {
+    Python(HashObservation),
+    Skip,
+    Failed(anyhow::Error),
+}
+
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+fn discover_extensionless_python(
+    was_indexed: bool,
+    probe: impl FnOnce() -> Result<Option<Vec<u8>>>,
+    hash: impl FnOnce() -> Result<Option<HashObservation>>,
+) -> ExtensionlessHash {
+    match probe() {
+        Ok(Some(prefix)) if detect_language_from_shebang(&prefix) == Some(Language::Python) => {}
+        Ok(Some(_) | None) => return ExtensionlessHash::Skip,
+        Err(e) => {
+            return if was_indexed && !is_not_found(&e) {
+                ExtensionlessHash::Failed(e)
+            } else {
+                ExtensionlessHash::Skip
+            };
+        }
+    }
+    match hash() {
+        Ok(Some(obs)) => ExtensionlessHash::Python(obs),
+        Ok(None) => ExtensionlessHash::Skip,
+        Err(e) => {
+            if was_indexed && !is_not_found(&e) {
+                ExtensionlessHash::Failed(e)
+            } else {
+                ExtensionlessHash::Skip
+            }
+        }
+    }
 }
 
 fn project_relative_path(root: &Path, path: &Path) -> Option<String> {
@@ -820,6 +918,56 @@ mod watch_filter_tests {
         assert!(formatted.contains("\\n"), "{formatted}");
         assert!(formatted.contains("\\r"), "{formatted}");
     }
+
+    #[test]
+    fn extensionless_transient_read_and_interrupted_errors_preserve_indexed_rows() {
+        fn interrupted<T>() -> Result<T> {
+            Err(io::Error::new(io::ErrorKind::Interrupted, "changed").into())
+        }
+        fn transient<T>() -> Result<T> {
+            Err(io::Error::other("transient io").into())
+        }
+        fn missing<T>() -> Result<T> {
+            Err(io::Error::new(io::ErrorKind::NotFound, "gone").into())
+        }
+
+        assert!(matches!(
+            discover_extensionless_python(true, interrupted, || unreachable!()),
+            ExtensionlessHash::Failed(_)
+        ));
+        assert!(matches!(
+            discover_extensionless_python(true, transient, || unreachable!()),
+            ExtensionlessHash::Failed(_)
+        ));
+        assert!(matches!(
+            discover_extensionless_python(
+                true,
+                || Ok(Some(b"#!/usr/bin/env python3\n".to_vec())),
+                interrupted,
+            ),
+            ExtensionlessHash::Failed(_)
+        ));
+        assert!(matches!(
+            discover_extensionless_python(true, missing, || unreachable!()),
+            ExtensionlessHash::Skip
+        ));
+        assert!(matches!(
+            discover_extensionless_python(
+                true,
+                || Ok(Some(b"#!/usr/bin/env bash\n".to_vec())),
+                || unreachable!(),
+            ),
+            ExtensionlessHash::Skip
+        ));
+        assert!(matches!(
+            discover_extensionless_python(false, interrupted, || unreachable!()),
+            ExtensionlessHash::Skip
+        ));
+        assert!(matches!(
+            discover_extensionless_python(false, transient, || unreachable!()),
+            ExtensionlessHash::Skip
+        ));
+    }
 }
 
 /// True when a path, or any directory above it, matches an exclude glob.
@@ -889,13 +1037,23 @@ fn exclude_matches_raw_path(excludes: &GlobSet, rel: &Path, is_dir: bool) -> boo
 ///
 /// Keep diagnostic-only counting off the incremental indexing path.
 pub fn survey_coverage(root: &Path, exclude_patterns: &[String]) -> Result<CoverageSurvey> {
-    use std::collections::HashSet;
-
     let excludes = if exclude_patterns.is_empty() {
         None
     } else {
         Some(build_exclude_set(exclude_patterns)?)
     };
+    let probe_extensionless =
+        |path: &Path, rel_path: &str, meta_len: Option<u64>| -> Option<Language> {
+            if !is_extensionless(path)
+                || meta_len.is_some_and(|len| len > MAX_INDEXABLE_FILE_BYTES || len < 2)
+            {
+                return None;
+            }
+            let prefix =
+                read_indexable_file_prefix(root, Path::new(rel_path), SHEBANG_PREFIX_BYTES)
+                    .ok()??;
+            detect_language_from_shebang(&prefix)
+        };
 
     // Descend excluded directories to count files, then apply ancestor exclusions
     // to match indexing's pruned walk (e.g. bare `vendor` excludes `vendor/dep.rs`).
@@ -945,7 +1103,10 @@ pub fn survey_coverage(root: &Path, exclude_patterns: &[String]) -> Result<Cover
             continue;
         }
 
-        let Some(language) = detect_language_with_dialect(path, false) else {
+        let meta_len = entry.metadata().ok().map(|meta| meta.len());
+        let Some(language) = detect_language_with_dialect(path, false)
+            .or_else(|| probe_extensionless(path, &rel_path, meta_len))
+        else {
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -957,8 +1118,8 @@ pub fn survey_coverage(root: &Path, exclude_patterns: &[String]) -> Result<Cover
         };
 
         // Recognized extensions still fail indexing's size and access checks.
-        if let Ok(meta) = entry.metadata()
-            && meta.len() > MAX_INDEXABLE_FILE_BYTES
+        if let Some(len) = meta_len
+            && len > MAX_INDEXABLE_FILE_BYTES
         {
             survey.oversized += 1;
             continue;
@@ -1000,7 +1161,10 @@ pub fn survey_coverage(root: &Path, exclude_patterns: &[String]) -> Result<Cover
         }
         // Only report ignored files indexing could otherwise have handled;
         // an ignored .png is noise.
-        if detect_language_with_dialect(entry.path(), false).is_some() {
+        let meta_len = entry.metadata().ok().map(|meta| meta.len());
+        if detect_language_with_dialect(entry.path(), false).is_some()
+            || probe_extensionless(entry.path(), &rel_path, meta_len).is_some()
+        {
             survey.gitignored_source += 1;
         }
     }

@@ -908,7 +908,7 @@ impl Builder<'_> {
         };
         let mut internal = 0;
         let mut top = BTreeSet::new();
-        let python_refs = if codesage_protocol::python::is_python_path(path) {
+        let python_refs = if crate::python_bindings::is_python_file(self.db, path)? {
             Some(self.db.references_in_file_range(path, 1, u32::MAX)?)
         } else {
             None

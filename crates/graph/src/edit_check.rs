@@ -5,7 +5,7 @@ use std::path::{Component, Path};
 
 use anyhow::{Context, Result, ensure};
 use codesage_parser::signature::{declarator, parameter_arity};
-use codesage_parser::{detect::detect_language, parse::parse_file};
+use codesage_parser::{detect::detect_language_for_bytes, parse::parse_file};
 pub use codesage_protocol::Arity;
 use codesage_protocol::{Handle, Language, Symbol};
 use codesage_storage::Database;
@@ -168,7 +168,8 @@ pub fn edit_check(
         return Err(EditCheckRefusal::OverCap("HEAD file exceeds 1 MiB".into()).into());
     }
     let source = String::from_utf8(git(&root, &["cat-file", "blob", &object])?)?;
-    let Some(language) = detect_language(Path::new(file)) else {
+    let Some(language) = detect_language_for_bytes(Path::new(file), false, source.as_bytes())
+    else {
         return Err(EditCheckRefusal::Param("unsupported source language".into()).into());
     };
     if Path::new(file).extension().is_some_and(|ext| ext == "h") {

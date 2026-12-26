@@ -457,7 +457,7 @@ fn attach_handles(
             capped = true;
             break;
         }
-        if codesage_protocol::python::is_python_path(&row.from_file) {
+        if crate::python_bindings::is_python_file(db, &row.from_file)? {
             if row.kind == ReferenceKind::Import {
                 continue;
             }
@@ -807,27 +807,30 @@ fn redirectable_rows(
             }
         }
     }
-    let flags = rows
-        .iter()
-        .map(|row| {
-            if codesage_protocol::python::is_python_path(&row.from_file) {
-                return true;
-            }
-            if crate::go_modules::scoped_reference(row) {
-                return true;
-            }
-            if row.from_file.ends_with(".rs")
-                && matches!(row.kind, ReferenceKind::TypeHint | ReferenceKind::ValueUse)
-            {
-                return row.to_name.contains("::");
-            }
-            if !rust_call(row) {
-                return false;
-            }
-            let key = (row.from_file.clone(), head_of(row));
-            renamed.contains(&key) || !row.to_name.contains("::") && imported.contains(&key)
-        })
-        .collect();
+    let mut flags = Vec::with_capacity(rows.len());
+    for row in rows {
+        if crate::python_bindings::is_python_file(db, &row.from_file)? {
+            flags.push(true);
+            continue;
+        }
+        if crate::go_modules::scoped_reference(row) {
+            flags.push(true);
+            continue;
+        }
+        if row.from_file.ends_with(".rs")
+            && matches!(row.kind, ReferenceKind::TypeHint | ReferenceKind::ValueUse)
+        {
+            flags.push(row.to_name.contains("::"));
+            continue;
+        }
+        if !rust_call(row) {
+            flags.push(false);
+            continue;
+        }
+        let key = (row.from_file.clone(), head_of(row));
+        flags
+            .push(renamed.contains(&key) || !row.to_name.contains("::") && imported.contains(&key));
+    }
     Ok((flags, capped))
 }
 
@@ -1255,7 +1258,7 @@ fn resolve_path_imported_by(
     let mut known: HashSet<String> = entry.imported_by.iter().cloned().collect();
     known.insert(entry.file_path.clone());
     for (from_path, to_name) in all_refs {
-        if codesage_protocol::python::is_python_path(from_path) {
+        if crate::python_bindings::is_python_file(db, from_path)? {
             continue;
         }
         if known.contains(from_path) {

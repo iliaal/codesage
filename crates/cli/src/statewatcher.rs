@@ -11,10 +11,11 @@ use codesage_graph::{
     index_files, remove_files_with_source, semantic_index_files, semantic_remove_files,
 };
 use codesage_parser::detect::{
-    detect_language, detect_language_with_dialect, is_unambiguous_cpp_extension,
+    SHEBANG_PREFIX_BYTES, detect_language, detect_language_for_bytes, detect_language_from_shebang,
+    is_extensionless, is_unambiguous_cpp_extension,
 };
 use codesage_parser::discover::{WatchFilter, discover_files_with_excludes, is_test_like_path};
-use codesage_parser::source::read_indexable_file;
+use codesage_parser::source::{read_indexable_file, read_indexable_file_prefix};
 use codesage_protocol::FileInfo;
 use codesage_storage::Database;
 use notify::event::ModifyKind;
@@ -408,16 +409,20 @@ fn run_statewatcher_with_admission(
                     // A `tsconfig`/`jsconfig` edit, or one to a file a config
                     // extends, changes how JS/TS aliases resolve; only an
                     // index pass rereads the configs.
-                    if !is_source_file(&rel) {
-                        if js_path_config_changed(&rel, &js_config_inputs)
-                            && !filter.is_ignored(path, false)
-                        {
-                            bulk_retry_at = Some(
-                                bulk_cooldown_until.map_or(Instant::now() + debounce, |until| {
-                                    until.max(Instant::now() + debounce)
-                                }),
-                            );
-                        }
+                    let known_source = is_source_file(&rel);
+                    if !known_source
+                        && js_path_config_changed(&rel, &js_config_inputs)
+                        && !filter.is_ignored(path, false)
+                    {
+                        bulk_retry_at = Some(
+                            bulk_cooldown_until.map_or(Instant::now() + debounce, |until| {
+                                until.max(Instant::now() + debounce)
+                            }),
+                        );
+                        continue;
+                    }
+                    let extensionless = !known_source && is_extensionless(&rel);
+                    if !known_source && !extensionless {
                         continue;
                     }
 
@@ -442,7 +447,9 @@ fn run_statewatcher_with_admission(
                                         }),
                                 );
                             }
-                        } else {
+                        } else if known_source
+                            || detect_extensionless_language(&config.project_root, &rel).is_some()
+                        {
                             tracing::warn!(
                                 path = %rel.to_string_lossy().escape_debug(),
                                 "skipping unsupported path in watcher event"
@@ -463,6 +470,14 @@ fn run_statewatcher_with_admission(
                     }
                     match event.kind {
                         EventKind::Create(_) | EventKind::Modify(_) => {
+                            if extensionless
+                                && detect_extensionless_language(&config.project_root, &rel)
+                                    .is_none()
+                                && !pending.contains_key(&rel)
+                                && !path_may_be_indexed(&config.db_path, &rel_str)
+                            {
+                                continue;
+                            }
                             if !header_is_cpp
                                 && rel
                                     .extension()
@@ -479,6 +494,12 @@ fn run_statewatcher_with_admission(
                             }
                         }
                         EventKind::Remove(_) => {
+                            if extensionless
+                                && !pending.contains_key(&rel)
+                                && !path_may_be_indexed(&config.db_path, &rel_str)
+                            {
+                                continue;
+                            }
                             removed_paths.push(rel_str);
                         }
                         _ => {}
@@ -911,6 +932,10 @@ fn process_ready(
 }
 
 fn recheck_needs_reindex(config: &StateWatcherConfig, rel: &Path) -> bool {
+    if is_extensionless(rel) && detect_extensionless_language(&config.project_root, rel).is_none() {
+        return codesage_protocol::Handle::normalize_relative_path(rel)
+            .is_some_and(|rel_str| path_may_be_indexed(&config.db_path, &rel_str));
+    }
     let Ok(Some(source)) = read_indexable_file(&config.project_root, rel) else {
         return true;
     };
@@ -1154,6 +1179,26 @@ fn reindex_one_with(
     stale_semantic: &mut Option<FileInfo>,
     before_parse: impl FnOnce(),
 ) -> WorkOutcome {
+    reindex_one_with_probe(
+        config,
+        rel,
+        semantic_enabled,
+        header_is_cpp,
+        stale_semantic,
+        |root, rel| read_indexable_file_prefix(root, rel, SHEBANG_PREFIX_BYTES),
+        before_parse,
+    )
+}
+
+fn reindex_one_with_probe(
+    config: &StateWatcherConfig,
+    rel: &Path,
+    semantic_enabled: bool,
+    header_is_cpp: bool,
+    stale_semantic: &mut Option<FileInfo>,
+    probe_prefix: impl FnOnce(&Path, &Path) -> Result<Option<Vec<u8>>>,
+    before_parse: impl FnOnce(),
+) -> WorkOutcome {
     *stale_semantic = None;
     let Some(rel_str) = codesage_protocol::Handle::normalize_relative_path(rel) else {
         tracing::warn!(
@@ -1162,6 +1207,43 @@ fn reindex_one_with(
         );
         return WorkOutcome::Done;
     };
+
+    if is_extensionless(rel) {
+        match probe_prefix(&config.project_root, rel) {
+            Ok(Some(prefix))
+                if detect_language_from_shebang(&prefix)
+                    == Some(codesage_protocol::Language::Python) => {}
+            Ok(Some(_)) => {
+                if path_may_be_indexed(&config.db_path, &rel_str) {
+                    return purge_one_locked(config, &rel_str);
+                }
+                return WorkOutcome::Done;
+            }
+            Ok(None) => {
+                if path_may_be_indexed(&config.db_path, &rel_str) {
+                    tracing::warn!(path = %rel_str, "file exceeds indexing size limit");
+                    return WorkOutcome::Failed;
+                }
+                return WorkOutcome::Done;
+            }
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                if path_may_be_indexed(&config.db_path, &rel_str) {
+                    return purge_one_locked(config, &rel_str);
+                }
+                return WorkOutcome::Done;
+            }
+            Err(e) => {
+                if path_may_be_indexed(&config.db_path, &rel_str) {
+                    tracing::warn!(path = %rel_str, error = %e, "failed to read file for reindex");
+                    return WorkOutcome::Failed;
+                }
+                return WorkOutcome::Done;
+            }
+        }
+    }
 
     let source = match read_indexable_file(&config.project_root, rel) {
         Ok(Some(source)) => source,
@@ -1199,7 +1281,10 @@ fn reindex_one_with(
     } else {
         false
     };
-    let Some(lang) = detect_language_with_dialect(rel, header_is_cpp) else {
+    let Some(lang) = detect_language_for_bytes(rel, header_is_cpp, &source.bytes) else {
+        if is_extensionless(rel) && path_may_be_indexed(&config.db_path, &rel_str) {
+            return purge_one_locked(config, &rel_str);
+        }
         return WorkOutcome::Done;
     };
 
@@ -2136,10 +2221,11 @@ fn scan_dir_source_files(
                 if !filter.is_ignored(&path, true) {
                     stack.push(path);
                 }
-            } else if let Ok(rel) = path.strip_prefix(root)
-                && is_source_file(rel)
+            } else if entry.file_type().is_ok_and(|t| t.is_file())
+                && let Ok(rel) = path.strip_prefix(root)
                 && !filter.is_ignored(&path, false)
                 && codesage_protocol::Handle::normalize_relative_path(rel).is_some()
+                && is_source_file_at(root, rel)
             {
                 found.push(rel.to_path_buf());
                 if found.len() >= file_threshold {
@@ -2213,6 +2299,26 @@ fn maybe_watch_new_dir(
 
 fn is_source_file(rel: &Path) -> bool {
     detect_language(rel).is_some()
+}
+
+fn detect_extensionless_language(root: &Path, rel: &Path) -> Option<codesage_protocol::Language> {
+    let prefix = read_indexable_file_prefix(root, rel, SHEBANG_PREFIX_BYTES).ok()??;
+    detect_language_from_shebang(&prefix)
+}
+
+fn is_source_file_at(root: &Path, rel: &Path) -> bool {
+    is_source_file(rel)
+        || (is_extensionless(rel) && detect_extensionless_language(root, rel).is_some())
+}
+
+fn path_may_be_indexed(db_path: &Path, rel_str: &str) -> bool {
+    if !db_path.exists() {
+        return false;
+    }
+    match Database::open_existing(db_path).and_then(|db| db.file_id_for_path(rel_str)) {
+        Ok(id) => id.is_some(),
+        Err(_) => true,
+    }
 }
 
 pub fn resolve_debounce_ms() -> u64 {
@@ -3382,6 +3488,46 @@ mod tests {
             read_status(root).is_some_and(|status| status.startup_reconciled)
         });
         std::fs::write(root.join("config/base.json"), base("b")).unwrap();
+        await_watcher_condition(|| imports(&db) == ["file:src/b/x.ts"]);
+    }
+
+    #[test]
+    fn watcher_rereads_paths_when_an_extensionless_extended_file_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in [".codesage", "config", "src/a", "src/b"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let base = |dir: &str| {
+            format!(r#"{{ "compilerOptions": {{ "paths": {{ "~/*": ["../src/{dir}/*"] }} }} }}"#)
+        };
+        std::fs::write(root.join("config/base"), base("a")).unwrap();
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{ "extends": "./config/base" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("main.ts"),
+            "import { x } from '~/x';\nexport const y = x;\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/a/x.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(root.join("src/b/x.ts"), "export const x = 2;\n").unwrap();
+        let config = test_config(root);
+        let db = Database::open(&config.db_path).unwrap();
+        codesage_graph::full_index(root, &db, &[], false).unwrap();
+        let imports = |db: &Database| {
+            codesage_graph::list_dependencies(db, "main.ts")
+                .unwrap()
+                .imports
+        };
+        assert_eq!(imports(&db), ["file:src/a/x.ts"]);
+        let _watcher = RunningWatcher::start(config);
+        await_watcher_condition(|| {
+            read_status(root).is_some_and(|status| status.startup_reconciled)
+        });
+        std::fs::write(root.join("config/base"), base("b")).unwrap();
         await_watcher_condition(|| imports(&db) == ["file:src/b/x.ts"]);
     }
 
@@ -6279,5 +6425,182 @@ mod tests {
                 "src/sub/dir/gone.rs".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn watcher_adopts_reindexes_and_purges_extensionless_python_scripts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".codesage")).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(
+            root.join("bin/runner"),
+            "#!/usr/bin/env python3\ndef adopted_fn():\n    return 1\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("bin/Makefile"), "all:\n\techo hi\n").unwrap();
+        std::fs::write(root.join("bin/deploy"), "#!/usr/bin/env bash\necho hi\n").unwrap();
+        std::fs::write(root.join("bin/blob"), b"\x7fELF\x00\x01\x02").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("runner", root.join("bin/link")).unwrap();
+
+        let config = test_config(root);
+        let filter = WatchFilter::new(root, &[]).unwrap();
+
+        assert_eq!(
+            scan_dir_source_files(root, &root.join("bin"), &filter, BATCH_THRESHOLD),
+            DirScan::Files(vec![PathBuf::from("bin/runner")])
+        );
+
+        let _db = Database::open(&config.db_path).unwrap();
+        let tool = Path::new("bin/tool");
+        std::fs::write(root.join(tool), "plain text without shebang\n").unwrap();
+        let mut stale = None;
+        assert_eq!(
+            reindex_one(&config, tool, false, false, &mut stale),
+            WorkOutcome::Done
+        );
+        let db = Database::open_existing(&config.db_path).unwrap();
+        assert!(db.get_file_hash("bin/tool").unwrap().is_none());
+
+        // Adding a Python shebang indexes the extensionless script.
+        std::fs::write(
+            root.join(tool),
+            "#!/usr/bin/env python3\ndef watch_v1():\n    return 1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            reindex_one(&config, tool, false, false, &mut stale),
+            WorkOutcome::Done
+        );
+        assert!(db.symbol_exists("watch_v1").unwrap());
+
+        // Replacing the shebang with another Python form updates symbols.
+        std::fs::write(
+            root.join(tool),
+            "#!/usr/bin/env -S FOO=1 python3.12\ndef watch_v2():\n    return 2\n",
+        )
+        .unwrap();
+        assert_eq!(
+            reindex_one(&config, tool, false, false, &mut stale),
+            WorkOutcome::Done
+        );
+        assert!(db.symbol_exists("watch_v2").unwrap());
+        assert!(!db.symbol_exists("watch_v1").unwrap());
+
+        // Removing the shebang purges the previously indexed script.
+        std::fs::write(root.join(tool), "#!/usr/bin/env bash\necho hi\n").unwrap();
+        assert_eq!(
+            reindex_one(&config, tool, false, false, &mut stale),
+            WorkOutcome::Done
+        );
+        assert!(!db.symbol_exists("watch_v2").unwrap());
+        assert!(db.get_file_hash("bin/tool").unwrap().is_none());
+
+        // Re-index and then delete on disk: removal purges even without a first line.
+        std::fs::write(
+            root.join(tool),
+            "#!/usr/bin/python\ndef watch_v3():\n    return 3\n",
+        )
+        .unwrap();
+        assert_eq!(
+            reindex_one(&config, tool, false, false, &mut stale),
+            WorkOutcome::Done
+        );
+        assert!(db.symbol_exists("watch_v3").unwrap());
+
+        std::fs::remove_file(root.join(tool)).unwrap();
+        assert_eq!(
+            handle_removals(&config, &["bin/tool".to_string()], &[]),
+            WorkOutcome::Done
+        );
+        assert!(!db.symbol_exists("watch_v3").unwrap());
+        assert!(db.get_file_hash("bin/tool").unwrap().is_none());
+    }
+
+    #[test]
+    fn watcher_preserves_indexed_extensionless_python_on_transient_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".codesage")).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        let config = test_config(root);
+        let db = Database::open(&config.db_path).unwrap();
+        let tool = Path::new("bin/tool");
+        std::fs::write(
+            root.join(tool),
+            "#!/usr/bin/env python3\ndef keep_me():\n    return 1\n",
+        )
+        .unwrap();
+        let mut stale = None;
+        assert_eq!(
+            reindex_one(&config, tool, false, false, &mut stale),
+            WorkOutcome::Done
+        );
+        assert!(db.symbol_exists("keep_me").unwrap());
+
+        // Interrupted snapshot and transient I/O errors keep stored rows.
+        assert_eq!(
+            reindex_one_with_probe(
+                &config,
+                tool,
+                false,
+                false,
+                &mut stale,
+                |_, _| Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "changed").into()),
+                || {},
+            ),
+            WorkOutcome::Failed
+        );
+        assert!(db.symbol_exists("keep_me").unwrap());
+
+        assert_eq!(
+            reindex_one_with_probe(
+                &config,
+                tool,
+                false,
+                false,
+                &mut stale,
+                |_, _| Err(std::io::Error::other("transient io").into()),
+                || {},
+            ),
+            WorkOutcome::Failed
+        );
+        assert!(db.symbol_exists("keep_me").unwrap());
+
+        // Confirmed non-Python first line removes stored rows.
+        assert_eq!(
+            reindex_one_with_probe(
+                &config,
+                tool,
+                false,
+                false,
+                &mut stale,
+                |_, _| Ok(Some(b"#!/usr/bin/env bash\n".to_vec())),
+                || {},
+            ),
+            WorkOutcome::Done
+        );
+        assert!(!db.symbol_exists("keep_me").unwrap());
+
+        // Re-index, then confirmed NotFound removes stored rows.
+        assert_eq!(
+            reindex_one(&config, tool, false, false, &mut stale),
+            WorkOutcome::Done
+        );
+        assert!(db.symbol_exists("keep_me").unwrap());
+        assert_eq!(
+            reindex_one_with_probe(
+                &config,
+                tool,
+                false,
+                false,
+                &mut stale,
+                |_, _| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone").into()),
+                || {},
+            ),
+            WorkOutcome::Done
+        );
+        assert!(!db.symbol_exists("keep_me").unwrap());
     }
 }

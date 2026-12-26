@@ -299,6 +299,18 @@ impl WorkingTreeOverlayCache {
                 "{} changed during overlay preparation",
                 file.path
             );
+            if codesage_parser::detect::is_extensionless(Path::new(&file.path))
+                && codesage_parser::detect::detect_language_for_bytes(
+                    Path::new(&file.path),
+                    false,
+                    &snapshot.bytes,
+                ) != Some(file.language)
+            {
+                // Removing a Python shebang drops an extensionless script from
+                // the index; leaving its path in `affected_paths` without a
+                // replacement shadows it as deleted.
+                continue;
+            }
             total_bytes += snapshot.bytes.len();
             ensure!(
                 total_bytes <= MAX_SOURCE_BYTES,

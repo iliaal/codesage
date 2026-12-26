@@ -2,6 +2,12 @@ use std::path::Path;
 
 use codesage_protocol::Language;
 
+/// Maximum leading bytes inspected on an extensionless file when probing for a
+/// Python shebang. Matches Linux's `BINPRM_BUF_SIZE` (256 bytes); a longer
+/// first line is skipped so repositories with thousands of extensionless files
+/// stay bounded to at most 256 bytes per candidate.
+pub const SHEBANG_PREFIX_BYTES: usize = 256;
+
 /// Path-based detection; `.h` and `.c` map to C. Discovery uses
 /// [`detect_language_with_dialect`] for project-aware header routing.
 pub fn detect_language(path: &Path) -> Option<Language> {
@@ -31,6 +37,161 @@ pub fn detect_language_with_dialect(path: &Path, header_is_cpp: bool) -> Option<
         "go" => Some(Language::Go),
         _ => None,
     }
+}
+
+/// True when `path` has a non-hidden file name with no extension.
+pub fn is_extensionless(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    !name.is_empty() && !name.starts_with('.') && extension(path).is_none()
+}
+
+/// Detect Python from a bounded leading byte slice (`<= SHEBANG_PREFIX_BYTES`).
+/// Rejects binary prefixes (any NUL byte), non-UTF-8 first lines, and first
+/// lines exceeding [`SHEBANG_PREFIX_BYTES`] without a newline.
+pub fn detect_language_from_shebang(prefix: &[u8]) -> Option<Language> {
+    is_python_shebang(prefix).then_some(Language::Python)
+}
+
+/// Extension-based detection with a bounded Python shebang fallback for
+/// extensionless paths. Known extensions always take precedence.
+pub fn detect_language_for_bytes(
+    path: &Path,
+    header_is_cpp: bool,
+    bytes: &[u8],
+) -> Option<Language> {
+    if let Some(language) = detect_language_with_dialect(path, header_is_cpp) {
+        return Some(language);
+    }
+    if !is_extensionless(path) {
+        return None;
+    }
+    let limit = bytes.len().min(SHEBANG_PREFIX_BYTES);
+    detect_language_from_shebang(&bytes[..limit])
+}
+
+fn is_python_shebang(prefix: &[u8]) -> bool {
+    let Some(rest) = prefix.strip_prefix(b"#!") else {
+        return false;
+    };
+    // Python source cannot hold NUL bytes; checking the whole bounded prefix
+    // rejects binary archives or payloads prefixed with a shebang line.
+    if prefix.contains(&0) {
+        return false;
+    }
+    let line_bytes = match rest.iter().position(|&b| b == b'\n') {
+        Some(end) => &rest[..end],
+        None if prefix.len() >= SHEBANG_PREFIX_BYTES => return false,
+        None => rest,
+    };
+    let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+    let Ok(line) = std::str::from_utf8(line_bytes) else {
+        return false;
+    };
+    let line = line.trim_matches(|c| matches!(c, ' ' | '\t'));
+    if line.is_empty() {
+        return false;
+    }
+    let (interpreter, args) = split_first_whitespace(line);
+    let base = interpreter.rsplit('/').next().unwrap_or(interpreter);
+    if is_python_interpreter(base) {
+        return true;
+    }
+    base == "env" && env_targets_python(args)
+}
+
+fn split_first_whitespace(line: &str) -> (&str, &str) {
+    match line.find([' ', '\t']) {
+        Some(idx) => (&line[..idx], &line[idx..]),
+        None => (line, ""),
+    }
+}
+
+fn is_python_interpreter(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("python") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    if !matches!(rest.as_bytes().first(), Some(b'2' | b'3')) {
+        return false;
+    }
+    match &rest[1..] {
+        "" => true,
+        tail => tail
+            .strip_prefix('.')
+            .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit())),
+    }
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+}
+
+fn split_env_tokens(input: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => current.push(ch),
+            None if matches!(ch, '\'' | '"') => {
+                quote = Some(ch);
+                in_token = true;
+            }
+            None if matches!(ch, ' ' | '\t') => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                in_token = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Some(tokens)
+}
+
+/// Recognize `env` shebang forms: optional `-S`, optional `--`, zero or more
+/// `NAME=VALUE` assignments, then a Python interpreter name or path.
+fn env_targets_python(args: &str) -> bool {
+    let Some(tokens) = split_env_tokens(args) else {
+        return false;
+    };
+    let mut rest = tokens.as_slice();
+    if rest.first().is_some_and(|t| t == "-S") {
+        rest = &rest[1..];
+    }
+    if rest.first().is_some_and(|t| t == "--") {
+        rest = &rest[1..];
+    }
+    while rest.first().is_some_and(|t| is_env_assignment(t)) {
+        rest = &rest[1..];
+    }
+    let Some(first) = rest.first() else {
+        return false;
+    };
+    let cmd = first.rsplit('/').next().unwrap_or(first);
+    is_python_interpreter(cmd)
 }
 
 /// [`Path::extension`] as text. Candidate filters ask for the language of
@@ -298,5 +459,104 @@ mod tests {
         assert!(!is_unambiguous_cpp_extension("h"));
         assert!(!is_unambiguous_cpp_extension("c"));
         assert!(!is_unambiguous_cpp_extension("rs"));
+    }
+
+    #[test]
+    fn is_extensionless_rejects_extensions_and_dotfiles() {
+        for path in [
+            "bench/codesage-bench-runner",
+            "Makefile",
+            "app.d/runner",
+            "bin/tool-v2",
+        ] {
+            assert!(is_extensionless(Path::new(path)), "{path}");
+        }
+        for path in [
+            "script.py",
+            "notes.txt",
+            "deploy.sh",
+            "app/a.",
+            ".bashrc",
+            "dir/.env",
+            "",
+            "/",
+            ".",
+            "..",
+        ] {
+            assert!(!is_extensionless(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn python_shebang_accepts_direct_and_env_forms_and_rejects_controls() {
+        for valid in [
+            b"#!/usr/bin/python\n".as_slice(),
+            b"#!/usr/bin/python2\n",
+            b"#!/usr/bin/python2.7\n",
+            b"#!/usr/bin/python3\n",
+            b"#!/usr/local/bin/python3.12 -u\n",
+            b"#! /usr/bin/python3\r\n",
+            b"#!/usr/bin/env python",
+            b"#!/usr/bin/env python3\n",
+            b"#!/usr/bin/env python3.12\n",
+            b"#!/usr/bin/env -S python3 -u\n",
+            b"#!/usr/bin/env -S FOO=1 BAR=\"a b\" python3.12 -B\n",
+            b"#!/usr/bin/env -S -- python3\n",
+            b"#!/usr/bin/env FOO=1 python3\n",
+            b"#!/usr/bin/env /opt/venv/bin/python3.13\n",
+        ] {
+            assert_eq!(
+                detect_language_from_shebang(valid),
+                Some(Language::Python),
+                "{}",
+                String::from_utf8_lossy(valid)
+            );
+        }
+
+        let mut overlong = b"#!/usr/bin/env -S ".to_vec();
+        overlong.extend_from_slice(&[b'X'; SHEBANG_PREFIX_BYTES]);
+        overlong.truncate(SHEBANG_PREFIX_BYTES);
+
+        for invalid in [
+            b"".as_slice(),
+            b"#!\n",
+            b"#!/usr/bin/env\n",
+            b"#!/usr/bin/env -S\n",
+            b"#!/usr/bin/env -S FOO=python3\n",
+            b"#!/usr/bin/env -S \"\" python3\n",
+            b"#!/usr/bin/env -u python3\n",
+            b"#!/usr/bin/env -u PYTHONPATH python3\n",
+            b"#!/usr/bin/env --unknown python3\n",
+            b"#!/usr/bin/env -x python3\n",
+            b"#!/usr/bin/env bash\n",
+            b"#!/usr/bin/env bash python3\n",
+            b"#!/usr/bin/env node\n",
+            b"#!/usr/bin/env uv run python3\n",
+            b"#!/usr/bin/env python3-config\n",
+            b"#!/usr/bin/python4\n",
+            b"#!/usr/bin/python3.\n",
+            b"def plain(): pass\n",
+            b"\xef\xbb\xbf#!/usr/bin/env python3\n",
+            b"\x7fELF\x00\x01",
+            b"#!/usr/bin/env python3\n\x00binary",
+            b"#!/usr/bin/env \xff python3\n",
+            overlong.as_slice(),
+        ] {
+            assert_eq!(detect_language_from_shebang(invalid), None, "{:?}", invalid);
+        }
+
+        // Known extensions are never overridden by a Python shebang.
+        assert_eq!(
+            detect_language_for_bytes(Path::new("notes.txt"), false, b"#!/usr/bin/env python3\n"),
+            None
+        );
+        assert_eq!(
+            detect_language_for_bytes(Path::new("main.rs"), false, b"#!/usr/bin/env python3\n"),
+            Some(Language::Rust)
+        );
+        assert_eq!(
+            detect_language_for_bytes(Path::new("bin/runner"), false, b"#!/usr/bin/env python3\n"),
+            Some(Language::Python)
+        );
     }
 }

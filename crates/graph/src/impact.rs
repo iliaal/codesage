@@ -569,7 +569,7 @@ impl WalkCache {
     }
 
     fn python_reference(&mut self, db: &Database, row: &Reference) -> Result<Option<Vec<Symbol>>> {
-        if !codesage_protocol::python::is_python_path(&row.from_file) {
+        if !crate::python_bindings::is_python_file(db, &row.from_file)? {
             return Ok(None);
         }
         codesage_protocol::work::checkpoint()?;
@@ -686,7 +686,7 @@ impl WalkCache {
         row: &Reference,
         sym: &Symbol,
     ) -> Result<bool> {
-        if codesage_protocol::python::is_python_path(&row.from_file)
+        if crate::python_bindings::is_python_file(db, &row.from_file)?
             || is_qualified_symbol_name(&row.to_name)
             || row.from_file == sym.file_path
             || !matches!(
@@ -820,7 +820,7 @@ impl FileImports {
             let spec = aliases.effective(row.kind, &row.to_name, &row.from_file)?;
             let spec = spec.as_ref();
             shapes.push(
-                if codesage_protocol::python::is_python_path(&row.from_file) {
+                if crate::python_bindings::is_python_file(db, &row.from_file)? {
                     FileImportShape::Python
                 } else if row.from_file.ends_with(".go") && row.kind == ReferenceKind::Import {
                     if go_modules.is_none() {
@@ -1907,6 +1907,7 @@ fn resolve_references_to_symbol(
 
 pub(crate) fn needs_reference_resolution(row: &Reference) -> bool {
     codesage_protocol::python::is_python_path(&row.from_file)
+        || codesage_parser::detect::is_extensionless(std::path::Path::new(&row.from_file))
         || crate::go_modules::scoped_reference(row)
         || crate::bundle::is_js_private_reference(row)
         || matches!(

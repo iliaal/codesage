@@ -39,8 +39,7 @@ impl Constructors {
         row: &Reference,
         candidates: &mut Vec<Symbol>,
     ) -> Result<()> {
-        let language =
-            codesage_parser::detect::detect_language(std::path::Path::new(&row.from_file));
+        let language = file_language(db, &row.from_file)?;
         if !matches!(
             (language, row.kind),
             (Some(Language::Python), ReferenceKind::Call)
@@ -63,7 +62,7 @@ impl Constructors {
                 None => return Ok(()),
             },
         };
-        let Some((name, separator)) = constructor_name(&class.file_path) else {
+        let Some((name, separator)) = constructor_name(db, &class.file_path)? else {
             return Ok(());
         };
         let matches: Vec<_> = self
@@ -88,7 +87,7 @@ impl Constructors {
     }
 
     pub(crate) fn owner(&mut self, db: &Database, constructor: &Symbol) -> Result<Option<Symbol>> {
-        let Some((name, separator)) = constructor_name(&constructor.file_path) else {
+        let Some((name, separator)) = constructor_name(db, &constructor.file_path)? else {
             return Ok(None);
         };
         if constructor.kind != SymbolKind::Method
@@ -387,13 +386,23 @@ pub(crate) fn same_symbol(left: &Symbol, right: &Symbol) -> bool {
         && left.kind == right.kind
 }
 
-fn constructor_name(file: &str) -> Option<(&'static str, char)> {
-    match codesage_parser::detect::detect_language(std::path::Path::new(file))? {
-        Language::Python => Some(("__init__", '.')),
-        Language::Php => Some(("__construct", '\\')),
-        Language::JavaScript | Language::TypeScript => Some(("constructor", '.')),
+fn file_language(db: &Database, file: &str) -> Result<Option<Language>> {
+    Ok(
+        match codesage_parser::detect::detect_language(std::path::Path::new(file)) {
+            Some(lang) => Some(lang),
+            None if crate::python_bindings::is_python_file(db, file)? => Some(Language::Python),
+            None => None,
+        },
+    )
+}
+
+fn constructor_name(db: &Database, file: &str) -> Result<Option<(&'static str, char)>> {
+    Ok(match file_language(db, file)? {
+        Some(Language::Python) => Some(("__init__", '.')),
+        Some(Language::Php) => Some(("__construct", '\\')),
+        Some(Language::JavaScript | Language::TypeScript) => Some(("constructor", '.')),
         _ => None,
-    }
+    })
 }
 
 fn constructor_name_matches(file: &str, actual: &str, expected: &str) -> bool {

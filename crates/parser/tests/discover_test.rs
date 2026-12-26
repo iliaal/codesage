@@ -1,5 +1,6 @@
 use codesage_parser::discover::{
-    MAX_INDEXABLE_FILE_BYTES, WatchFilter, discover_files_with_excludes,
+    MAX_INDEXABLE_FILE_BYTES, WatchFilter, discover_files_report_with_excludes,
+    discover_files_with_excludes, survey_coverage,
 };
 use codesage_protocol::Language;
 
@@ -399,4 +400,156 @@ fn excluded_unreadable_directory_is_pruned_not_fatal() {
     assert_eq!(names, vec!["ok.py"]);
 
     std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn extensionless_python_shebang_discovery_and_coverage_matrix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join(".gitignore"), "ignored-runner\n").unwrap();
+
+    let write_bytes = |rel: &str, body: &[u8]| {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, body).unwrap();
+    };
+
+    // Recognized direct Python and env Python shebangs on extensionless files.
+    let expected_python: &[(&str, &[u8])] = &[
+        (
+            "bin/crlf-py",
+            b"#!/usr/bin/env python3\r\ndef a(): pass\r\n",
+        ),
+        ("bin/direct-py", b"#!/usr/bin/python\ndef b(): pass\n"),
+        ("bin/direct-py3", b"#!/usr/bin/python3\ndef c(): pass\n"),
+        (
+            "bin/direct-py312",
+            b"#!/usr/local/bin/python3.12 -u\ndef d(): pass\n",
+        ),
+        (
+            "bin/env-assign",
+            b"#!/usr/bin/env FOO=1 python3\ndef k(): pass\n",
+        ),
+        (
+            "bin/env-end-opts",
+            b"#!/usr/bin/env -S -- python3\ndef e(): pass\n",
+        ),
+        ("bin/env-py", b"#!/usr/bin/env python\ndef f(): pass\n"),
+        ("bin/env-py3", b"#!/usr/bin/env python3\ndef g(): pass\n"),
+        (
+            "bin/env-py312",
+            b"#!/usr/bin/env python3.12\ndef h(): pass\n",
+        ),
+        (
+            "bin/env-s-assign",
+            b"#!/usr/bin/env -S FOO=1 BAR=\"a b\" python3.12 -B\ndef i(): pass\n",
+        ),
+        (
+            "bin/env-s-flags",
+            b"#!/usr/bin/env -S python3 -u\ndef j(): pass\n",
+        ),
+        (
+            "bin/space-after-bang",
+            b"#! /usr/bin/python3\ndef m(): pass\n",
+        ),
+    ];
+    for &(rel, body) in expected_python {
+        write_bytes(rel, body);
+    }
+
+    // Negative controls: bare env, assignments/options without a command,
+    // unsupported interpreters, plain text, known extensions, binaries, size
+    // and prefix caps, ignored/excluded files, directories, symlinks, unreadable.
+    write_bytes("bin/bare-env", b"#!/usr/bin/env\nprint(1)\n");
+    write_bytes("bin/env-s-only-assign", b"#!/usr/bin/env -S FOO=python3\n");
+    write_bytes("bin/env-unset-only", b"#!/usr/bin/env -u python3\n");
+    write_bytes("bin/shell", b"#!/usr/bin/env bash\necho hi\n");
+    write_bytes("bin/node-tool", b"#!/usr/bin/env node\nconsole.log(1)\n");
+    write_bytes("bin/pyconfig", b"#!/usr/bin/env python3-config\n");
+    write_bytes("bin/uv-tool", b"#!/usr/bin/env uv run python3\n");
+    write_bytes("Makefile", b"all:\n\techo ok\n");
+    write_bytes("bin/plain", b"def not_a_script(): pass\n");
+    write_bytes("notes.txt", b"#!/usr/bin/env python3\ndef txt(): pass\n");
+    write_bytes("deploy.sh", b"#!/usr/bin/env python3\ndef sh(): pass\n");
+    write_bytes("bin/elf-bin", b"\x7fELF\x00\x01\x02\x03");
+    write_bytes(
+        "bin/fake-shebang-bin",
+        b"#!/usr/bin/env python3\n\x00\x01\x02\x03",
+    );
+
+    let mut oversized = b"#!/usr/bin/env python3\n".to_vec();
+    oversized.resize((MAX_INDEXABLE_FILE_BYTES as usize) + 1, b'#');
+    write_bytes("bin/huge-runner", &oversized);
+
+    let mut overlong_line = b"#!/usr/bin/env -S ".to_vec();
+    overlong_line.extend_from_slice(&[b'A'; 260]);
+    overlong_line.extend_from_slice(b"=1 python3\ndef late(): pass\n");
+    write_bytes("bin/overlong-shebang", &overlong_line);
+
+    write_bytes(
+        "ignored-runner",
+        b"#!/usr/bin/env python3\ndef ignored(): pass\n",
+    );
+    write_bytes(
+        "vendor/excluded-runner",
+        b"#!/usr/bin/env python3\ndef excluded(): pass\n",
+    );
+    std::fs::create_dir_all(root.join("bin/subdir")).unwrap();
+
+    #[cfg(unix)]
+    let unreadable_path = {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        symlink("direct-py3", root.join("bin/link-runner")).unwrap();
+        let unreadable = root.join("bin/unreadable-runner");
+        std::fs::write(&unreadable, b"#!/usr/bin/env python3\ndef secret(): pass\n").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        unreadable
+    };
+
+    let excludes = vec!["**/vendor/**".to_string()];
+    let report = discover_files_report_with_excludes(root, &excludes).unwrap();
+    let survey = survey_coverage(root, &excludes).unwrap();
+
+    #[cfg(unix)]
+    let unreadable_actually_denied = {
+        use std::os::unix::fs::PermissionsExt;
+        let denied = std::fs::read(&unreadable_path).is_err();
+        std::fs::set_permissions(&unreadable_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        denied
+    };
+    #[cfg(not(unix))]
+    let unreadable_actually_denied = true;
+
+    assert!(
+        report.failed_paths.is_empty(),
+        "unreadable/symlink/binary extensionless files must skip without failure: {:?}",
+        report.failed_paths
+    );
+
+    let mut expected_paths: Vec<&str> = expected_python.iter().map(|(p, _)| *p).collect();
+    if !unreadable_actually_denied {
+        expected_paths.push("bin/unreadable-runner");
+    }
+    expected_paths.sort();
+
+    let discovered_paths: Vec<&str> = report.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(discovered_paths, expected_paths);
+    for file in &report.files {
+        assert_eq!(file.language, Language::Python, "{}", file.path);
+    }
+
+    assert_eq!(survey.walk_errors, 0);
+    assert_eq!(
+        survey.covered_by_language.get("python"),
+        Some(&expected_paths.len()),
+        "coverage survey must agree with discovery: {survey:?}"
+    );
+    assert_eq!(
+        survey.gitignored_source, 1,
+        "gitignored extensionless Python script must count as gitignored_source: {survey:?}"
+    );
 }

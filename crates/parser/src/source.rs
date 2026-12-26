@@ -33,18 +33,36 @@ pub fn read_indexable_file_prefix(
     relative: &Path,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>> {
-    let Some(file) = IndexableFile::open(root, relative)? else {
-        return Ok(None);
-    };
-    let len = file.before.len().min(max_bytes as u64);
-    let mut bytes = Vec::new();
-    (&file.file).take(len).read_to_end(&mut bytes)?;
-    file.verify()?;
-    ensure!(
-        bytes.len() as u64 == len,
-        "indexable file prefix length differs from its source snapshot"
-    );
-    Ok(Some(bytes))
+    retry_interrupted(|| {
+        let Some(file) = IndexableFile::open(root, relative)? else {
+            return Ok(None);
+        };
+        let len = file.before.len().min(max_bytes as u64);
+        let mut bytes = Vec::new();
+        (&file.file).take(len).read_to_end(&mut bytes)?;
+        file.verify()?;
+        ensure!(
+            bytes.len() as u64 == len,
+            "indexable file prefix length differs from its source snapshot"
+        );
+        Ok(Some(bytes))
+    })
+}
+
+fn retry_interrupted<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
+    for attempt in 0..3 {
+        let result = op();
+        if attempt < 2
+            && result.as_ref().err().is_some_and(|e| {
+                e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted)
+            })
+        {
+            continue;
+        }
+        return result;
+    }
+    unreachable!()
 }
 
 fn read_indexable_file_with(
@@ -70,24 +88,12 @@ fn read_indexable_file_with_limit(
     mut before_read: impl FnMut(),
 ) -> Result<Option<IndexableSource>> {
     let max_bytes = max_bytes.min(MAX_INDEXABLE_FILE_BYTES);
-    for attempt in 0..3 {
-        let result = (|| {
-            let Some(file) = IndexableFile::open_with(root, relative, &mut before_open)? else {
-                return Ok(None);
-            };
-            file.read_with_limit(max_bytes, &mut before_read)
-        })();
-        if attempt < 2
-            && result.as_ref().err().is_some_and(|e: &anyhow::Error| {
-                e.downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted)
-            })
-        {
-            continue;
-        }
-        return result;
-    }
-    unreachable!()
+    retry_interrupted(|| {
+        let Some(file) = IndexableFile::open_with(root, relative, &mut before_open)? else {
+            return Ok(None);
+        };
+        file.read_with_limit(max_bytes, &mut before_read)
+    })
 }
 
 pub(crate) struct IndexableFile {
@@ -220,12 +226,13 @@ fn open_relative(root: &File, relative: &Path, before_open: impl FnOnce()) -> Re
                 .all(|c| matches!(c, std::path::Component::Normal(_))),
         "indexable path must be relative and contain no parent traversal"
     );
-    let mut dir = root.try_clone()?;
+    let mut owned_dir: Option<File> = None;
     let parent = relative.parent().context("indexable path has no parent")?;
     for component in parent {
-        dir = File::from(
+        let base = owned_dir.as_ref().unwrap_or(root);
+        owned_dir = Some(File::from(
             openat(
-                &dir,
+                base,
                 component,
                 OFlags::RDONLY
                     | OFlags::DIRECTORY
@@ -235,12 +242,13 @@ fn open_relative(root: &File, relative: &Path, before_open: impl FnOnce()) -> Re
                 Mode::empty(),
             )
             .map_err(io::Error::from)?,
-        );
+        ));
     }
+    let dir = owned_dir.as_ref().unwrap_or(root);
     let leaf = relative
         .file_name()
         .context("indexable path has no file name")?;
-    let expected = statat(&dir, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+    let expected = statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
     ensure!(
         FileType::from_raw_mode(expected.st_mode) == FileType::RegularFile,
         "indexable path is not a regular file"
@@ -248,7 +256,7 @@ fn open_relative(root: &File, relative: &Path, before_open: impl FnOnce()) -> Re
     before_open();
     let file = File::from(
         openat(
-            &dir,
+            dir,
             leaf,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
