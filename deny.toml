@@ -6,7 +6,3 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
 ]
-exceptions = [
-    { name = "aws-lc-rs", allow = ["ISC"] },
-    { name = "aws-lc-sys", allow = ["ISC"] },
-]

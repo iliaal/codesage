@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+### Changed
+
+- Model downloads use the system's `curl`, 7.68 or newer, and the first download of a model needs it. Without it, the error prints the `hf download` command that fills the cache. Cached models need no `curl`.
+- Model downloads trust the system's CA certificates instead of a built-in list, work through SOCKS and HTTPS proxies, and no longer refuse redirects to private network addresses. An `http://` endpoint ignores uppercase `HTTP_PROXY`, as curl does.
+
+### Fixed
+
+- Model downloads work behind an HTTP proxy on a machine that cannot resolve outside names. CodeSage resolved the host itself and asked the proxy to connect to an IP address.
+
 ## [0.65.8] - 2026-12-25
 
 ### Changed

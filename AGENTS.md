@@ -26,7 +26,7 @@ Run `bash scripts/sanity-check.sh` before `git push` when you've made code chang
 | `protocol` | Shared types (Symbol, Reference, SearchResult, etc.) | nothing |
 | `parser` | File discovery, language detection, tree-sitter symbol/reference extraction | protocol |
 | `storage` | SQLite schema, CRUD, sqlite-vec KNN | protocol |
-| `embed` | ONNX embedding inference (Embedder), cross-encoder reranking (Reranker), chunking | protocol, ort, tokenizers |
+| `embed` | ONNX embedding inference (Embedder), cross-encoder reranking (Reranker), chunking, model downloads through the system's `curl` | protocol, ort, tokenizers |
 | `features` | Feature-slice mapping, trust-boundary derivation | parser, storage, protocol |
 | `graph` | Indexing orchestration, search pipeline, query API | parser, storage, embed, features, protocol |
 | `cli` | `codesage` binary: CLI subcommands + MCP stdio shim + Unix-socket daemon | everything |
