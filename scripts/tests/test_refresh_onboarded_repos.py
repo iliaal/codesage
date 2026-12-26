@@ -27,7 +27,8 @@ class RefreshOnboardedReposTests(unittest.TestCase):
                 config.write_bytes(original_config)
                 hint = project / ".claude/CLAUDE.md"
                 hint.parent.mkdir()
-                hint.write_text("outdated hint\n")
+                hint.write_text("My own rule\n<!-- codesage-onboard-hint-begin -->\noutdated hint\n"
+                                "<!-- codesage-onboard-hint-end -->\n")
                 copied = root / "checkout/scripts" / SCRIPT.name
                 copied.parent.mkdir(parents=True)
                 shutil.copyfile(SCRIPT, copied)
@@ -60,6 +61,7 @@ if sys.argv[1] == "index":
                 expected += [["install-hooks"], ["doctor"]]
                 calls = [json.loads(line) for line in log.read_text().splitlines()]
                 self.assertEqual(calls, [[str(project), command] for command in expected])
+                self.assertTrue(hint.read_text().startswith("My own rule\n"))
                 self.assertNotIn("outdated hint", hint.read_text())
                 self.assertIn("Project argument (JSON string)", hint.read_text())
 

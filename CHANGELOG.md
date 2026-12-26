@@ -7,12 +7,11 @@
 ### Fixed
 
 - `codesage-onboard` stops when a hint block in `.claude/CLAUDE.md` or a gitignored `AGENTS.md` has no end marker. In `AGENTS.md` it deleted everything after the begin marker.
-
-- Rust anonymous constants (`const _`) no longer appear as named symbols or targets of discard assignments after reindexing; references in their types and initializers remain indexed.
+- Rust anonymous constants (`const _`) no longer appear as named symbols or targets of discard assignments; references in their types and initializers remain indexed. The next `codesage index` reparses every file once.
 - `codesage from-trace` keeps gdb and sanitizer frames of C++ `const` methods, templates, lambdas, operators, and anonymous namespaces, and of source paths with spaces. It dropped them, and gave `operator()` the name `operator`.
 - `codesage from-trace` names a gdb or sanitizer frame's function without template arguments or ABI tags: `Cart::add`, not `Cart::add<int>`.
-- `find-references` and MCP `find_references` with a full PHP class name such as `App\Models\User` also list the uses after a plain `use` and in the class's own namespace. For 60 classes of a Laravel project they returned 9 of 683 uses besides the `use` lines, now all of them. A method queried by its full name returned no rows; it now gives the rows of its `sym:` handle.
-- `find-references` fills `to` for a PHP class named without a `use` from its own namespace.
+- `find-references` and MCP `find_references` with a full PHP class name such as `App\Models\User` also list the uses after a plain `use` and in the class's own namespace. For 60 classes of a Laravel project they returned 9 of 683 uses besides the `use` lines, now all of them. A method's full name returned no rows; it now gives the rows of its `sym:` handle.
+- `find-references` fills `to` when a PHP class is used from its own namespace without a `use` line.
 
 ## [0.65.7] - 2026-12-25
 
