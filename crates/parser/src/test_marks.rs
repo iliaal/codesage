@@ -95,12 +95,12 @@ fn rust_attribute_body(attribute_item: &Node, source: &[u8]) -> String {
 
 /// Outer attributes of a Rust item are `attribute_item` siblings written
 /// directly above it; comments between them do not break the run.
-fn rust_outer_attributes(item: &Node, source: &[u8]) -> Vec<String> {
+fn rust_outer_attributes<'tree>(item: &Node<'tree>) -> Vec<Node<'tree>> {
     let mut out = Vec::new();
     let mut prev = item.prev_sibling();
     while let Some(node) = prev {
         match node.kind() {
-            "attribute_item" => out.push(rust_attribute_body(&node, source)),
+            "attribute_item" => out.push(node),
             "line_comment" | "block_comment" => {}
             _ => break,
         }
@@ -109,50 +109,79 @@ fn rust_outer_attributes(item: &Node, source: &[u8]) -> Vec<String> {
     out
 }
 
-/// Split a comma-separated attribute argument list on the commas that sit
-/// outside every nested parenthesis, so `feature="x",all(test)` yields two
-/// items rather than three.
-fn split_top_level_args(args: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (i, c) in args.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                out.push(&args[start..i]);
-                start = i + c.len_utf8();
+/// Split only direct token-tree children at commas. A string literal (raw
+/// or escaped), nested group, or comment cannot supply a predicate separator.
+fn rust_cfg_arguments<'tree>(tree: Node<'tree>) -> Option<Vec<Vec<Node<'tree>>>> {
+    if tree.kind() != "token_tree" || tree.has_error() {
+        return None;
+    }
+    let mut cursor = tree.walk();
+    let mut tokens = tree.children(&mut cursor).filter(|node| !node.is_extra());
+    if tokens.next()?.kind() != "(" {
+        return None;
+    }
+    let mut args = vec![Vec::new()];
+    for token in tokens {
+        match token.kind() {
+            ")" => {
+                if args.last()?.is_empty() {
+                    args.pop();
+                }
+                return Some(args);
             }
-            _ => {}
+            "," => {
+                if args.last()?.is_empty() {
+                    return None;
+                }
+                args.push(Vec::new());
+            }
+            _ => args.last_mut()?.push(token),
         }
     }
-    out.push(&args[start..]);
-    out
+    None
 }
 
-/// Whether a `cfg(...)` predicate (whitespace already stripped) holds only in
-/// a test build: a bare `test`, or an `all(...)` list with a test-only member
-/// at any position or nesting depth. `not(test)` and `any(test, ...)` can also
-/// hold outside a test build, so neither marks.
-fn rust_cfg_predicate_is_test(predicate: &str) -> bool {
-    if predicate == "test" {
-        return true;
+/// A bare `test` or an `all(...)` containing a test-only predicate. A
+/// value such as `feature = "a,test,b"` does not name a predicate `test`.
+fn rust_cfg_predicate_is_test(tokens: &[Node], source: &[u8]) -> bool {
+    match tokens {
+        [name] if name.kind() == "identifier" => name.utf8_text(source) == Ok("test"),
+        [name, args] if name.kind() == "identifier" && name.utf8_text(source) == Ok("all") => {
+            rust_cfg_arguments(*args).is_some_and(|args| {
+                args.iter()
+                    .any(|predicate| rust_cfg_predicate_is_test(predicate, source))
+            })
+        }
+        _ => false,
     }
-    predicate
-        .strip_prefix("all(")
-        .and_then(|rest| rest.strip_suffix(')'))
-        .is_some_and(|args| {
-            split_top_level_args(args)
-                .into_iter()
-                .any(rust_cfg_predicate_is_test)
-        })
 }
 
-fn rust_attribute_is_cfg_test(body: &str) -> bool {
-    body.strip_prefix("cfg(")
-        .and_then(|rest| rest.strip_suffix(')'))
-        .is_some_and(rust_cfg_predicate_is_test)
+/// Whether an outer or inner Rust attribute is a test-only `cfg` gate.
+/// Used by symbol extraction, file classification and the Rust service mapper.
+pub fn rust_attribute_is_cfg_test(attribute_item: &Node, source: &[u8]) -> bool {
+    let mut cursor = attribute_item.walk();
+    let Some(attribute) = attribute_item
+        .named_children(&mut cursor)
+        .find(|node| node.kind() == "attribute")
+    else {
+        return false;
+    };
+    let mut cursor = attribute.walk();
+    let Some(name) = attribute
+        .named_children(&mut cursor)
+        .find(|node| !node.is_extra())
+    else {
+        return false;
+    };
+    if name.kind() != "identifier" || name.utf8_text(source) != Ok("cfg") {
+        return false;
+    }
+    attribute
+        .child_by_field_name("arguments")
+        .and_then(rust_cfg_arguments)
+        .is_some_and(|args| {
+            matches!(args.as_slice(), [predicate] if rust_cfg_predicate_is_test(predicate, source))
+        })
 }
 
 /// `#![cfg(test)]` written at the top of a file gates the whole file. Inner
@@ -160,8 +189,7 @@ fn rust_attribute_is_cfg_test(body: &str) -> bool {
 fn rust_file_has_inner_cfg_test(root: &Node, source: &[u8]) -> bool {
     let mut cursor = root.walk();
     root.children(&mut cursor).any(|child| {
-        child.kind() == "inner_attribute_item"
-            && rust_attribute_is_cfg_test(&rust_attribute_body(&child, source))
+        child.kind() == "inner_attribute_item" && rust_attribute_is_cfg_test(&child, source)
     })
 }
 
@@ -187,11 +215,13 @@ fn rust_is_test(def_node: &Node, source: &[u8]) -> bool {
             | "type_item"
             | "macro_definition"
             | "function_signature_item" => {
-                for body in rust_outer_attributes(&node, source) {
-                    if rust_attribute_is_cfg_test(&body) {
+                for attribute in rust_outer_attributes(&node) {
+                    if rust_attribute_is_cfg_test(&attribute, source) {
                         return true;
                     }
-                    if node.kind() == "function_item" && rust_attribute_is_test_marker(&body) {
+                    if node.kind() == "function_item"
+                        && rust_attribute_is_test_marker(&rust_attribute_body(&attribute, source))
+                    {
                         return true;
                     }
                 }

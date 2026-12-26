@@ -7,6 +7,7 @@
 
 ### Fixed
 
+- Rust parser and MCP service mapping treat `test` in `cfg(all(...))` as a predicate, not text inside a string literal; comments and literal parentheses no longer hide real test gates. The next `codesage index` reparses files and refreshes feature mapping.
 - Model downloads work behind an HTTP proxy on a machine that cannot resolve outside names. CodeSage resolved the host itself and asked the proxy to connect to an IP address.
 - `codesage from-trace` reads Python exception groups, such as those of `asyncio.TaskGroup`: one stack per traceback, sub-exceptions before their group. It skipped their frames, and reported none when the trace held no other.
 
