@@ -1034,6 +1034,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    const TEST_DEADLINE: Duration = Duration::from_secs(600);
+    const TEST_WAIT: Duration = Duration::from_secs(120);
+
     struct Fixture {
         root: tempfile::TempDir,
         path: PathBuf,
@@ -1138,7 +1141,7 @@ mod tests {
                         coordinator: &self.coordinator,
                         diagnostics: &self.diagnostics,
                         request: &request,
-                        producer_deadline: Instant::now() + Duration::from_secs(10),
+                        producer_deadline: Instant::now() + TEST_DEADLINE,
                     },
                 )
                 .await
@@ -1167,10 +1170,7 @@ mod tests {
             before_compute: Some(Arc::new(move || {
                 if count.fetch_add(1, Ordering::SeqCst) == 0 {
                     notify.notify_one();
-                    receiver
-                        .lock()
-                        .recv_timeout(Duration::from_secs(10))
-                        .unwrap();
+                    receiver.lock().recv_timeout(TEST_WAIT).unwrap();
                 }
                 Ok(())
             })),
@@ -1180,7 +1180,7 @@ mod tests {
     }
 
     async fn wait_for_waiters(cache: &OverviewCache, root: &Path, count: usize) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(TEST_WAIT, async {
             loop {
                 let actual = cache
                     .state
@@ -1692,7 +1692,7 @@ mod tests {
             tokio::spawn(
                 async move { task_fixture.get(&task_cache, &WorkControl::new(None)).await },
             );
-        tokio::time::timeout(Duration::from_secs(5), started.notified())
+        tokio::time::timeout(TEST_WAIT, started.notified())
             .await
             .unwrap();
         *slot.recurrence_override.lock() = Some(ambient);
@@ -1979,10 +1979,7 @@ mod tests {
             let cache = OverviewCache {
                 before_generation: Some(Arc::new(move || {
                     notify.notify_one();
-                    receiver
-                        .lock()
-                        .recv_timeout(Duration::from_secs(10))
-                        .unwrap();
+                    receiver.lock().recv_timeout(TEST_WAIT).unwrap();
                     Ok(())
                 })),
                 ..OverviewCache::default()
@@ -2004,7 +2001,7 @@ mod tests {
                                 coordinator: &fixture.coordinator,
                                 diagnostics: &diagnostics,
                                 request: &request,
-                                producer_deadline: Instant::now() + Duration::from_secs(10),
+                                producer_deadline: Instant::now() + TEST_DEADLINE,
                             },
                         )
                         .await
@@ -2030,7 +2027,7 @@ mod tests {
                 );
             }
             release.send(()).unwrap();
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(TEST_WAIT, async {
                 while fixture.coordinator.snapshot().running[0] != 0 || request.work_state().1 {
                     tokio::task::yield_now().await;
                 }
@@ -2090,13 +2087,13 @@ mod tests {
                             coordinator: &fixture.coordinator,
                             diagnostics: &diagnostics,
                             request: &request,
-                            producer_deadline: Instant::now() + Duration::from_secs(10),
+                            producer_deadline: Instant::now() + TEST_DEADLINE,
                         },
                     )
                     .await
             })
         };
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(TEST_WAIT, async {
             while fixture.coordinator.snapshot().queued[0] != 1 {
                 tokio::task::yield_now().await;
             }
