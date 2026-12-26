@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.66.0] - 2026-12-26
+
 ### Changed
 
 - Model downloads use the system's `curl`, 7.68 or newer, and the first download of a model needs it. Without it, the error prints the `hf download` command that fills the cache. Cached models need no `curl`.
@@ -1883,5 +1885,7 @@ Initial public release.
 
 [0.65.7]: https://github.com/iliaal/codesage/releases/tag/v0.65.7
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.8...HEAD
 [0.65.8]: https://github.com/iliaal/codesage/releases/tag/v0.65.8
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.66.0...HEAD
+[0.66.0]: https://github.com/iliaal/codesage/releases/tag/v0.66.0
