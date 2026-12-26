@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
       # taiki-e/install-action downloads a pre-built binary, faster than
       # `cargo install --locked cargo-audit` which has to compile from source.
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-audit
       - run: cargo audit
