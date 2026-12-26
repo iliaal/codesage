@@ -11,6 +11,7 @@
 - `find-references` and impact analysis include awaited TypeScript calls with type arguments, such as `await svc.verify<string>("x")`. In one frontend project 243 of 231,682 calls were missing. The next `codesage index` reparses every file once.
 - Rust test detection and MCP service mapping read `test` in `cfg(all(...))` as a predicate, not as text inside a string literal, and find test gates that a comment or a literal parenthesis hid.
 - Git hooks index a commit or branch switch that happens while an earlier hook run is still indexing. They skipped it, and the index stayed behind until the next hook: after 9 of 60 bursts of two to five quick commits, now after none of 200. Rerun `codesage install-hooks` in each project to update its hooks.
+- Two git hooks that start at the same moment no longer index at the same time on Ubuntu 25.10 and later, whose `mkdir` can report success to both.
 - Git hooks started by Husky update the git history also when the index pass fails.
 - Model downloads work behind an HTTP proxy on a machine that cannot resolve outside names. CodeSage resolved the host itself and asked the proxy to connect to an IP address.
 - `codesage from-trace` reads Python exception groups, such as those of `asyncio.TaskGroup`: one stack per traceback, sub-exceptions before their group. It skipped their frames, and reported none when the trace held no other.

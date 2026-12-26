@@ -270,20 +270,27 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
            case $args in *\"$(dirname \"$0\")/\"*|{hook_run_patterns}) return 0 ;; esac\n\
            return 1\n\
          }}\n\
-         [ -n \"$(find \"$lockdir.reap\" -mmin +{stale_min} 2>/dev/null)\" ] && rmdir \"$lockdir.reap\" 2>/dev/null\n\
+         [ -n \"$(find \"$lockdir.reap\" -mmin +{stale_min} 2>/dev/null)\" ] && rm -f \"$lockdir.reap/owner\" && rmdir \"$lockdir.reap\" 2>/dev/null\n\
          # The reap is logged by whoever renamed the lock away, even if a\n\
          # plain `mkdir` from another fire wins the re-creation: that fire\n\
          # runs, this one skips, and the tree is covered either way. For a\n\
          # pidless lock the pid re-read compares empty to empty: it only\n\
          # proves no pid appeared since the first look, not identity.\n\
+         # The `mkdir` of uutils coreutils (Ubuntu 25.10 and later) can report\n\
+         # success to two callers that create a directory at the same moment.\n\
+         # The file that the shell creates exclusively in it decides.\n\
+         own_dir() {{\n\
+           mkdir \"$1\" 2>/dev/null && ( set -C; : >\"$2\" ) 2>/dev/null\n\
+         }}\n\
          claim_lock() {{\n\
-           mkdir \"$lockdir.reap\" 2>/dev/null || return 1\n\
+           own_dir \"$lockdir.reap\" \"$lockdir.reap/owner\" || return 1\n\
            claimed=1\n\
            if [ \"$(head -c 32 \"$pidfile\" 2>/dev/null)\" = \"$1\" ] && mv \"$lockdir\" \"$lockdir.dead.$$\" 2>/dev/null; then\n\
              rm -rf \"$lockdir.dead.$$\"\n\
              echo \"[$(date)] $(basename \"$0\") reaped $2 lock${{1:+ pid=$1}}\" >&3\n\
-             mkdir \"$lockdir\" 2>/dev/null && claimed=0\n\
+             own_dir \"$lockdir\" \"$pidfile\" && claimed=0\n\
            fi\n\
+           rm -f \"$lockdir.reap/owner\"\n\
            rmdir \"$lockdir.reap\" 2>/dev/null\n\
            return \"$claimed\"\n\
          }}\n\
@@ -293,7 +300,7 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
              lockpid=\"$(head -c 32 \"$pidfile\" 2>/dev/null)\"\n\
              case $lockpid in ''|*[!0-9]*) lockpid=\"\" ;; esac\n\
            fi\n\
-           if mkdir \"$lockdir\" 2>/dev/null; then\n\
+           if own_dir \"$lockdir\" \"$pidfile\"; then\n\
              return 0\n\
            elif [ -n \"$lockpid\" ] && ! hook_alive \"$lockpid\" && claim_lock \"$lockpid\" dead; then\n\
              return 0\n\
@@ -403,6 +410,7 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
            # Another run may have ended, or the tree changed, before the lock was\n\
            # taken: only a tree read under the lock may name the stamp.\n\
            rc=0\n\
+           rmdir \"$lockdir/again\" 2>/dev/null || :\n\
            read_tree || run_passes\n\
            until release_lock; do\n\
              rmdir \"$lockdir/again\" || break\n\
@@ -1528,7 +1536,7 @@ mod tests {
             "the winner must record its pid inside the lock:\n{body}"
         );
         assert!(
-            body.contains("mkdir \"$lockdir.reap\" 2>/dev/null || return 1")
+            body.contains("own_dir \"$lockdir.reap\" \"$lockdir.reap/owner\" || return 1")
                 && body.contains(
                     "[ \"$(head -c 32 \"$pidfile\" 2>/dev/null)\" = \"$1\" ] && mv \"$lockdir\" \"$lockdir.dead.$$\" 2>/dev/null"
                 ),
@@ -1627,59 +1635,88 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn post_commit_hook_concurrent_fires_reap_a_dead_lock_exactly_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        git_repo_with_one_commit(root);
-        let hook = install_hook_with_stub(root, "#!/bin/sh\nsleep 1\nexit 0\n");
-        let log = root.join(".codesage/hooks.log");
-        let lockdir = root.join(".codesage/hook-index.lock");
-        std::fs::create_dir_all(&lockdir).unwrap();
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let dead = child.id();
-        child.wait().unwrap();
-        std::fs::write(lockdir.join("pid"), dead.to_string()).unwrap();
-
-        const FIRES: usize = 6;
-        let children: Vec<_> = (0..FIRES)
-            .map(|_| {
-                std::process::Command::new(&hook)
-                    .current_dir(root)
-                    .spawn()
-                    .unwrap()
-            })
-            .collect();
-        for mut c in children {
-            assert!(c.wait().unwrap().success());
-        }
-        wait_for_log(&log, "hook exit=0");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let content = loop {
-            let c = std::fs::read_to_string(&log).unwrap_or_default();
-            let settled = c.matches("hook exit=").count()
-                + c.matches("another index already running").count();
-            if settled >= FIRES || std::time::Instant::now() >= deadline {
-                break c;
+        use std::os::unix::fs::PermissionsExt;
+        // The second `mkdir` behaves like the one of uutils: it also succeeds
+        // when another process creates the directory after its first look.
+        for uutils in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            git_repo_with_one_commit(root);
+            let hook = install_hook_with_stub(root, "#!/bin/sh\nsleep 1\nexit 0\n");
+            let bin = tempfile::tempdir().unwrap();
+            let path = std::env::var("PATH").unwrap();
+            if uutils {
+                let mkdir = bin.path().join("mkdir");
+                std::fs::write(
+                    &mkdir,
+                    format!(
+                        "#!/bin/sh\n[ -e \"$1\" ] && exit 1\n\
+                         case $1 in */hook-index.lock) sleep 0.3 ;; esac\n\
+                         PATH='{path}'\nmkdir \"$1\" 2>/dev/null || [ -d \"$1\" ]\n"
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&mkdir, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        };
-        assert_eq!(
-            content.matches("hook start").count(),
-            1,
-            "exactly one fire may claim the dead lock:\n{content}"
-        );
-        assert_eq!(content.matches("reaped dead lock").count(), 1, "{content}");
-        assert_eq!(
-            content.matches("another index already running").count(),
-            FIRES - 1,
-            "{content}"
-        );
-        assert_eq!(content.matches("hook exit=").count(), 1, "{content}");
-        assert!(
-            std::fs::read_dir(root.join(".codesage"))
-                .unwrap()
-                .all(|e| !e.unwrap().file_name().to_string_lossy().contains(".dead.")),
-            "no graveyard directory left behind"
-        );
+            let log = root.join(".codesage/hooks.log");
+            let lockdir = root.join(".codesage/hook-index.lock");
+            std::fs::create_dir_all(&lockdir).unwrap();
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let dead = child.id();
+            child.wait().unwrap();
+            std::fs::write(lockdir.join("pid"), dead.to_string()).unwrap();
+
+            const FIRES: usize = 6;
+            let children: Vec<_> = (0..FIRES)
+                .map(|_| {
+                    std::process::Command::new(&hook)
+                        .current_dir(root)
+                        .env("PATH", format!("{}:{path}", bin.path().display()))
+                        .spawn()
+                        .unwrap()
+                })
+                .collect();
+            for mut c in children {
+                assert!(c.wait().unwrap().success());
+            }
+            wait_for_log(&log, "hook exit=0");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while lockdir.exists() {
+                assert!(std::time::Instant::now() < deadline, "the lock stayed");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let content = std::fs::read_to_string(&log).unwrap();
+            // A fire that asked for another look may cost its winner a second run.
+            let winners: std::collections::HashSet<_> = content
+                .lines()
+                .filter_map(|line| line.split_once("hook start pid="))
+                .map(|(_, pid)| pid)
+                .collect();
+            assert_eq!(
+                winners.len(),
+                1,
+                "one fire may claim the dead lock:\n{content}"
+            );
+            assert_eq!(content.matches("reaped dead lock").count(), 1, "{content}");
+            assert_eq!(
+                content.matches("another index already running").count(),
+                FIRES - 1,
+                "{content}"
+            );
+            assert_eq!(
+                content.matches("hook exit=").count(),
+                content.matches("hook start").count(),
+                "{content}"
+            );
+            assert!(
+                std::fs::read_dir(root.join(".codesage")).unwrap().all(|e| {
+                    let name = e.unwrap().file_name();
+                    let name = name.to_string_lossy();
+                    !name.contains(".dead.") && !name.contains(".reap")
+                }),
+                "no graveyard or mutex directory left behind"
+            );
+        }
     }
 
     #[cfg(unix)]
