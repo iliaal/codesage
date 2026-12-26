@@ -27,9 +27,9 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::hf_cache::{Cache, Repo};
 use anyhow::{Context, Result, bail, ensure};
 use codesage_protocol::work::{CancelRegistration, WorkControl, WorkStopped};
-use hf_hub::{Cache, Repo};
 use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::{ALL_VERSIONS, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use rustls_pki_types::ServerName;
@@ -488,11 +488,7 @@ impl HfClient {
     ) -> Result<PathBuf> {
         validate_commit_hash(commit_hash)
             .with_context(|| format!("invalid snapshot commit hash {commit_hash:?}"))?;
-        let pinned_repo = Repo::with_revision(
-            repo_id.to_string(),
-            hf_hub::RepoType::Model,
-            commit_hash.to_string(),
-        );
+        let pinned_repo = Repo::with_revision(repo_id.to_string(), commit_hash.to_string());
         let cache_repo = self.cache.repo(pinned_repo.clone());
         let mut pointer_path = cache_repo.pointer_path(commit_hash);
         pointer_path.push(filename);
@@ -3641,11 +3637,7 @@ mod tests {
             }
         });
 
-        let repo = Repo::with_revision(
-            "test/redir-model".to_string(),
-            hf_hub::RepoType::Model,
-            "rev1".to_string(),
-        );
+        let repo = Repo::with_revision("test/redir-model".to_string(), "rev1".to_string());
         let deadline = Instant::now() + Duration::from_secs(5);
 
         let strict_client = HfClient::with_parts(
@@ -3800,11 +3792,7 @@ mod tests {
         });
 
         let client = HfClient::with_parts(cache, format!("http://{addr}"), None).unwrap();
-        let repo = Repo::with_revision(
-            "test/resume-model".to_string(),
-            hf_hub::RepoType::Model,
-            "rev1".to_string(),
-        );
+        let repo = Repo::with_revision("test/resume-model".to_string(), "rev1".to_string());
 
         let first_err = client
             .download(&repo, "model.onnx", Instant::now() + Duration::from_secs(5))
@@ -3916,11 +3904,7 @@ mod tests {
             }
         });
 
-        let repo_a = Repo::with_revision(
-            "test/corrupt-part".to_string(),
-            hf_hub::RepoType::Model,
-            "rev1".to_string(),
-        );
+        let repo_a = Repo::with_revision("test/corrupt-part".to_string(), "rev1".to_string());
         let blobs_a = dir.path().join("hub/models--test--corrupt-part/blobs");
         std::fs::create_dir_all(&blobs_a).unwrap();
         let corrupt_full = vec![b'X'; payload.len()];
@@ -4003,11 +3987,8 @@ mod tests {
             }
         });
 
-        let repo_b = Repo::with_revision(
-            "test/opaque-no-provenance".to_string(),
-            hf_hub::RepoType::Model,
-            "rev1".to_string(),
-        );
+        let repo_b =
+            Repo::with_revision("test/opaque-no-provenance".to_string(), "rev1".to_string());
         let client_b = HfClient::with_parts(cache, format!("http://{addr_b}"), None).unwrap();
         let blobs_b = dir
             .path()
@@ -4115,11 +4096,7 @@ mod tests {
             }
         });
 
-        let repo_w = Repo::with_revision(
-            "test/weak-etag".to_string(),
-            hf_hub::RepoType::Model,
-            "rev1".to_string(),
-        );
+        let repo_w = Repo::with_revision("test/weak-etag".to_string(), "rev1".to_string());
         let client_w =
             HfClient::with_parts(cache.clone(), format!("http://{addr_w}"), None).unwrap();
         let blobs_w = dir.path().join("hub/models--test--weak-etag/blobs");
@@ -4274,11 +4251,8 @@ mod tests {
                 }
             });
 
-            let repo = Repo::with_revision(
-                format!("test/opaque-{bad_206_mode}"),
-                hf_hub::RepoType::Model,
-                "rev1".to_string(),
-            );
+            let repo =
+                Repo::with_revision(format!("test/opaque-{bad_206_mode}"), "rev1".to_string());
             let client =
                 HfClient::with_parts(cache.clone(), format!("http://{addr}"), None).unwrap();
 
@@ -4412,16 +4386,8 @@ mod tests {
         });
 
         let client = HfClient::with_parts(cache, format!("http://{addr}"), None).unwrap();
-        let repo_1 = Repo::with_revision(
-            "test/weak-commits".to_string(),
-            hf_hub::RepoType::Model,
-            "rev1".to_string(),
-        );
-        let repo_2 = Repo::with_revision(
-            "test/weak-commits".to_string(),
-            hf_hub::RepoType::Model,
-            "rev2".to_string(),
-        );
+        let repo_1 = Repo::with_revision("test/weak-commits".to_string(), "rev1".to_string());
+        let repo_2 = Repo::with_revision("test/weak-commits".to_string(), "rev2".to_string());
 
         let snap_1 = client
             .download(
@@ -4572,11 +4538,7 @@ mod tests {
         });
 
         let client = HfClient::with_parts(cache, format!("http://{addr}"), None).unwrap();
-        let repo = Repo::with_revision(
-            "test/shared-opaque".to_string(),
-            hf_hub::RepoType::Model,
-            "rev1".to_string(),
-        );
+        let repo = Repo::with_revision("test/shared-opaque".to_string(), "rev1".to_string());
 
         // 1. Interrupt file_a.bin mid-transfer (leaves scoped `.part` + provenance for file_a.bin).
         assert!(
@@ -4700,11 +4662,7 @@ mod tests {
             }
         });
 
-        let repo = Repo::with_revision(
-            "test/legacy-snapshot".to_string(),
-            hf_hub::RepoType::Model,
-            "rev1".to_string(),
-        );
+        let repo = Repo::with_revision("test/legacy-snapshot".to_string(), "rev1".to_string());
         let model_root = dir.path().join("hub/models--test--legacy-snapshot");
         let blobs_dir = model_root.join("blobs");
         let snap_dir = model_root.join(format!("snapshots/{VALID_COMMIT}"));
@@ -4855,11 +4813,7 @@ mod tests {
 
         // Test both (a) strong SHA-256 reuse path and (b) opaque/weak deduplication path.
         for model_name in ["test/sha256-case", "test/opaque-case"] {
-            let repo = Repo::with_revision(
-                model_name.to_string(),
-                hf_hub::RepoType::Model,
-                "rev1".to_string(),
-            );
+            let repo = Repo::with_revision(model_name.to_string(), "rev1".to_string());
             let dir_name = model_name.replace('/', "--");
             let blobs_dir = dir.path().join(format!("hub/models--{dir_name}/blobs"));
             std::fs::create_dir_all(&blobs_dir).unwrap();
@@ -5671,11 +5625,7 @@ mod tests {
         std::fs::write(snap_b.join("tokenizer.json"), b"tok-b").unwrap();
         std::fs::create_dir_all(repo_dir.join("refs")).unwrap();
         std::fs::write(repo_dir.join("refs").join(COMMIT_A), COMMIT_B).unwrap();
-        let exact_repo = Repo::with_revision(
-            repo_id.to_string(),
-            hf_hub::RepoType::Model,
-            COMMIT_A.to_string(),
-        );
+        let exact_repo = Repo::with_revision(repo_id.to_string(), COMMIT_A.to_string());
         let offline_client =
             HfClient::with_parts(Cache::new(hub_root), "http://127.0.0.1:1".into(), None).unwrap();
         let resolved = offline_client

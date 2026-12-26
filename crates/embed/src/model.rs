@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::hf_cache::{Cache, Repo};
 use anyhow::{Context, Result, ensure};
-use hf_hub::{Repo, RepoType};
 use ort::environment::Environment;
 use ort::session::{Session, builder::GraphOptimizationLevel};
 pub use tokenizers::{Encoding, Tokenizer};
@@ -299,13 +299,11 @@ fn hf_with_deadline_timeout<T: Send + 'static>(
 
 /// The HuggingFace client every download and file-list probe shares, built
 /// from the same [`hf_cache_from_env`] root the cached-only probe
-/// ([`cached_model_artifacts`]) consults. Never `hf_hub::api::sync::Api::new`,
-/// whose `Cache::default` panics HOME-less (`dirs::home_dir().expect(..)`) and
-/// ignores `HF_HOME`, and whose default `ureq::Agent` sets every timeout to
-/// `None`. Unresolvable environments (neither `HF_HOME` nor `HOME` set) are an
-/// error naming both variables, raised here rather than as a worker-thread
-/// panic surfacing as a misleading `RecvTimeoutError::Disconnected`.
-fn hf_api_from_cache_opt(cache: Option<hf_hub::Cache>) -> Result<crate::hf_client::HfClient> {
+/// ([`cached_model_artifacts`]) consults. Unresolvable environments (neither
+/// `HF_HOME` nor `HOME` set) are an error naming both variables, raised here
+/// rather than as a worker-thread panic surfacing as a misleading
+/// `RecvTimeoutError::Disconnected`.
+fn hf_api_from_cache_opt(cache: Option<Cache>) -> Result<crate::hf_client::HfClient> {
     let Some(cache) = cache else {
         anyhow::bail!(
             "cannot resolve the HuggingFace cache directory: HF_HOME is unset and HOME is \
@@ -323,7 +321,7 @@ fn hf_api() -> Result<crate::hf_client::HfClient> {
 
 fn hf_repo(model: String, revision: Option<String>) -> Repo {
     if let Some(revision) = revision {
-        Repo::with_revision(model, RepoType::Model, revision)
+        Repo::with_revision(model, revision)
     } else {
         Repo::model(model)
     }
@@ -338,7 +336,7 @@ fn hf_get_model_file(
 }
 
 fn hf_get_model_file_in_cache(
-    cache: Option<hf_hub::Cache>,
+    cache: Option<Cache>,
     model: &str,
     revision: Option<&str>,
     artifact: &'static str,
@@ -359,7 +357,7 @@ fn hf_get_model_file_in_cache(
 }
 
 fn hf_get_model_file_at_commit_in_cache(
-    cache: Option<hf_hub::Cache>,
+    cache: Option<Cache>,
     model: &str,
     commit: &str,
     artifact: &'static str,
@@ -405,7 +403,7 @@ fn hf_get_model_file_with(
 /// embeds `revision/<rev>`, so the answer is for the pinned snapshot, not
 /// `main`). One metadata request; does not download anything.
 fn hf_sidecar_listed_in_cache(
-    cache: Option<hf_hub::Cache>,
+    cache: Option<Cache>,
     model: &str,
     revision: Option<&str>,
 ) -> Result<bool> {
@@ -2827,12 +2825,11 @@ fn cached_model_artifacts_in_hub(
 ) -> Option<ModelArtifacts> {
     let (repo, commit_hash) = match revision {
         Some(revision) if is_valid_snapshot_commit(revision) => (
-            Repo::with_revision(repo_id.to_string(), RepoType::Model, revision.to_string()),
+            Repo::with_revision(repo_id.to_string(), revision.to_string()),
             revision.to_string(),
         ),
         Some(revision) => {
-            let repo =
-                Repo::with_revision(repo_id.to_string(), RepoType::Model, revision.to_string());
+            let repo = Repo::with_revision(repo_id.to_string(), revision.to_string());
             let commit_hash = cached_ref_target(hub_root, &repo)?;
             if !is_valid_snapshot_commit(&commit_hash) {
                 return None;
@@ -2848,7 +2845,7 @@ fn cached_model_artifacts_in_hub(
             (repo, commit_hash)
         }
     };
-    let snapshot = hf_hub::Cache::new(hub_root.to_path_buf())
+    let snapshot = Cache::new(hub_root.to_path_buf())
         .repo(repo)
         .pointer_path(&commit_hash);
     let existing = |rel: &str| {
@@ -2871,7 +2868,7 @@ fn cached_model_artifacts_in_hub(
     })
 }
 
-/// Match hf-hub's HF_HOME precedence without Cache::default's HOME-less panic.
+/// Match hf-hub's HF_HOME precedence; `None` without HOME, never a panic.
 /// Non-UTF-8 HF_HOME falls back to HOME; no passwd lookup is attempted.
 /// Shared by the fetcher, cache-only probes, memo keys, and unpinned ref
 /// observer so every cache operation watches the exact same hub directory.
@@ -2904,12 +2901,12 @@ fn hf_cache_root_from_env() -> Option<PathBuf> {
 fn hf_cache_from_env_values(
     hf_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
-) -> Option<hf_hub::Cache> {
-    hf_cache_root_from_env_values(hf_home, home).map(hf_hub::Cache::new)
+) -> Option<Cache> {
+    hf_cache_root_from_env_values(hf_home, home).map(Cache::new)
 }
 
-fn hf_cache_from_env() -> Option<hf_hub::Cache> {
-    hf_cache_root_from_env().map(hf_hub::Cache::new)
+fn hf_cache_from_env() -> Option<Cache> {
+    hf_cache_root_from_env().map(Cache::new)
 }
 
 const ONNX_ARTIFACT: &str = "onnx/model.onnx";
@@ -2982,7 +2979,6 @@ struct ArtifactMemo {
 // Memoize snapshot paths to avoid repeated hub-client construction on queries.
 // Refetches preserve paths; content digests separately track size and mtime.
 // Follow symlinks when checking existence so deleted blobs invalidate the memo.
-// hf-hub cannot replace dangling snapshot links (EEXIST); those require removal.
 static ARTIFACT_PATHS: OnceLock<Mutex<HashMap<ArtifactKey, ArtifactMemo>>> = OnceLock::new();
 
 fn artifact_paths_memo() -> &'static Mutex<HashMap<ArtifactKey, ArtifactMemo>> {
@@ -3366,7 +3362,7 @@ fn resolve_model_artifacts_at(
     expectation: SidecarExpectation,
 ) -> Result<ModelArtifacts> {
     let hub_root = hf_cache_root_from_env();
-    let cache = hub_root.clone().map(hf_hub::Cache::new);
+    let cache = hub_root.clone().map(Cache::new);
     let (tokenizer, onnx, onnx_data) = resolve_hf_artifact_paths_with_revision(
         HfArtifactRequest {
             hub_root: hub_root.as_deref(),
@@ -8008,14 +8004,10 @@ pub(crate) mod tests {
         panic!("the file list must not be consulted when the sidecar fetch succeeds")
     }
 
-    /// The error hf-hub's `get` returns when the snapshot path is a dangling
-    /// symlink: `symlink_or_rename` sees `!dst.exists()`, then `symlink`
-    /// fails with `EEXIST` on the occupied name.
+    /// A refetch that fails on the occupied name of a dangling snapshot link.
     fn hf_dangling_symlink_error(artifact: &str) -> anyhow::Error {
-        anyhow::Error::from(hf_hub::api::sync::ApiError::IoError(std::io::Error::from(
-            std::io::ErrorKind::AlreadyExists,
-        )))
-        .context(format!("failed to download {artifact}"))
+        anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+            .context(format!("failed to download {artifact}"))
     }
 
     #[test]
@@ -8184,10 +8176,8 @@ pub(crate) mod tests {
         );
 
         // A snapshot symlink over a deleted blob is a miss too: the entry
-        // must be dropped. Recovery is not asserted because production has
-        // none here: hf-hub's `symlink_or_rename` fails with EEXIST on the
-        // dangling name, so the refetch surfaces that error and nothing is
-        // memoized until the link is removed by hand.
+        // must be dropped, and a failed refetch surfaces its error and
+        // memoizes nothing.
         fs::remove_file(&first.1).unwrap();
         std::os::unix::fs::symlink(root.path().join("gone-blob"), &first.1).unwrap();
         graph_symlink_dangling.set(true);
@@ -9498,7 +9488,7 @@ pub(crate) mod tests {
         });
 
         let client = crate::hf_client::HfClient::with_parts(
-            hf_hub::Cache::new(hf_home.path().join("hub")),
+            Cache::new(hf_home.path().join("hub")),
             format!("http://{addr}"),
             None,
         )
@@ -9597,7 +9587,7 @@ pub(crate) mod tests {
 
         let (connect_pending_tx, connect_pending_rx) = mpsc::sync_channel::<()>(1);
         let client = crate::hf_client::HfClient::with_parts(
-            hf_hub::Cache::new(hf_home.path().join("hub")),
+            Cache::new(hf_home.path().join("hub")),
             format!("http://{addr}"),
             None,
         )
@@ -9738,7 +9728,7 @@ pub(crate) mod tests {
         });
 
         let client = crate::hf_client::HfClient::with_parts(
-            hf_hub::Cache::new(hf_home.path().join("hub")),
+            Cache::new(hf_home.path().join("hub")),
             format!("http://{addr}"),
             None,
         )
@@ -9935,7 +9925,7 @@ pub(crate) mod tests {
         });
 
         let client = crate::hf_client::HfClient::with_parts(
-            hf_hub::Cache::new(hf_home.path().join("hub")),
+            Cache::new(hf_home.path().join("hub")),
             format!("http://{addr}"),
             Some("test-secret-token".to_string()),
         )
@@ -10256,7 +10246,7 @@ pub(crate) mod tests {
         });
 
         let client = crate::hf_client::HfClient::with_parts(
-            hf_hub::Cache::new(hf_home.path().join("hub")),
+            Cache::new(hf_home.path().join("hub")),
             format!("http://{addr}"),
             None,
         )
@@ -10345,7 +10335,7 @@ pub(crate) mod tests {
         });
 
         let client = crate::hf_client::HfClient::with_parts(
-            hf_hub::Cache::new(hf_home.path().join("hub")),
+            Cache::new(hf_home.path().join("hub")),
             format!("http://{addr}"),
             None,
         )
