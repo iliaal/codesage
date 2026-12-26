@@ -1045,7 +1045,7 @@ pub fn survey_coverage(root: &Path, exclude_patterns: &[String]) -> Result<Cover
     let probe_extensionless =
         |path: &Path, rel_path: &str, meta_len: Option<u64>| -> Option<Language> {
             if !is_extensionless(path)
-                || meta_len.is_some_and(|len| len > MAX_INDEXABLE_FILE_BYTES || len < 2)
+                || meta_len.is_some_and(|len| !(2..=MAX_INDEXABLE_FILE_BYTES).contains(&len))
             {
                 return None;
             }

@@ -2962,7 +2962,7 @@ mod tests {
         raw.truncate(2);
         assert_eq!(raw.len(), 2);
         for row in &mut raw {
-            row.from_file = "x".repeat(WalkCache::MAX_REFERENCE_BYTES + 1);
+            row.from_file = "x".repeat(WalkCache::MAX_REFERENCE_BYTES + 1) + ".js";
         }
         let expected = resolve_references_to_symbol(&db, &symbols[0], raw.clone(), None).unwrap();
         assert!(expected.is_empty());
