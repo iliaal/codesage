@@ -89,17 +89,26 @@ pub fn find_references_with_budget(
     // itself a definition's name or qualified name (or matched nothing) is
     // queried as written, so a qualified input keeps its narrower rows; a
     // `sym:` handle or other grammar form is queried by the definitions'
-    // source spellings, including native ABI names where they differ. The
-    // disclosure (`definition_count`, `ambiguous`, `note`, `to`) then covers
+    // source spellings, including native ABI names where they differ. So is a
+    // PHP function or member by its qualified name, which no call site
+    // spells. The disclosure (`definition_count`, `ambiguous`, `note`, `to`) then covers
     // every definition behind those spellings, not only the ones the input
     // resolved to; `target` alone keeps the input's own resolution.
     let spelling = req.symbol_name.trim();
-    let as_written = definitions.is_empty()
-        || definitions
-            .iter()
-            .any(|s| s.name == spelling || s.qualified_name == spelling);
+    let php_member = spelling.contains('\\')
+        && !definitions.is_empty()
+        && !definitions.iter().any(crate::bundle::is_php_class_like);
+    let as_written = !php_member
+        && (definitions.is_empty()
+            || definitions
+                .iter()
+                .any(|s| s.name == spelling || s.qualified_name == spelling));
+    let mut caches = EvidenceCaches::new(db);
     let mut results = if as_written {
         let mut rows = db.find_references(spelling, req.kind)?;
+        if spelling.contains('\\') {
+            extend_php_bare_class_references(db, &mut caches, &definitions, req.kind, &mut rows)?;
+        }
         if !is_qualified_symbol_name(spelling) {
             for definition in &definitions {
                 crate::construction::extend_php_qualified_references(db, definition, &mut rows)?;
@@ -134,7 +143,6 @@ pub fn find_references_with_budget(
         rows
     };
     let definition_count = definitions.len();
-    let mut caches = EvidenceCaches::new(db);
     // Rows spelled with a Rust `use` alias of a definition stay only when
     // their `to` resolves to one of the definitions.
     let mut aliased = HashSet::new();
@@ -294,6 +302,52 @@ pub fn find_references_with_budget(
         to_resolution,
         target: Some(target),
     })
+}
+
+/// Add the rows that spell one of the PHP classes in `definitions` by its bare
+/// name and bind to it under PHP's own rule (a `use` clause, the caller's
+/// namespace, or the class's own file). They share no spelling with the
+/// qualified name, and a bare row that names another class stays out.
+fn extend_php_bare_class_references(
+    db: &Database,
+    caches: &mut EvidenceCaches<'_>,
+    definitions: &[Symbol],
+    kind: Option<ReferenceKind>,
+    rows: &mut Vec<Reference>,
+) -> Result<()> {
+    let classes: Vec<&Symbol> = definitions
+        .iter()
+        .filter(|s| crate::bundle::is_php_class_like(s))
+        .collect();
+    let mut binds: HashMap<String, bool> = HashMap::new();
+    for name in distinct_sorted(classes.iter().map(|s| s.name.as_str())) {
+        let named: Vec<&Symbol> = classes.iter().copied().filter(|s| s.name == name).collect();
+        binds.clear();
+        for row in db.find_references(name, kind)? {
+            codesage_protocol::work::checkpoint()?;
+            if row.to_name != name {
+                continue;
+            }
+            let bound = match binds.get(&row.from_file) {
+                Some(bound) => *bound,
+                None => {
+                    let bound = crate::bundle::php_bare_name_binds(
+                        db,
+                        &row.from_file,
+                        name,
+                        &named,
+                        &mut || caches.imports(&row.from_file),
+                    )?;
+                    binds.insert(row.from_file.clone(), bound);
+                    bound
+                }
+            };
+            if bound {
+                rows.push(row);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Definition handles carried on a `find_references` envelope. Wider than the
@@ -901,9 +955,9 @@ impl<'a> EvidenceCaches<'a> {
     /// Evidence that `candidate` is the definition `spelling` at `caller_file`
     /// refers to, beyond being the only one with that name: a qualified
     /// spelling that matches, the caller's own file, an import edge into the
-    /// symbol, an import or type reference naming its owner, or (C/C++) an
-    /// include of the header that pairs with its file (`util.h` for
-    /// `util.c`). Header statics already required an indexed include path
+    /// symbol, an import or type reference naming its owner, a bare PHP class
+    /// name, or (C/C++) an include of the header that pairs with its file
+    /// (`util.h` for `util.c`). Header statics already required an indexed include path
     /// during callee resolution.
     fn has_evidence(
         &mut self,
@@ -924,6 +978,10 @@ impl<'a> EvidenceCaches<'a> {
             return Ok(true);
         }
         if candidate.file_path == caller_file || crate::bundle::is_header_static(candidate) {
+            return Ok(true);
+        }
+        // Callee resolution binds a bare PHP class name only by PHP's own rule.
+        if caller_file_is_php(caller_file) && crate::bundle::is_php_class_like(candidate) {
             return Ok(true);
         }
         if crate::bundle::c_abi_function_name(self.db, candidate)? == Some(spelling) {
@@ -977,6 +1035,11 @@ impl<'a> EvidenceCaches<'a> {
         }
         Ok(false)
     }
+}
+
+fn caller_file_is_php(path: &str) -> bool {
+    codesage_parser::detect::detect_language(std::path::Path::new(path))
+        == Some(codesage_protocol::Language::Php)
 }
 
 const SEGMENT_SEPARATORS: [&str; 3] = ["::", "\\", "."];

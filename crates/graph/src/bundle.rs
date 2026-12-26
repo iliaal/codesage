@@ -1502,7 +1502,7 @@ fn resolve_prepared_definitions(
     Ok(resolved)
 }
 
-fn is_php_class_like(symbol: &Symbol) -> bool {
+pub(crate) fn is_php_class_like(symbol: &Symbol) -> bool {
     matches!(
         symbol.kind,
         SymbolKind::Class | SymbolKind::Interface | SymbolKind::Trait | SymbolKind::Enum
@@ -1563,6 +1563,23 @@ fn php_bare_class_bindings(
         })
         .cloned()
         .collect())
+}
+
+/// Whether the bare class name `to_name` in `caller_file` names one of
+/// `classes`; see [`php_bare_class_bindings`].
+pub(crate) fn php_bare_name_binds(
+    db: &Database,
+    caller_file: &str,
+    to_name: &str,
+    classes: &[&Symbol],
+    load_imports: &mut dyn FnMut() -> Result<Arc<CallerImports>>,
+) -> Result<bool> {
+    Ok(
+        codesage_parser::detect::detect_language(std::path::Path::new(caller_file))
+            == Some(Language::Php)
+            && !php_bare_class_bindings(db, caller_file, to_name, classes.to_vec(), load_imports)?
+                .is_empty(),
+    )
 }
 
 fn php_join(namespace: &str, name: &str) -> String {
