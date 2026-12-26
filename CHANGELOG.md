@@ -14,6 +14,9 @@
 - Git hooks started by Husky update the git history also when the index pass fails.
 - Model downloads work behind an HTTP proxy on a machine that cannot resolve outside names. CodeSage resolved the host itself and asked the proxy to connect to an IP address.
 - `codesage from-trace` reads Python exception groups, such as those of `asyncio.TaskGroup`: one stack per traceback, sub-exceptions before their group. It skipped their frames, and reported none when the trace held no other.
+- `codesage from-trace` reads Python `faulthandler` dumps, as printed on a crash or by pytest's `faulthandler_timeout`: innermost frame first, one stack per thread, `Current thread` ahead of the other threads. It listed them outermost first, as one stack, without function names.
+- `codesage from-trace` starts a new stack at the one `logging` prints for `stack_info=True` and at each asyncio `Task.print_stack()`. It joined them to the traceback or stack before them.
+- `codesage from-trace` reads gdb's `py-bt` innermost frame first. It reversed the frames.
 
 ### Security
 
