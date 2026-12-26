@@ -8,6 +8,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -26,6 +27,7 @@ const MAX_REDIRECTS: &str = "10";
 const MAX_REPO_INFO_BYTES: u64 = 10 * 1024 * 1024;
 /// No model file CodeSage loads comes near this; it stops an endless body.
 const MAX_ARTIFACT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_TEMP_ATTEMPTS: usize = 64;
 /// Ubuntu 20.04 ships it.
 const OLDEST_CURL: &str = "7.68";
 
@@ -238,7 +240,8 @@ impl HfClient {
         check_path("revision", repo.revision())?;
         let url = format!("{}/api/{}?blobs=true", self.endpoint, repo.api_url());
         std::fs::create_dir_all(self.cache.path())?;
-        let out = temp_sibling(&self.cache.path().join("repo-info"));
+        let out = reserve_temp_sibling(&self.cache.path().join("repo-info"))
+            .context("creating temporary file for HuggingFace repository info")?;
         let body = self
             .curl(&url, &out, MAX_REPO_INFO_BYTES, None, deadline)
             .and_then(|()| Ok(std::fs::read(&out)?));
@@ -246,6 +249,13 @@ impl HfClient {
         let info: RepoInfo =
             serde_json::from_slice(&body?).context("parsing HuggingFace repository info JSON")?;
         validate_commit_hash(&info.sha)?;
+        let requested = repo.revision();
+        ensure!(
+            validate_commit_hash(requested).is_err() || info.sha == requested,
+            "HuggingFace returned commit {} for {} while exact commit {requested} was requested",
+            info.sha,
+            repo.url()
+        );
         Ok(info)
     }
 
@@ -269,12 +279,6 @@ impl HfClient {
             ),
             _ => {
                 let info = self.repo_info(repo, deadline)?;
-                ensure!(
-                    !exact || info.sha == requested,
-                    "HuggingFace returned commit {} for {filename} while exact commit {requested} \
-                     was requested",
-                    info.sha
-                );
                 let file = info
                     .siblings
                     .into_iter()
@@ -295,6 +299,20 @@ impl HfClient {
                 )
             }
         };
+        let size = size.with_context(|| {
+            let host = host(&self.endpoint);
+            format!(
+                "{host} listed {filename} of {} at commit {commit} with neither a size nor a \
+                 SHA-256; refusing to download an unchecked file (use an HF_ENDPOINT that \
+                 returns file sizes for ?blobs=true, or fill the cache with `hf download`)",
+                repo.url()
+            )
+        })?;
+        ensure!(
+            size <= MAX_ARTIFACT_BYTES,
+            "{filename} of {} is listed as {size} bytes, past the {MAX_ARTIFACT_BYTES}-byte limit",
+            repo.url()
+        );
         // The digest becomes a file name.
         ensure!(
             digest.as_deref().is_none_or(is_sha256_hex),
@@ -338,7 +356,9 @@ impl HfClient {
         remaining(deadline)?;
         let pointer = cache_repo.pointer_path(&commit).join(filename);
         link_snapshot(&blob, &pointer)?;
-        replace(&self.ref_path(repo), |tmp| std::fs::write(tmp, &commit))?;
+        replace(&self.ref_path(repo), |tmp| {
+            write_new(tmp, commit.as_bytes())
+        })?;
         ensure!(
             pointer.exists(),
             "downloaded snapshot path {} does not exist after linking",
@@ -355,7 +375,7 @@ impl HfClient {
         url: &str,
         part: &Path,
         digest: Option<&str>,
-        size: Option<u64>,
+        size: u64,
         lock: &File,
         deadline: Instant,
     ) -> Result<String> {
@@ -365,7 +385,7 @@ impl HfClient {
         // A second round only follows a resumed one that could not be used.
         loop {
             let mut have = std::fs::metadata(part).map_or(0, |m| m.len());
-            if size.is_some_and(|size| have > size) {
+            if have > size {
                 std::fs::remove_file(part)?;
                 have = 0;
             }
@@ -373,14 +393,13 @@ impl HfClient {
             // a range request for what follows it cannot succeed.
             if let Some(expected) = digest
                 && have > 0
-                && size.is_none_or(|size| size == have)
+                && size == have
                 && hash_file(part, deadline)? == expected
             {
                 return Ok(expected.to_string());
             }
             let resumed = have > 0;
-            let limit = size.unwrap_or(MAX_ARTIFACT_BYTES);
-            match self.curl(url, part, limit, Some(lock), deadline) {
+            match self.curl(url, part, size, Some(lock), deadline) {
                 Err(err) if resumed && err.is::<ResumeRefused>() => {
                     std::fs::remove_file(part)?;
                     continue;
@@ -388,11 +407,9 @@ impl HfClient {
                 other => other?,
             }
             let length = std::fs::metadata(part).map_or(0, |m| m.len());
-            if let Some(size) = size {
-                ensure!(length >= size, "ended after {length} of {size} bytes");
-            }
+            ensure!(length >= size, "ended after {length} of {size} bytes");
             let actual = hash_file(part, deadline)?;
-            if size.is_none_or(|size| size == length) && digest.is_none_or(|d| d == actual) {
+            if size == length && digest.is_none_or(|d| d == actual) {
                 return Ok(actual);
             }
             std::fs::remove_file(part)?;
@@ -683,14 +700,55 @@ fn hash_file(path: &Path, deadline: Instant) -> Result<String> {
 fn temp_sibling(path: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let next = NEXT.fetch_add(1, Ordering::Relaxed);
-    path.with_file_name(format!(".tmp-{}-{next}", std::process::id()))
+    let nonce = RandomState::new().hash_one(next);
+    path.with_file_name(format!(".tmp-{}-{nonce:016x}-{next}", std::process::id()))
 }
 
-/// Create a file under a temporary sibling name and rename it over `path`.
-fn replace(path: &Path, create: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
+fn create_temp_sibling_with(
+    mut next_path: impl FnMut() -> PathBuf,
+    mut create: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let tmp = next_path();
+        match create(&tmp) {
+            Ok(()) => return Ok(tmp),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("could not reserve a unique temporary file after {MAX_TEMP_ATTEMPTS} attempts"),
+    ))
+}
+
+fn reserve_temp_sibling(path: &Path) -> std::io::Result<PathBuf> {
+    create_temp_sibling_with(
+        || temp_sibling(path),
+        |tmp| {
+            OpenOptions::new().write(true).create_new(true).open(tmp)?;
+            Ok(())
+        },
+    )
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    if let Err(err) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Create a file under a unique temporary sibling name and rename it over `path`.
+/// `create` must fail with `AlreadyExists` without overwriting an existing entry.
+fn replace(path: &Path, create: impl FnMut(&Path) -> std::io::Result<()>) -> Result<()> {
     std::fs::create_dir_all(path.parent().context("cache path has no parent")?)?;
-    let tmp = temp_sibling(path);
-    let done = create(&tmp).and_then(|()| std::fs::rename(&tmp, path));
+    let tmp = create_temp_sibling_with(|| temp_sibling(path), create)
+        .with_context(|| format!("creating temporary file for {}", path.display()))?;
+    let done = std::fs::rename(&tmp, path);
     if done.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -712,8 +770,20 @@ fn link_snapshot(blob: &Path, pointer: &Path) -> Result<()> {
         #[cfg(unix)]
         return std::os::unix::fs::symlink(&target, tmp);
         #[cfg(windows)]
-        return std::os::windows::fs::symlink_file(&target, tmp)
-            .or_else(|_| std::fs::copy(blob, tmp).map(drop));
+        return match std::os::windows::fs::symlink_file(&target, tmp) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(err),
+            Err(_) => {
+                let mut src = File::open(blob)?;
+                let mut out = OpenOptions::new().write(true).create_new(true).open(tmp)?;
+                if let Err(err) = std::io::copy(&mut src, &mut out) {
+                    drop(out);
+                    let _ = std::fs::remove_file(tmp);
+                    return Err(err);
+                }
+                Ok(())
+            }
+        };
     })
 }
 
@@ -1144,6 +1214,75 @@ mod tests {
         assert!(
             err.to_string().contains("has no file absent.json"),
             "{err:#}"
+        );
+    }
+
+    #[test]
+    fn an_unpinned_listing_without_size_or_digest_is_refused() {
+        let (hub, seen) = serve(|request, stream| match request.path.as_str() {
+            path if path.starts_with("/api/") => {
+                let body = format!(
+                    r#"{{"sha":"{COMMIT}","siblings":[{{"rfilename":"tokenizer.json"}}]}}"#
+                );
+                full(stream, body.as_bytes());
+            }
+            // Close-delimited truncated body: without a size or digest, curl would accept it.
+            _ => reply(stream, "200 OK", "", b"trunc"),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let client = client(dir.path(), &hub, None);
+        let repo = Repo::model("org/name".to_string());
+        let err = client
+            .get(&repo, "tokenizer.json", None, soon())
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("tokenizer.json")
+                && message.contains(host(&hub))
+                && message.contains("hf download"),
+            "{message}"
+        );
+        let root = dir.path().join("hub/models--org--name");
+        assert!(!root.join("blobs").exists());
+        assert!(!root.join("snapshots").exists());
+        assert!(!root.join("refs").exists());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let digest = sha(b"trunc");
+        let path = client
+            .get_at_commit(
+                "org/name",
+                COMMIT,
+                "tokenizer.json",
+                pin(&digest, b"trunc"),
+                soon(),
+            )
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"trunc");
+    }
+
+    #[test]
+    fn repo_info_rejects_a_listing_for_another_commit() {
+        let (hub, _) = serve(|_, stream| {
+            let files: &[(&str, &[u8], bool)] = &[("onnx/model.onnx", b"bytes", true)];
+            full(stream, listing(OTHER_COMMIT, files).as_bytes());
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let client = client(dir.path(), &hub, None);
+        let exact = Repo::with_revision("org/name".to_string(), COMMIT.to_string());
+        let err = client.repo_info(&exact, soon()).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains(COMMIT) && message.contains(OTHER_COMMIT),
+            "{err:#}"
+        );
+
+        let branch = Repo::model("org/name".to_string());
+        assert_eq!(client.repo_info(&branch, soon()).unwrap().sha, OTHER_COMMIT);
+        let matching = Repo::with_revision("org/name".to_string(), OTHER_COMMIT.to_string());
+        assert_eq!(
+            client.repo_info(&matching, soon()).unwrap().sha,
+            OTHER_COMMIT
         );
     }
 
@@ -1730,5 +1869,61 @@ mod tests {
         }
         let left = std::fs::read_dir(&snapshot).unwrap().count();
         assert_eq!(left, 3, "no temporary link left");
+    }
+
+    #[test]
+    fn temp_siblings_are_unique_across_processes_and_retry_collisions() {
+        const CHILD: &str = "CODESAGE_TEST_TEMP_SIBLING_OUT";
+        if let Ok(out) = std::env::var(CHILD) {
+            let name = temp_sibling(Path::new("/tmp/repo-info"))
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let normalized =
+                name.replacen(&format!(".tmp-{}-", std::process::id()), ".tmp-PID-", 1);
+            std::fs::write(out, normalized).unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let spawn = |slot: &str| {
+            let out = dir.path().join(slot);
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hf_client::tests::temp_siblings_are_unique_across_processes_and_retry_collisions",
+                ])
+                .env(CHILD, &out)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::fs::read_to_string(out).unwrap()
+        };
+        let first = spawn("first");
+        let second = spawn("second");
+        assert!(first.starts_with(".tmp-PID-"), "{first}");
+        assert!(second.starts_with(".tmp-PID-"), "{second}");
+        assert_ne!(
+            first, second,
+            "two processes with the same PID and initial counter must not pick the same name"
+        );
+
+        let taken = dir.path().join(".tmp-taken");
+        std::fs::write(&taken, b"from-another-container").unwrap();
+        let free = dir.path().join(".tmp-free");
+        let mut candidates = [taken.clone(), taken.clone(), free.clone()].into_iter();
+        let chosen =
+            create_temp_sibling_with(|| candidates.next().unwrap(), |tmp| write_new(tmp, b"ours"))
+                .unwrap();
+        assert_eq!(chosen, free);
+        assert_eq!(std::fs::read(&taken).unwrap(), b"from-another-container");
+        assert_eq!(std::fs::read(&free).unwrap(), b"ours");
+
+        let err =
+            create_temp_sibling_with(|| taken.clone(), |tmp| write_new(tmp, b"x")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&taken).unwrap(), b"from-another-container");
     }
 }

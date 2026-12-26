@@ -181,7 +181,7 @@ re!(
 );
 re!(
     PY_SEP,
-    r"^\s*(?:(?:[+|]\s*)?(?:Exception Group )?Traceback \(most recent call last\):|\+-{16}|(?:\|\s*)?(?:During handling of the above exception|The above exception was the direct cause))"
+    r"^\s*(?:(?:[+|]\s*)?(?:Exception Group )?Traceback \(most recent call last\):|(?:\+-)?\+-{16}|(?:\|\s*)?(?:During handling of the above exception|The above exception was the direct cause))"
 );
 re!(
     PHP_FRAME,
@@ -726,6 +726,13 @@ fn parse_with(f: &Format, lines: &[&str]) -> Parsed {
             // Groups whose sub-exceptions are still being read, innermost last.
             let mut open: Vec<(usize, Vec<RawFrame>)> = Vec::new();
             for (header, indent, frames) in stacks {
+                // Python replaces two spaces of the first child's indent with `+-`
+                // to connect it to the parent group's vertical bar.
+                let indent = if header.is_some_and(|h| h.trim_start().starts_with("+-+")) {
+                    indent + 2
+                } else {
+                    indent
+                };
                 while let Some((_, group)) = open.pop_if(|(group, _)| *group >= indent) {
                     done.push(group);
                 }
@@ -3255,6 +3262,36 @@ SUMMARY: AddressSanitizer: heap-use-after-free /home/u/proj/src/parse.c:123:12 i
                 error(9),
                 group(10),
                 outer(11),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_exception_group_separates_first_unraised_syntax_error() {
+        // Real stderr of Python 3.11 for:
+        // python3 -c 'raise ExceptionGroup("g", [SyntaxError("x", ("a.py", 1, 1, "x")), SyntaxError("y", ("b.py", 2, 1, "y"))])'
+        let trace = r#"  + Exception Group Traceback (most recent call last):
+  |   File "<string>", line 1, in <module>
+  | ExceptionGroup: g (2 sub-exceptions)
+  +-+---------------- 1 ----------------
+    |   File "a.py", line 1
+    x
+    ^
+    | SyntaxError: x
+    +---------------- 2 ----------------
+    |   File "b.py", line 2
+    y
+    ^
+    | SyntaxError: y
+    +------------------------------------
+"#;
+        assert_eq!(frames_of(trace).0, "python");
+        assert_eq!(
+            located(trace),
+            [
+                row(0, "", "a.py", 1),
+                row(1, "", "b.py", 2),
+                row(2, "<module>", "<string>", 1),
             ]
         );
     }

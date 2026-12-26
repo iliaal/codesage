@@ -2499,12 +2499,70 @@ fn pinned_file(repo: &Repo, artifact: &str) -> Option<Pin<'static>> {
         .map(|(sha256, size)| Pin { sha256, size })
 }
 
+fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':' | b'@')
+        })
+    {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn needs_explicit_cache_dir(
+    cache_dir: &Path,
+    hf_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    hf_hub_cache: Option<&OsStr>,
+    huggingface_hub_cache: Option<&OsStr>,
+    xdg_cache_home: Option<&OsStr>,
+) -> bool {
+    if hf_home.is_some_and(|v| Path::new(v).join("hub") != cache_dir)
+        || hf_hub_cache.is_some_and(|v| Path::new(v) != cache_dir)
+        || huggingface_hub_cache.is_some_and(|v| Path::new(v) != cache_dir)
+        || xdg_cache_home.is_some_and(|v| Path::new(v).join("huggingface").join("hub") != cache_dir)
+    {
+        return true;
+    }
+    let default_hub = home.filter(|home| !home.is_empty()).map(|home| {
+        PathBuf::from(home)
+            .join(".cache")
+            .join("huggingface")
+            .join("hub")
+    });
+    default_hub.as_deref() != Some(cache_dir)
+}
+
+fn download_hint_command(
+    repo: &str,
+    revision: Option<&str>,
+    files: &[&str],
+    cache_dir: Option<&Path>,
+    force_download: bool,
+) -> String {
+    let mut parts = vec!["hf".to_string(), "download".to_string(), shell_quote(repo)];
+    parts.extend(files.iter().map(|file| shell_quote(file)));
+    parts.push("--revision".to_string());
+    parts.push(shell_quote(revision.unwrap_or("main")));
+    if let Some(dir) = cache_dir {
+        parts.push("--cache-dir".to_string());
+        parts.push(shell_quote(&dir.to_string_lossy()));
+    }
+    if force_download {
+        parts.push("--force-download".to_string());
+    }
+    parts.join(" ")
+}
+
 /// With no usable curl, name the command that fills the cache instead.
 fn with_download_hint(
     error: anyhow::Error,
     repo: &str,
     revision: Option<&str>,
     files: &[&str],
+    cache_dir: Option<&Path>,
+    force_download: bool,
 ) -> anyhow::Error {
     if !error
         .chain()
@@ -2512,10 +2570,21 @@ fn with_download_hint(
     {
         return error;
     }
+    let cache_dir = cache_dir.filter(|dir| {
+        needs_explicit_cache_dir(
+            dir,
+            std::env::var_os("HF_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+            std::env::var_os("HF_HUB_CACHE").as_deref(),
+            std::env::var_os("HUGGINGFACE_HUB_CACHE").as_deref(),
+            std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        )
+    });
+    let cache_dir = cache_dir.map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.into()));
+    let command =
+        download_hint_command(repo, revision, files, cache_dir.as_deref(), force_download);
     error.context(format!(
-        "cannot download the model; fill the cache with: hf download {repo} {} --revision {}",
-        files.join(" "),
-        revision.unwrap_or("main")
+        "cannot download the model; fill the cache with\n  {command}\nThe download failed"
     ))
 }
 
@@ -3461,7 +3530,7 @@ fn resolve_model_artifacts_at(
     let hub_root = hf_cache_root_from_env();
     let cache = hub_root.clone().map(Cache::new);
     let mut files = vec!["tokenizer.json", graph];
-    if expectation == SidecarExpectation::Required {
+    if expectation != SidecarExpectation::Absent {
         files.push(ONNX_DATA_ARTIFACT);
     }
     let (tokenizer, onnx, onnx_data) = resolve_hf_artifact_paths_with_revision(
@@ -3481,7 +3550,9 @@ fn resolve_model_artifacts_at(
         },
         |effective_rev| hf_sidecar_listed_in_cache(cache.clone(), repo, effective_rev),
     )
-    .map_err(|error| with_download_hint(error, repo, revision, &files))?;
+    .map_err(|error| {
+        with_download_hint(error, repo, revision, &files, hub_root.as_deref(), false)
+    })?;
     Ok(ModelArtifacts {
         tokenizer,
         onnx,
@@ -3819,9 +3890,18 @@ fn repair_pinned_model_artifacts(
     needs: PinnedRepairNeeds,
 ) -> Result<Option<ModelArtifacts>> {
     let mut repaired = false;
+    let hub_root = hf_cache_root_from_env();
     let fetch = |file: &'static str| {
-        hf_get_model_file(pin.repo, Some(pin.revision), file)
-            .map_err(|error| with_download_hint(error, pin.repo, Some(pin.revision), &[file]))
+        hf_get_model_file(pin.repo, Some(pin.revision), file).map_err(|error| {
+            with_download_hint(
+                error,
+                pin.repo,
+                Some(pin.revision),
+                &[file],
+                hub_root.as_deref(),
+                true,
+            )
+        })
     };
     if needs.tokenizer {
         tracing::warn!(
@@ -10325,6 +10405,189 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&unresolvable_out.stdout),
             String::from_utf8_lossy(&unresolvable_out.stderr)
         );
+    }
+
+    #[test]
+    fn download_hint_targets_resolved_cache_repairs_and_sidecar() {
+        use std::process::Command;
+
+        const CHILD: &str = "CODESAGE_TEST_DOWNLOAD_HINT_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            match mode.as_str() {
+                "custom_cache" => {
+                    let err = resolve_model_artifacts_at(
+                        "org/custom",
+                        None,
+                        ONNX_ARTIFACT,
+                        SidecarExpectation::Unknown,
+                    )
+                    .expect_err("unpinned model without curl must fail with download hint");
+                    let msg = format!("{err:#}");
+                    let hub = PathBuf::from(std::env::var("HF_HOME").unwrap()).join("hub");
+                    let quoted_hub = format!("'{}'", hub.to_string_lossy().replace('\'', "'\\''"));
+                    let expected = format!(
+                        "hf download org/custom tokenizer.json onnx/model.onnx \
+                         onnx/model.onnx_data --revision main --cache-dir {quoted_hub}"
+                    );
+                    assert!(msg.contains(&expected), "{msg}");
+                    let sep = std::path::MAIN_SEPARATOR;
+                    assert!(
+                        msg.contains(&format!("hf cache'\\''s dir{sep}hub'")),
+                        "{msg}"
+                    );
+
+                    let pin = model_pin("sentence-transformers/all-MiniLM-L6-v2").unwrap();
+                    fs::create_dir_all(&hub).unwrap();
+                    let dummy = hub.join("stale.onnx");
+                    fs::write(&dummy, b"corrupt").unwrap();
+                    let artifacts = ModelArtifacts {
+                        tokenizer: hub.join("tokenizer.json"),
+                        onnx: dummy.clone(),
+                        onnx_data: None,
+                        ort_runtime: None,
+                    };
+                    let repair_err = repair_pinned_model_artifacts(
+                        pin.model,
+                        pin,
+                        None,
+                        artifacts,
+                        PinnedRepairNeeds {
+                            onnx: true,
+                            ..Default::default()
+                        },
+                    )
+                    .expect_err("repair without curl must fail with force-download hint");
+                    assert!(!dummy.exists(), "corrupt snapshot must be evicted");
+                    let repair_msg = format!("{repair_err:#}");
+                    let expected_repair = format!(
+                        "hf download {} onnx/model.onnx --revision {} \
+                         --cache-dir {quoted_hub} --force-download",
+                        pin.repo, pin.revision
+                    );
+                    assert!(repair_msg.contains(&expected_repair), "{repair_msg}");
+                }
+                "hf_hub_cache" => {
+                    let err = resolve_model_artifacts_at(
+                        "org/custom",
+                        None,
+                        ONNX_ARTIFACT,
+                        SidecarExpectation::Absent,
+                    )
+                    .expect_err("missing curl must fail with download hint");
+                    let msg = format!("{err:#}");
+                    let hub = PathBuf::from(std::env::var("HOME").unwrap())
+                        .join(".cache")
+                        .join("huggingface")
+                        .join("hub");
+                    let expected_dir = shell_quote(&hub.to_string_lossy());
+                    let expected = format!(
+                        "hf download org/custom tokenizer.json onnx/model.onnx \
+                         --revision main --cache-dir {expected_dir}"
+                    );
+                    assert!(msg.contains(&expected), "{msg}");
+                    assert!(!msg.contains("--force-download"), "{msg}");
+                    assert!(!msg.contains("onnx/model.onnx_data"), "{msg}");
+                }
+                "default_cache" => {
+                    let err = resolve_model_artifacts_at(
+                        "org/custom",
+                        None,
+                        ONNX_ARTIFACT,
+                        SidecarExpectation::Absent,
+                    )
+                    .expect_err("missing curl must fail with download hint");
+                    let msg = format!("{err:#}");
+                    let expected = "hf download org/custom tokenizer.json onnx/model.onnx \
+                                    --revision main";
+                    assert!(msg.contains(expected), "{msg}");
+                    assert!(!msg.contains("--cache-dir"), "{msg}");
+                    assert!(!msg.contains("--force-download"), "{msg}");
+                }
+                other => panic!("unexpected child mode: {other}"),
+            }
+            return;
+        }
+
+        let default_hub = PathBuf::from("/home/u")
+            .join(".cache")
+            .join("huggingface")
+            .join("hub");
+        assert!(!needs_explicit_cache_dir(
+            &default_hub,
+            None,
+            Some(OsStr::new("/home/u")),
+            None,
+            None,
+            None,
+        ));
+        assert!(needs_explicit_cache_dir(
+            &default_hub,
+            Some(OsStr::new("/other-hf")),
+            Some(OsStr::new("/home/u")),
+            None,
+            None,
+            None,
+        ));
+        assert!(needs_explicit_cache_dir(
+            &default_hub,
+            None,
+            Some(OsStr::new("/home/u")),
+            None,
+            Some(OsStr::new("/legacy/hub")),
+            None,
+        ));
+        assert!(needs_explicit_cache_dir(
+            &default_hub,
+            None,
+            Some(OsStr::new("/home/u")),
+            None,
+            None,
+            Some(OsStr::new("/xdg")),
+        ));
+
+        let exe = std::env::current_exe().unwrap();
+        let test_name = "model::tests::download_hint_targets_resolved_cache_repairs_and_sidecar";
+        let empty = tempfile::tempdir().unwrap();
+        let run_child = |mode: &str, extra: &[(&str, &OsStr)]| {
+            let mut cmd = Command::new(&exe);
+            cmd.args(["--exact", test_name, "--nocapture"])
+                .env(CHILD, mode)
+                .env("PATH", empty.path())
+                .env_remove("HF_HOME")
+                .env_remove("HF_HUB_CACHE")
+                .env_remove("HUGGINGFACE_HUB_CACHE")
+                .env_remove("XDG_CACHE_HOME")
+                .env_remove("HF_ENDPOINT")
+                .env_remove("HF_TOKEN")
+                .env_remove("CODESAGE_ALLOW_ANY_MODEL");
+            for (key, value) in extra {
+                cmd.env(key, value);
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "download-hint child {mode} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+
+        let custom_root = tempfile::tempdir().unwrap();
+        let quoted_hf_home = custom_root.path().join("hf cache's dir");
+        fs::create_dir_all(&quoted_hf_home).unwrap();
+        run_child("custom_cache", &[("HF_HOME", quoted_hf_home.as_os_str())]);
+
+        let home_dir = tempfile::tempdir().unwrap();
+        let other_cache = tempfile::tempdir().unwrap();
+        run_child(
+            "hf_hub_cache",
+            &[
+                ("HOME", home_dir.path().as_os_str()),
+                ("HF_HUB_CACHE", other_cache.path().as_os_str()),
+            ],
+        );
+
+        run_child("default_cache", &[("HOME", home_dir.path().as_os_str())]);
     }
 
     #[test]
