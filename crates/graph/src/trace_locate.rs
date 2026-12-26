@@ -17,8 +17,8 @@ use codesage_protocol::{
 use codesage_storage::Database;
 use regex::Regex;
 
-/// Order in `frames` of every report; Python and Xdebug input is reversed to
-/// match.
+/// Order in `frames` of every report; Python tracebacks and Xdebug input are
+/// reversed to match.
 pub const TRACE_ORDER: &str = "innermost-first";
 
 /// A frame as printed, before any index lookup.
@@ -50,7 +50,8 @@ enum StackOrder {
     AsPrinted,
     /// As printed, but an exception group's own stack comes after those of its
     /// sub-exceptions: the group is raised where the failures were collected,
-    /// often inside `asyncio.TaskGroup` (Python).
+    /// often inside `asyncio.TaskGroup` (Python). The `Current thread` of a
+    /// `faulthandler` dump comes before the dump's other threads.
     GroupsLast,
     /// The last stack printed is the root cause (Java `Caused by:` chains).
     Reversed,
@@ -61,10 +62,8 @@ enum StackOrder {
 struct Format {
     name: &'static str,
     location: Location,
-    /// Frames of one stack, in the order the runtime printed them.
+    /// Frames of one stack, innermost first.
     extract: fn(&[&str]) -> Vec<RawFrame>,
-    /// Frames printed outermost-first, so each stack is reversed.
-    reversed: bool,
     /// A line matching this starts a new stack; `None` means one stack.
     separator: Option<&'static LazyLock<Regex>>,
     stack_order: StackOrder,
@@ -87,7 +86,6 @@ const FORMATS: &[Format] = &[
         name: "python",
         location: Location::InBody,
         extract: extract_python,
-        reversed: true,
         separator: Some(&PY_SEP),
         stack_order: StackOrder::GroupsLast,
         languages: &[Language::Python],
@@ -97,7 +95,6 @@ const FORMATS: &[Format] = &[
         name: "php",
         location: Location::CallSite,
         extract: extract_php,
-        reversed: false,
         separator: Some(&PHP_SEP),
         stack_order: StackOrder::AsPrinted,
         languages: &[Language::Php],
@@ -107,7 +104,6 @@ const FORMATS: &[Format] = &[
         name: "php-xdebug",
         location: Location::CallSite,
         extract: extract_xdebug,
-        reversed: true,
         separator: None,
         stack_order: StackOrder::AsPrinted,
         languages: &[Language::Php],
@@ -117,7 +113,6 @@ const FORMATS: &[Format] = &[
         name: "rust",
         location: Location::InBody,
         extract: extract_rust,
-        reversed: false,
         separator: Some(&RUST_SEP),
         stack_order: StackOrder::AsPrinted,
         languages: &[Language::Rust],
@@ -127,7 +122,6 @@ const FORMATS: &[Format] = &[
         name: "java",
         location: Location::InBody,
         extract: extract_java,
-        reversed: false,
         separator: Some(&JAVA_SEP),
         stack_order: StackOrder::Reversed,
         languages: &[Language::Java],
@@ -137,7 +131,6 @@ const FORMATS: &[Format] = &[
         name: "go",
         location: Location::InBody,
         extract: extract_go,
-        reversed: false,
         separator: Some(&GO_SEP),
         stack_order: StackOrder::RunningFirst,
         languages: &[Language::Go],
@@ -147,7 +140,6 @@ const FORMATS: &[Format] = &[
         name: "node",
         location: Location::InBody,
         extract: extract_node,
-        reversed: false,
         separator: None,
         stack_order: StackOrder::AsPrinted,
         languages: &[Language::JavaScript, Language::TypeScript],
@@ -157,7 +149,6 @@ const FORMATS: &[Format] = &[
         name: "gdb-asan",
         location: Location::InBody,
         extract: extract_gdb_asan,
-        reversed: false,
         separator: Some(&ASAN_SEP),
         stack_order: StackOrder::AsPrinted,
         languages: &[Language::C, Language::Cpp],
@@ -174,15 +165,23 @@ macro_rules! re {
 // Optional Windows drive letter ahead of a path, so `C:\src\a.js:1:2` keeps
 // its drive instead of splitting at the first colon.
 //
-// An exception group prints its frames behind a `|` margin.
+// An exception group prints its frames behind a `|` margin. A `faulthandler`
+// dump prints `line 3 in f`, without the comma, and `???` for an unknown line.
 re!(
     PY_FRAME,
-    r#"^\s*(?:\|\s*)?File "(?P<file>[^"]+)", line (?P<line>\d+)(?:, in (?P<func>\S+))?"#
+    r#"^\s*(?:\|\s*)?File "(?P<file>[^"]+)", line (?:(?P<line>\d+)|\?\?\?)(?:,? in (?P<func>\S+))?"#
 );
+// Besides tracebacks: a thread of a `faulthandler` dump, gdb's `py-bt`, and
+// the stack that `logging` or `Task.print_stack()` prints.
 re!(
     PY_SEP,
-    r"^\s*(?:(?:[+|]\s*)?(?:Exception Group )?Traceback \(most recent call last\):|(?:\+-)?\+-{16}|(?:\|\s*)?(?:During handling of the above exception|The above exception was the direct cause))"
+    r"^\s*(?:(?:[+|]\s*)?(?:Exception Group )?Traceback \(most recent call last\):|(?:\+-)?\+-{16}|(?:\|\s*)?(?:During handling of the above exception|The above exception was the direct cause)|(?:(?:Current thread|Thread) 0x.*|(?:Stack|Traceback)(?: for <.*>)?) \(most recent call (?:first|last)\):)"
 );
+re!(
+    PY_INNERMOST_FIRST,
+    r#"^\s*(?:Traceback \(most recent call first\):|File "[^"]+", line [\d?]+ in )"#
+);
+re!(PY_THREAD, r"^\s*(?P<name>Current thread|Thread) 0x");
 re!(
     PHP_FRAME,
     r"^\s*#\d+\s+(?P<file>[^\s(]+)\((?P<line>\d+)\): (?P<func>[^(]+)\("
@@ -269,7 +268,7 @@ fn cap_str(caps: &regex::Captures<'_>, name: &str) -> Option<String> {
 }
 
 fn extract_python(lines: &[&str]) -> Vec<RawFrame> {
-    lines
+    let mut frames: Vec<RawFrame> = lines
         .iter()
         .filter_map(|l| {
             let caps = PY_FRAME.captures(l)?;
@@ -280,7 +279,11 @@ fn extract_python(lines: &[&str]) -> Vec<RawFrame> {
                 line: cap_u32(&caps, "line"),
             })
         })
-        .collect()
+        .collect();
+    if !lines.iter().any(|l| PY_INNERMOST_FIRST.is_match(l)) {
+        frames.reverse();
+    }
+    frames
 }
 
 fn extract_php(lines: &[&str]) -> Vec<RawFrame> {
@@ -320,8 +323,10 @@ fn extract_php(lines: &[&str]) -> Vec<RawFrame> {
 }
 
 fn extract_xdebug(lines: &[&str]) -> Vec<RawFrame> {
+    // The table lists the outermost call first.
     lines
         .iter()
+        .rev()
         .filter_map(|l| {
             let caps = XDEBUG_FRAME.captures(l)?;
             Some(RawFrame {
@@ -709,10 +714,7 @@ fn parse_with(f: &Format, lines: &[&str]) -> Parsed {
     let stacks: Vec<(Option<&str>, usize, Vec<RawFrame>)> = chunks
         .iter()
         .map(|chunk| {
-            let mut frames = (f.extract)(&chunk.lines);
-            if f.reversed {
-                frames.reverse();
-            }
+            let frames = (f.extract)(&chunk.lines);
             (chunk.header, chunk.indent, frames)
         })
         // A frameless Python chunk, a group's `+---- 2 ----` rule or a chain
@@ -725,6 +727,8 @@ fn parse_with(f: &Format, lines: &[&str]) -> Parsed {
             let mut done: Vec<Vec<RawFrame>> = Vec::new();
             // Groups whose sub-exceptions are still being read, innermost last.
             let mut open: Vec<(usize, Vec<RawFrame>)> = Vec::new();
+            // Where in `done` the next `Current thread` of a dump goes.
+            let mut dump: Option<usize> = None;
             for (header, indent, frames) in stacks {
                 // Python replaces two spaces of the first child's indent with `+-`
                 // to connect it to the parent group's vertical bar.
@@ -736,6 +740,17 @@ fn parse_with(f: &Format, lines: &[&str]) -> Parsed {
                 while let Some((_, group)) = open.pop_if(|(group, _)| *group >= indent) {
                     done.push(group);
                 }
+                if let Some(thread) = header.and_then(|h| PY_THREAD.captures(h)) {
+                    let front = dump.get_or_insert(done.len());
+                    if &thread["name"] == "Current thread" {
+                        done.insert(*front, frames);
+                        *front += 1;
+                    } else {
+                        done.push(frames);
+                    }
+                    continue;
+                }
+                dump = None;
                 if header.is_some_and(|h| h.contains("Exception Group Traceback")) {
                     open.push((indent, frames));
                 } else {
@@ -1406,7 +1421,7 @@ fn empty_report(note: String) -> FromTraceReport {
 pub fn from_trace(db: &Database, root: &Path, req: &FromTraceRequest) -> Result<FromTraceReport> {
     let Some(parsed) = parse_trace(&req.trace) else {
         return Ok(empty_report(
-            "no stack frames recognized; supported formats: python, php (fatal, stack trace, Xdebug), rust, java, go, node, gdb/asan/ubsan"
+            "no stack frames recognized; supported formats: python (traceback, faulthandler), php (fatal, stack trace, Xdebug), rust, java, go, node, gdb/asan/ubsan"
                 .to_string(),
         ));
     };
@@ -3292,6 +3307,154 @@ SUMMARY: AddressSanitizer: heap-use-after-free /home/u/proj/src/parse.c:123:12 i
                 row(0, "", "a.py", 1),
                 row(1, "", "b.py", 2),
                 row(2, "<module>", "<string>", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_faulthandler_dump_puts_the_crashed_thread_first() {
+        // Python 3.14, some library frames cut. Before 3.14 the headers have no
+        // thread name and the dump has no C stack.
+        let trace = r#"Fatal Python error: Segmentation fault
+
+Thread 0x00007f250e9ff6c0 [poller] (most recent call first):
+  File "/srv/shop/worker.py", line 8 in poll_queue
+  File "/usr/lib/python3.14/threading.py", line 1024 in run
+
+Current thread 0x00007f250f54f740 [python3.14] (most recent call first):
+  File "/usr/lib/python3.14/ctypes/__init__.py", line 559 in string_at
+  File "/srv/shop/worker.py", line 13 in read_native
+  File "/srv/shop/worker.py", line ??? in load_page
+  File "/srv/shop/worker.py", line 46 in <module>
+
+Current thread's C stack trace (most recent call first):
+  Binary file "/usr/bin/python3.14", at _Py_DumpStack+0x30 [0x4e0bc0]
+  Binary file "/lib/x86_64-linux-gnu/libc.so.6", at +0x45330 [0x7f1bd9045330]
+"#;
+        let worker = "/srv/shop/worker.py";
+        let stacks = |trace| {
+            let (format, frames) = frames_of(trace);
+            assert_eq!(format, "python");
+            frames
+                .into_iter()
+                .map(|(stack, f)| (stack, f.function.unwrap(), f.file.unwrap(), f.line))
+                .collect::<Vec<_>>()
+        };
+        let at = |stack, function: &str, file: &str, line| {
+            (stack, function.to_string(), file.to_string(), line)
+        };
+        assert_eq!(
+            stacks(trace),
+            [
+                at(
+                    0,
+                    "string_at",
+                    "/usr/lib/python3.14/ctypes/__init__.py",
+                    Some(559)
+                ),
+                at(0, "read_native", worker, Some(13)),
+                at(0, "load_page", worker, None),
+                at(0, "<module>", worker, Some(46)),
+                at(1, "poll_queue", worker, Some(8)),
+                at(1, "run", "/usr/lib/python3.14/threading.py", Some(1024)),
+            ]
+        );
+
+        let db = Database::open_in_memory().unwrap();
+        // A line above the definition, as after an edit: the name finds it.
+        let moved = sym(
+            "poll_queue",
+            "poll_queue",
+            SymbolKind::Function,
+            "worker.py",
+            20,
+            22,
+        );
+        seed(&db, "worker.py", Language::Python, &[moved]);
+        let frame = &run(&db, trace).frames[4];
+        assert_eq!(frame.symbol.as_ref().unwrap().name, "poll_queue");
+    }
+
+    #[test]
+    fn python_faulthandler_dumps_after_a_traceback_keep_printed_order() {
+        // After a handled exception: two dumps of a process with one thread, a
+        // `dump_traceback(all_threads=False)`, and a dump with a second thread.
+        let trace = r#"Traceback (most recent call last):
+  File "/srv/shop/both.py", line 4, in crash
+    boom()
+  File "/srv/shop/both.py", line 2, in boom
+    raise KeyError(1)
+KeyError: 1
+Current thread 0x00007f0a5d756740 (most recent call first):
+  File "/srv/shop/both.py", line 6 in crash
+  File "/srv/shop/both.py", line 10 in <module>
+Current thread 0x00007f0a5d756740 (most recent call first):
+  File "/srv/shop/both.py", line 7 in crash
+  File "/srv/shop/both.py", line 10 in <module>
+Stack (most recent call first):
+  File "/srv/shop/both.py", line 8 in crash
+  File "/srv/shop/both.py", line 10 in <module>
+Thread 0x00007f0a5d000000 (most recent call first):
+  File "/srv/shop/both.py", line 12 in idle
+Current thread 0x00007f0a5d756740 (most recent call first):
+  File "/srv/shop/both.py", line 9 in crash
+"#;
+        let at = |stack, function, line| row(stack, function, "/srv/shop/both.py", line);
+        assert_eq!(
+            located(trace),
+            [
+                at(0, "boom", 2),
+                at(0, "crash", 4),
+                at(1, "crash", 6),
+                at(1, "<module>", 10),
+                at(2, "crash", 7),
+                at(2, "<module>", 10),
+                at(3, "crash", 8),
+                at(3, "<module>", 10),
+                at(4, "crash", 9),
+                at(5, "idle", 12),
+            ]
+        );
+    }
+
+    #[test]
+    fn python_stacks_from_logging_asyncio_and_gdb_are_split_off() {
+        // `logging.exception(…, stack_info=True)`, two `Task.print_stack()`
+        // calls, and gdb's `py-bt`, which prints the innermost frame first.
+        let trace = r#"ERROR:root:bad
+Traceback (most recent call last):
+  File "/srv/shop/app.py", line 23, in read
+    raise ValueError("x")
+ValueError: x
+Stack (most recent call last):
+  File "/srv/shop/app.py", line 46, in <module>
+    main()
+  File "/srv/shop/app.py", line 25, in main
+    logging.exception("bad", stack_info=True)
+Traceback for <Task finished name='Task-3' coro=<fail() done, defined at /srv/shop/app.py:3> exception=ValueError(1)> (most recent call last):
+  File "/srv/shop/app.py", line 3, in fail
+    raise ValueError(1)
+ValueError: 1
+Stack for <Task pending name='Task-2' coro=<wait() running at /srv/shop/app.py:2> wait_for=<Future pending cb=[Task.task_wakeup()]>> (most recent call last):
+  File "/srv/shop/app.py", line 2, in wait
+    await asyncio.sleep(9)
+Traceback (most recent call first):
+  File "/srv/shop/app.py", line 31, in inner
+    time.sleep(9)
+  File "/srv/shop/app.py", line 35, in outer
+    inner()
+"#;
+        let at = |stack, function, line| row(stack, function, "/srv/shop/app.py", line);
+        assert_eq!(
+            located(trace),
+            [
+                at(0, "read", 23),
+                at(1, "main", 25),
+                at(1, "<module>", 46),
+                at(2, "fail", 3),
+                at(3, "wait", 2),
+                at(4, "inner", 31),
+                at(4, "outer", 35),
             ]
         );
     }
