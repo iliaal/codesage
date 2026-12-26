@@ -144,7 +144,8 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
          [ -f \"$log\" ] && [ \"$(wc -c <\"$log\")\" -gt 1048576 ] && : >\"$log\"\n\
          # Open the checked log once and keep it: a branch checked out during\n\
          # the run could put a symlink at its path.\n\
-         {{ : >>\"$log\"; }} 2>/dev/null || log=/dev/null\n\
+         # In a subshell: a failed redirection of `:` ends the whole script.\n\
+         ( : >>\"$log\" ) 2>/dev/null || log=/dev/null\n\
          exec 3>>\"$log\"\n\
          # Early exit: the previous successful run recorded the HEAD it indexed\n\
          # and a digest of the worktree status. When both still match, nothing\n\
@@ -212,7 +213,10 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
            index_current=1\n\
            [ -f \"$gstate\" ] && [ \"$(cat \"$gstate\" 2>/dev/null)\" = \"$stamp\" ]\n\
          }}\n\
-         if read_tree; then\n\
+         lockdir=\"$root/.codesage/hook-index.lock\"\n\
+         # A run in progress may be reading this tree under another stamp, so\n\
+         # it is asked for another look below even when the stamps match.\n\
+         if read_tree && [ ! -d \"$lockdir\" ]; then\n\
            echo \"[$(date)] $(basename \"$0\") hook skip: HEAD and worktree unchanged since last index\" >&3\n\
            exit 0\n\
          fi\n\
@@ -232,7 +236,6 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
          # git-history rebuild continues on the next hook without a repeat of\n\
          # the costlier index pass. An empty stamp (no HEAD, or a digest stage\n\
          # failed) is never recorded.\n\
-         lockdir=\"$root/.codesage/hook-index.lock\"\n\
          pidfile=\"$lockdir/pid\"\n\
          # Single-flight: rapid commits must not queue serial full passes.\n\
          # `mkdir` is atomic; the loser leaves an `again` directory in the lock,\n\
@@ -357,6 +360,11 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
              printf '%s\\n' \"$stamp\" >\"$1\"\n\
            fi\n\
          }}\n\
+         # The stamp of the last run goes before the pass changes the index: a\n\
+         # pass that leaves none must not leave that one standing either.\n\
+         clear_stamp() {{\n\
+           if [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ ! -L \"$root/.codesage\" ]; then rm -f \"$1\"; fi\n\
+         }}\n\
          # Husky runs hooks with `sh -e`, so a failed pass must stay in an `||` list.\n\
          run_passes() {{\n\
            echo \"[$(date)] $(basename \"$0\") hook start pid=$pid\"\n\
@@ -364,6 +372,7 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
            if [ \"$index_current\" -eq 1 ]; then\n\
              echo \"[$(date)] index skip: unchanged since last index\"\n\
            else\n\
+             clear_stamp \"$state\"\n\
              # shellcheck disable=SC2086 # IONICE and NICE are command words, split on purpose\n\
              $IONICE $NICE {bin} index --lock-wait 60 || rc=$?\n\
              put_stamp \"$state\"\n\
@@ -371,6 +380,7 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
            fi\n\
            index_rc=$rc\n\
            rc=0\n\
+           clear_stamp \"$gstate\"\n\
            # shellcheck disable=SC2086\n\
            $IONICE $NICE {bin} git-index --incremental --lock-wait 60 || rc=$?\n\
            put_stamp \"$gstate\"\n\
@@ -390,7 +400,10 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
            trap 'exit 143' TERM\n\
            write_pid\n\
            cd \"$root\" || exit 0\n\
-           run_passes\n\
+           # Another run may have ended, or the tree changed, before the lock was\n\
+           # taken: only a tree read under the lock may name the stamp.\n\
+           rc=0\n\
+           read_tree || run_passes\n\
            until release_lock; do\n\
              rmdir \"$lockdir/again\" || break\n\
              read_tree || run_passes\n\
@@ -1365,6 +1378,61 @@ mod tests {
             assert_eq!(content.matches("hook start").count(), 2, "{content}");
             assert_eq!(content.matches("hook exit=0").count(), 2, "{content}");
         }
+    }
+
+    /// The first run stamped commit A. B's pass is under way while the user
+    /// moves on and returns to A, so A's old stamp describes an index that B's
+    /// pass has replaced.
+    #[cfg(unix)]
+    #[test]
+    fn returning_to_an_indexed_commit_during_a_hook_run_indexes_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_repo_with_one_commit(root);
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let first = head_sha(root);
+        std::fs::write(root.join("a.txt"), "b\n").unwrap();
+        git(&["commit", "-qam", "two"]);
+        git(&["checkout", "-q", &first]);
+        let hook = install_hook_with_stub(
+            root,
+            "#!/bin/sh\n[ \"$1\" = index ] || exit 0\ncat a.txt >.codesage/indexed\n\
+             while [ -e .codesage/hold ]; do sleep 0.02; done\n",
+        );
+        let lock = root.join(".codesage/hook-index.lock");
+        let indexed = root.join(".codesage/indexed");
+        let hold = root.join(".codesage/hold");
+        let wait = |done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !done() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the hook never got there"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let content = || std::fs::read_to_string(&indexed).unwrap_or_default();
+
+        assert!(run_script(&hook, root).success());
+        wait(&|| content() == "a\n" && !lock.exists());
+        std::fs::write(&hold, "").unwrap();
+        git(&["checkout", "-q", "-"]);
+        assert!(run_script(&hook, root).success());
+        wait(&|| content() == "b\n");
+        git(&["checkout", "-q", &first]);
+        assert!(run_script(&hook, root).success());
+        std::fs::remove_file(&hold).unwrap();
+        wait(&|| !lock.exists());
+        assert_eq!(content(), "a\n");
     }
 
     #[cfg(unix)]

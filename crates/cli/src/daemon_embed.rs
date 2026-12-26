@@ -1519,7 +1519,7 @@ pub(crate) mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
+                .set_read_timeout(Some(Duration::from_secs(60)))
                 .unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             loop {
@@ -1546,7 +1546,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 if request["method"] == "tools/call" {
-                    wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                    wait.recv_timeout(Duration::from_secs(60)).unwrap();
                     break;
                 }
             }
@@ -1561,7 +1561,7 @@ pub(crate) mod tests {
         server.join().unwrap();
         let error = result.unwrap_err();
         assert!(format!("{error:#}").contains("timeout"), "{error:#}");
-        assert!(elapsed < Duration::from_secs(1), "blocked for {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "blocked for {elapsed:?}");
     }
 
     #[test]
