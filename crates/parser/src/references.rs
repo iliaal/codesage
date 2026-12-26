@@ -2065,15 +2065,15 @@ fn rust_path_assignment(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
     false
 }
 
+struct JsPrivateClass {
+    name: Option<String>,
+    /// The line of a callable method; `None` for a field or a lone setter.
+    members: std::collections::HashMap<String, Option<u32>>,
+}
+
 #[derive(Default)]
 struct JsPrivateClassCache {
-    classes: std::collections::HashMap<
-        usize,
-        (
-            Option<String>,
-            std::collections::HashMap<String, Option<u32>>,
-        ),
-    >,
+    classes: std::collections::HashMap<usize, JsPrivateClass>,
     #[cfg(test)]
     member_visits: usize,
 }
@@ -2099,9 +2099,8 @@ impl JsPrivateClassCache {
                 && body.start_byte() <= node.start_byte()
                 && node.end_byte() <= body.end_byte()
             {
-                let class_id = ancestor.id();
-                if !self.classes.contains_key(&class_id) {
-                    let class_name = ancestor
+                let class = self.classes.entry(ancestor.id()).or_insert_with(|| {
+                    let name = ancestor
                         .child_by_field_name("name")
                         .and_then(|n| n.utf8_text(source).ok())
                         .map(str::to_string);
@@ -2146,11 +2145,10 @@ impl JsPrivateClassCache {
                             _ => {}
                         }
                     }
-                    self.classes.insert(class_id, (class_name, members));
-                }
-                let (class_name, members) = &self.classes[&class_id];
-                if let Some(&callable_line) = members.get(name) {
-                    return callable_line.map(|line| (class_name.clone(), line));
+                    JsPrivateClass { name, members }
+                });
+                if let Some(&callable_line) = class.members.get(name) {
+                    return callable_line.map(|line| (class.name.clone(), line));
                 }
             }
             current = ancestor.parent();
