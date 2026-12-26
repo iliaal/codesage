@@ -196,18 +196,21 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
            names=\"$(cksum <\"$list\")\" || return 1\n\
            printf '%s\\n%s\\n' \"$names\" \"$sums\" | cksum\n\
          }}\n\
-         head=\"$(git rev-parse HEAD 2>/dev/null)\" || head=\"\"\n\
-         stamp=\"\"\n\
-         if [ -n \"$head\" ]; then\n\
-           digest=\"$(worktree_digest 2>/dev/null)\" && stamp=\"$head $digest\"\n\
-         fi\n\
-         index_current=0\n\
-         if [ -n \"$stamp\" ] && [ -f \"$state\" ] && [ \"$(cat \"$state\" 2>/dev/null)\" = \"$stamp\" ]; then\n\
-           if [ -f \"$gstate\" ] && [ \"$(cat \"$gstate\" 2>/dev/null)\" = \"$stamp\" ]; then\n\
-             echo \"[$(date)] $(basename \"$0\") hook skip: HEAD and worktree unchanged since last index\" >>\"$log\"\n\
-             exit 0\n\
-           fi\n\
+         # Returns 0 when both passes already recorded the tree as it is now.\n\
+         read_tree() {{\n\
+           head=\"$(git rev-parse HEAD 2>/dev/null)\" || head=\"\"\n\
+           stamp=\"\"\n\
+           index_current=0\n\
+           [ -n \"$head\" ] || return 1\n\
+           digest=\"$(worktree_digest 2>/dev/null)\" || return 1\n\
+           stamp=\"$head $digest\"\n\
+           [ -f \"$state\" ] && [ \"$(cat \"$state\" 2>/dev/null)\" = \"$stamp\" ] || return 1\n\
            index_current=1\n\
+           [ -f \"$gstate\" ] && [ \"$(cat \"$gstate\" 2>/dev/null)\" = \"$stamp\" ]\n\
+         }}\n\
+         if read_tree; then\n\
+           echo \"[$(date)] $(basename \"$0\") hook skip: HEAD and worktree unchanged since last index\" >>\"$log\"\n\
+           exit 0\n\
          fi\n\
          # Run structural+semantic index then git-history index sequentially\n\
          # in one background subshell. Both subcommands take the same\n\
@@ -228,8 +231,11 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
          lockdir=\"$root/.codesage/hook-index.lock\"\n\
          pidfile=\"$lockdir/pid\"\n\
          # Single-flight: rapid commits must not queue serial full passes.\n\
-         # `mkdir` is atomic; the loser logs and exits 0 — the winner's stamp\n\
-         # covers the same tree. The winner's subshell records its pid inside\n\
+         # `mkdir` is atomic; the loser leaves an `again` directory in the lock,\n\
+         # logs, and exits 0. The winner may have read the tree before the\n\
+         # loser's commit, so it looks once more before it lets the lock go;\n\
+         # any number of losers during one run cost at most one more run. The\n\
+         # winner's subshell records its pid inside\n\
          # the lock so a SIGKILLed run (no trap runs on SIGKILL) is recognised\n\
          # by the next fire: a lock whose pid is dead, or belongs to a process\n\
          # that is not a hook run (pid reuse), is reaped at once whatever its\n\
@@ -242,11 +248,6 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
          # proceeds and a lock that was already reaped and re-taken is left\n\
          # alone. A `.reap` orphaned by a crash mid-reap ages out like the\n\
          # lock itself.\n\
-         lockpid=\"\"\n\
-         if [ -f \"$pidfile\" ] && [ ! -L \"$pidfile\" ]; then\n\
-           lockpid=\"$(head -c 32 \"$pidfile\" 2>/dev/null)\"\n\
-           case $lockpid in ''|*[!0-9]*) lockpid=\"\" ;; esac\n\
-         fi\n\
          # Liveness comes from the `kill -0` builtin (EPERM still means alive),\n\
          # with `ps -p` as a fallback. `ps -o args=` only demotes a live pid\n\
          # whose command line is readable and is not a hook run — one that\n\
@@ -279,29 +280,93 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
            rmdir \"$lockdir.reap\" 2>/dev/null\n\
            return \"$claimed\"\n\
          }}\n\
-         if mkdir \"$lockdir\" 2>/dev/null; then\n\
-           :\n\
-         elif [ -n \"$lockpid\" ] && ! hook_alive \"$lockpid\" && claim_lock \"$lockpid\" dead; then\n\
-           :\n\
-         elif [ -z \"$lockpid\" ] && [ -n \"$(find \"$lockdir\" -mmin +{stale_min} 2>/dev/null)\" ] && claim_lock \"\" stale; then\n\
-           :\n\
-         else\n\
-           echo \"[$(date)] $(basename \"$0\") hook skip: another index already running\" >>\"$log\"\n\
-           exit 0\n\
-         fi\n\
+         take_lock() {{\n\
+           lockpid=\"\"\n\
+           if [ -f \"$pidfile\" ] && [ ! -L \"$pidfile\" ]; then\n\
+             lockpid=\"$(head -c 32 \"$pidfile\" 2>/dev/null)\"\n\
+             case $lockpid in ''|*[!0-9]*) lockpid=\"\" ;; esac\n\
+           fi\n\
+           if mkdir \"$lockdir\" 2>/dev/null; then\n\
+             return 0\n\
+           elif [ -n \"$lockpid\" ] && ! hook_alive \"$lockpid\" && claim_lock \"$lockpid\" dead; then\n\
+             return 0\n\
+           elif [ -z \"$lockpid\" ] && [ -n \"$(find \"$lockdir\" -mmin +{stale_min} 2>/dev/null)\" ] && claim_lock \"\" stale; then\n\
+             return 0\n\
+           fi\n\
+           return 1\n\
+         }}\n\
+         # Fails when the winner released the lock meanwhile. `mkdir` never\n\
+         # follows a planted symlink at its last path component.\n\
+         ask_again() {{\n\
+           [ ! -L \"$lockdir\" ] || return 1\n\
+           mkdir \"$lockdir/again\" 2>/dev/null || [ -d \"$lockdir/again\" ]\n\
+         }}\n\
+         tries=0\n\
+         until take_lock; do\n\
+           tries=$((tries + 1))\n\
+           if ask_again || [ \"$tries\" -ge 5 ]; then\n\
+             echo \"[$(date)] $(basename \"$0\") hook skip: another index already running\" >>\"$log\"\n\
+             exit 0\n\
+           fi\n\
+         done\n\
          # Release only a lock this run still owns: a reaper that took the\n\
          # lock over must not have its lock removed by the run it displaced.\n\
-         # Define outside the subshell so ShellCheck can follow the EXIT trap.\n\
-         hook_exit() {{\n\
-           rc=$?\n\
-           echo \"[$(date)] $(basename \"$0\") hook exit=$rc pid=$pid\" >>\"$log\"\n\
+         # Fails only when a hook asked for another look: `rmdir` keeps a\n\
+         # directory that is not empty, so no request is lost between the\n\
+         # last look and the release.\n\
+         release_lock() {{\n\
            if [ -n \"$pid\" ]; then\n\
              [ \"$(head -c 32 \"$pidfile\" 2>/dev/null)\" = \"$pid\" ] || return 0\n\
              rm -f \"$pidfile\"\n\
            elif [ -e \"$pidfile\" ]; then\n\
              return 0\n\
            fi\n\
-           rmdir \"$lockdir\" 2>/dev/null\n\
+           rmdir \"$lockdir\" 2>/dev/null && return 0\n\
+           [ -d \"$lockdir/again\" ] || return 0\n\
+           write_pid\n\
+           return 1\n\
+         }}\n\
+         # Same symlink guard as the state file: the pid write must land\n\
+         # inside the lock directory and nowhere else.\n\
+         write_pid() {{\n\
+           if [ -n \"$pid\" ] && [ ! -L \"$pidfile\" ] && {{ [ ! -e \"$pidfile\" ] || [ -f \"$pidfile\" ]; }}; then\n\
+             printf '%s' \"$pid\" >\"$pidfile\"\n\
+           fi\n\
+         }}\n\
+         log_exit() {{\n\
+           echo \"[$(date)] $(basename \"$0\") hook exit=$rc pid=$pid\" >>\"$log\"\n\
+         }}\n\
+         # A run ended by a signal, or before its passes, gives the lock back\n\
+         # without another look.\n\
+         # Define outside the subshell so ShellCheck can follow the EXIT trap.\n\
+         hook_exit() {{\n\
+           rc=$?\n\
+           log_exit\n\
+           release_lock || {{ rmdir \"$lockdir/again\" 2>/dev/null; release_lock; }}\n\
+         }}\n\
+         # A pass during which a hook asked for another look may have read some\n\
+         # other tree, even when the old one is back by now (a branch switch and\n\
+         # back), so it leaves no stamp and runs again.\n\
+         # Husky runs hooks with `sh -e`, so a failed pass must stay in an `||` list.\n\
+         run_passes() {{\n\
+           echo \"[$(date)] $(basename \"$0\") hook start pid=$pid\" >>\"$log\"\n\
+           rc=0\n\
+           if [ \"$index_current\" -eq 1 ]; then\n\
+             echo \"[$(date)] index skip: unchanged since last index\" >>\"$log\"\n\
+           else\n\
+             # shellcheck disable=SC2086 # IONICE and NICE are command words, split on purpose\n\
+             $IONICE $NICE {bin} index --lock-wait 60 >>\"$log\" 2>&1 || rc=$?\n\
+             [ ! -d \"$lockdir/again\" ] && [ -n \"$stamp\" ] && [ \"$rc\" -eq 0 ] && printf '%s\\n' \"$stamp\" >\"$state\"\n\
+             echo \"[$(date)] index exit=$rc\" >>\"$log\"\n\
+           fi\n\
+           index_rc=$rc\n\
+           rc=0\n\
+           # shellcheck disable=SC2086\n\
+           $IONICE $NICE {bin} git-index --incremental --lock-wait 60 >>\"$log\" 2>&1 || rc=$?\n\
+           [ ! -d \"$lockdir/again\" ] && [ -n \"$stamp\" ] && [ \"$rc\" -eq 0 ] && printf '%s\\n' \"$stamp\" >\"$gstate\"\n\
+           echo \"[$(date)] git-index exit=$rc\" >>\"$log\"\n\
+           [ \"$index_rc\" -eq 0 ] || rc=$index_rc\n\
+           log_exit\n\
          }}\n\
          # `$$` inside `( ... ) &` is still the parent's pid, which exits at\n\
          # once; the subshell learns its own pid from a child's PPID.\n\
@@ -313,28 +378,14 @@ pub(crate) fn generate_post_commit_hook_body(bin: &str) -> String {
            # the exit line for INT/TERM follows the in-flight pass.\n\
            trap 'exit 130' INT\n\
            trap 'exit 143' TERM\n\
-           # Same symlink guard as the state file: the pid write must land\n\
-           # inside the lock directory and nowhere else.\n\
-           if [ -n \"$pid\" ] && [ ! -L \"$pidfile\" ] && {{ [ ! -e \"$pidfile\" ] || [ -f \"$pidfile\" ]; }}; then\n\
-             printf '%s' \"$pid\" >\"$pidfile\"\n\
-           fi\n\
+           write_pid\n\
            cd \"$root\" || exit 0\n\
-           echo \"[$(date)] $(basename \"$0\") hook start pid=$pid\" >>\"$log\"\n\
-           rc=0\n\
-           if [ \"$index_current\" -eq 1 ]; then\n\
-             echo \"[$(date)] index skip: unchanged since last index\" >>\"$log\"\n\
-           else\n\
-             # shellcheck disable=SC2086 # IONICE and NICE are command words, split on purpose\n\
-             $IONICE $NICE {bin} index --lock-wait 60 >>\"$log\" 2>&1; rc=$?\n\
-             [ -n \"$stamp\" ] && [ \"$rc\" -eq 0 ] && printf '%s\\n' \"$stamp\" >\"$state\"\n\
-             echo \"[$(date)] index exit=$rc\" >>\"$log\"\n\
-           fi\n\
-           index_rc=$rc\n\
-           # shellcheck disable=SC2086\n\
-           $IONICE $NICE {bin} git-index --incremental --lock-wait 60 >>\"$log\" 2>&1; rc=$?\n\
-           [ -n \"$stamp\" ] && [ \"$rc\" -eq 0 ] && printf '%s\\n' \"$stamp\" >\"$gstate\"\n\
-           echo \"[$(date)] git-index exit=$rc\" >>\"$log\"\n\
-           [ \"$index_rc\" -ne 0 ] && exit \"$index_rc\"\n\
+           run_passes\n\
+           until release_lock; do\n\
+             rmdir \"$lockdir/again\" || break\n\
+             read_tree || run_passes\n\
+           done\n\
+           trap - EXIT\n\
            exit \"$rc\" ) >>\"$log\" 2>&1 &\n\
          # An explicit parent exit hides the worker's EXIT trap from ShellCheck.\n\
          :\n",
@@ -649,7 +700,9 @@ mod tests {
     fn post_commit_hook_runs_both_passes_independently() {
         let body = generate_post_commit_hook_body("/usr/local/bin/codesage");
         assert!(
-            body.contains("'/usr/local/bin/codesage' index --lock-wait 60 >>\"$log\" 2>&1; rc=$?"),
+            body.contains(
+                "'/usr/local/bin/codesage' index --lock-wait 60 >>\"$log\" 2>&1 || rc=$?"
+            ),
             "expected logged `index --lock-wait` invocation, got:\n{body}"
         );
         assert!(
@@ -658,7 +711,7 @@ mod tests {
         );
         assert!(
             body.contains(
-                "'/usr/local/bin/codesage' git-index --incremental --lock-wait 60 >>\"$log\" 2>&1; rc=$?"
+                "'/usr/local/bin/codesage' git-index --incremental --lock-wait 60 >>\"$log\" 2>&1 || rc=$?"
             ),
             "expected logged `git-index --incremental --lock-wait` invocation, got:\n{body}"
         );
@@ -785,12 +838,12 @@ mod tests {
             "the temp files must be removed on every exit, got:\n{body}"
         );
         assert!(
-            body.contains("digest=\"$(worktree_digest 2>/dev/null)\" && stamp=\"$head $digest\""),
+            body.contains("stamp=\"\"\nindex_current=0\n[ -n \"$head\" ] || return 1\ndigest=\"$(worktree_digest 2>/dev/null)\" || return 1\nstamp=\"$head $digest\"\n"),
             "a failed digest must leave the stamp empty, got:\n{body}"
         );
         assert!(
-            body.contains("if [ -n \"$stamp\" ] && [ -f \"$state\" ] && [ \"$(cat \"$state\" 2>/dev/null)\" = \"$stamp\" ]; then"),
-            "expected the skip comparison gated on a non-empty stamp, got:\n{body}"
+            body.contains("stamp=\"$head $digest\"\n[ -f \"$state\" ] && [ \"$(cat \"$state\" 2>/dev/null)\" = \"$stamp\" ] || return 1\n"),
+            "expected the skip comparison after a computed stamp only, got:\n{body}"
         );
         let skip = body.find("hook skip:").unwrap();
         let launch = body.find("hook start").unwrap();
@@ -1243,6 +1296,69 @@ mod tests {
         assert_ne!(first, second);
     }
 
+    /// Hooks that fire during a run cost one more run, however many they are. It
+    /// indexes a commit the first run had not seen. HEAD being the same again
+    /// does not prove that the first run read that tree.
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_made_during_a_hook_run_is_indexed_when_the_run_ends() {
+        use std::time::{Duration, Instant};
+        for commits in [0, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            git_repo_with_one_commit(root);
+            let hook = install_hook_with_stub(
+                root,
+                "#!/bin/sh\necho \"$1 $(git rev-parse HEAD)\" >>.codesage/stub.mark\n\
+                 while [ -e .codesage/hold ]; do sleep 0.02; done\n",
+            );
+            let log = root.join(".codesage/hooks.log");
+            let mark = root.join(".codesage/stub.mark");
+            let hold = root.join(".codesage/hold");
+            std::fs::write(&hold, "").unwrap();
+            let first = head_sha(root);
+            assert!(run_script(&hook, root).success());
+            wait_for_log(&mark, "index ");
+
+            for n in 0..commits {
+                std::fs::write(root.join("a.txt"), format!("{n}\n")).unwrap();
+                // Git runs the installed hook itself.
+                let status = std::process::Command::new("git")
+                    .args(["commit", "-qam", "next"])
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .current_dir(root)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            if commits == 0 {
+                assert!(run_script(&hook, root).success());
+            }
+            let content = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(
+                content.matches("another index already running").count(),
+                commits.max(1),
+                "{content}"
+            );
+            std::fs::remove_file(&hold).unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while root.join(".codesage/hook-index.lock").exists() {
+                assert!(Instant::now() < deadline, "the run never ended");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let last = head_sha(root);
+            assert_eq!(
+                std::fs::read_to_string(&mark).unwrap(),
+                format!("index {first}\ngit-index {last}\nindex {last}\ngit-index {last}\n")
+            );
+            let content = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(content.matches("hook start").count(), 2, "{content}");
+            assert_eq!(content.matches("hook exit=0").count(), 2, "{content}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn post_commit_hook_sees_a_deleted_tracked_file() {
@@ -1579,6 +1695,26 @@ mod tests {
             !root.join(".codesage/hook-git-state").exists(),
             "a failed pass must not record its stamp"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_index_pass_does_not_stop_git_index_under_husky() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_repo_with_one_commit(root);
+        let hook =
+            install_hook_with_stub(root, "#!/bin/sh\n[ \"$1\" = index ] && exit 3\nexit 0\n");
+        let status = std::process::Command::new("sh")
+            .arg("-e")
+            .arg(&hook)
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let content = wait_for_log(&root.join(".codesage/hooks.log"), "hook exit=3");
+        assert!(content.contains("] index exit=3"), "{content}");
+        assert!(content.contains("] git-index exit=0"), "{content}");
     }
 
     #[cfg(unix)]
