@@ -10,10 +10,6 @@ updates:
     commit-message:
       prefix: deps
     ignore:
-      # hf-hub 1.0 replaced the api::sync/Repo/Cache API that crates/embed/src/model.rs uses; it needs a manual port.
-      - dependency-name: hf-hub
-        update-types:
-          - version-update:semver-major
       # crates/embed/Cargo.toml pins ort exactly in two target tables, and Dependabot rewrites only one, which breaks resolution.
       - dependency-name: ort
     groups:

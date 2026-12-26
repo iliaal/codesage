@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import sys
 
 
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -61,6 +62,31 @@ def hint(project, plugin=PLUGIN):
         skill=json.dumps(str(skill), ensure_ascii=True))
 
 
+def merge(path, block):
+    """`path`'s text with its marked block replaced, or `block` appended when it has none."""
+    text = path.read_bytes().decode(errors="surrogateescape")
+    kept, inside, placed = [], False, False
+    for line in text.splitlines(keepends=True):
+        if line.startswith("<!-- codesage-onboard-hint-begin"):
+            if inside:
+                break
+            inside = True
+            if not placed:
+                kept.append(block)
+                placed = True
+        elif inside:
+            inside = not line.startswith("<!-- codesage-onboard-hint-end")
+        else:
+            kept.append(line)
+    if inside:
+        raise ValueError(f"{path} has a codesage-onboard-hint-begin marker without its end marker")
+    if not placed and text.strip():
+        kept.append(("" if text.endswith("\n") else "\n") + "\n---\n\n")
+        print(f"note: {path} had no marked CodeSage block, so one was appended. "
+              "Delete any older CodeSage hint above it by hand.", file=sys.stderr)
+    return "".join(kept) + ("" if placed else block)
+
+
 def pointer(plugin=PLUGIN):
     skill = plugin / "skills/codesage-retrieval/SKILL.md"
     return ("# CodeSage routing\n\n"
@@ -77,9 +103,17 @@ def main():
     mode.add_argument("--write", action="store_true")
     mode.add_argument("--hint", type=Path, metavar="PROJECT")
     mode.add_argument("--pointer", action="store_true")
+    parser.add_argument("--into", type=Path, metavar="FILE",
+                        help="with --hint: print FILE with its marked block replaced")
     args = parser.parse_args()
     if args.hint is not None:
-        print(hint(args.hint.resolve(strict=True)), end="")
+        text = hint(args.hint.resolve(strict=True))
+        if args.into is not None and args.into.exists():
+            try:
+                text = merge(args.into, text)
+            except ValueError as error:
+                parser.exit(1, f"error: {error}\n")
+        sys.stdout.buffer.write(text.encode(errors="surrogateescape"))
         return
     if args.pointer:
         print(pointer(), end="")

@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::hf_cache::{Cache, Repo};
+use crate::hf_client::Pin;
 use anyhow::{Context, Result, ensure};
-use hf_hub::{Repo, RepoType};
 use ort::environment::Environment;
 use ort::session::{Session, builder::GraphOptimizationLevel};
 pub use tokenizers::{Encoding, Tokenizer};
@@ -299,13 +300,11 @@ fn hf_with_deadline_timeout<T: Send + 'static>(
 
 /// The HuggingFace client every download and file-list probe shares, built
 /// from the same [`hf_cache_from_env`] root the cached-only probe
-/// ([`cached_model_artifacts`]) consults. Never `hf_hub::api::sync::Api::new`,
-/// whose `Cache::default` panics HOME-less (`dirs::home_dir().expect(..)`) and
-/// ignores `HF_HOME`, and whose default `ureq::Agent` sets every timeout to
-/// `None`. Unresolvable environments (neither `HF_HOME` nor `HOME` set) are an
-/// error naming both variables, raised here rather than as a worker-thread
-/// panic surfacing as a misleading `RecvTimeoutError::Disconnected`.
-fn hf_api_from_cache_opt(cache: Option<hf_hub::Cache>) -> Result<crate::hf_client::HfClient> {
+/// ([`cached_model_artifacts`]) consults. Unresolvable environments (neither
+/// `HF_HOME` nor `HOME` set) are an error naming both variables, raised here
+/// rather than as a worker-thread panic surfacing as a misleading
+/// `RecvTimeoutError::Disconnected`.
+fn hf_api_from_cache_opt(cache: Option<Cache>) -> Result<crate::hf_client::HfClient> {
     let Some(cache) = cache else {
         anyhow::bail!(
             "cannot resolve the HuggingFace cache directory: HF_HOME is unset and HOME is \
@@ -323,7 +322,7 @@ fn hf_api() -> Result<crate::hf_client::HfClient> {
 
 fn hf_repo(model: String, revision: Option<String>) -> Repo {
     if let Some(revision) = revision {
-        Repo::with_revision(model, RepoType::Model, revision)
+        Repo::with_revision(model, revision)
     } else {
         Repo::model(model)
     }
@@ -338,7 +337,7 @@ fn hf_get_model_file(
 }
 
 fn hf_get_model_file_in_cache(
-    cache: Option<hf_hub::Cache>,
+    cache: Option<Cache>,
     model: &str,
     revision: Option<&str>,
     artifact: &'static str,
@@ -351,15 +350,16 @@ fn hf_get_model_file_in_cache(
         move |deadline| {
             let client = hf_api_from_cache_opt(cache)?;
             let repo = hf_repo(model, revision);
+            let pin = pinned_file(&repo, artifact);
             client
-                .get(&repo, artifact, deadline)
+                .get(&repo, artifact, pin, deadline)
                 .with_context(|| format!("failed to download {artifact}"))
         },
     )
 }
 
 fn hf_get_model_file_at_commit_in_cache(
-    cache: Option<hf_hub::Cache>,
+    cache: Option<Cache>,
     model: &str,
     commit: &str,
     artifact: &'static str,
@@ -371,8 +371,10 @@ fn hf_get_model_file_at_commit_in_cache(
         hf_download_timeout(),
         move |deadline| {
             let client = hf_api_from_cache_opt(cache)?;
+            let repo = Repo::with_revision(model.clone(), commit.clone());
+            let pin = pinned_file(&repo, artifact);
             client
-                .get_at_commit(&model, &commit, artifact, deadline)
+                .get_at_commit(&model, &commit, artifact, pin, deadline)
                 .with_context(|| format!("failed to download {artifact}"))
         },
     )
@@ -393,8 +395,9 @@ fn hf_get_model_file_with(
         timeout,
         move |deadline| {
             let repo = hf_repo(model, revision);
+            let pin = pinned_file(&repo, artifact);
             client
-                .get(&repo, artifact, deadline)
+                .get(&repo, artifact, pin, deadline)
                 .with_context(|| format!("failed to download {artifact}"))
         },
     )
@@ -405,7 +408,7 @@ fn hf_get_model_file_with(
 /// embeds `revision/<rev>`, so the answer is for the pinned snapshot, not
 /// `main`). One metadata request; does not download anything.
 fn hf_sidecar_listed_in_cache(
-    cache: Option<hf_hub::Cache>,
+    cache: Option<Cache>,
     model: &str,
     revision: Option<&str>,
 ) -> Result<bool> {
@@ -2278,6 +2281,16 @@ struct ModelPin {
     /// Tokens an embedding input or a reranker pair is truncated to; bounded by
     /// the model's position embeddings.
     max_seq_length: usize,
+    sizes: PinSizes,
+}
+
+/// Byte size of each pinned file, under the name of its digest. A download is
+/// held to it.
+struct PinSizes {
+    tokenizer: u64,
+    onnx: Option<u64>,
+    onnx_data: Option<u64>,
+    cuda_onnx: Option<u64>,
 }
 
 struct GraphPin {
@@ -2334,6 +2347,12 @@ const MODEL_PINS: &[ModelPin] = &[
             sha256: "f46f5f118a6473f8da23c6b2856c97680abd2836f993b16d8fa3e2499f3eee88",
         }),
         max_seq_length: MAX_SEQ_LENGTH,
+        sizes: PinSizes {
+            tokenizer: 466_247,
+            onnx: Some(90_405_885),
+            onnx_data: None,
+            cuda_onnx: Some(45_149_431),
+        },
     },
     ModelPin {
         model: "cross-encoder/ms-marco-MiniLM-L6-v2",
@@ -2347,6 +2366,12 @@ const MODEL_PINS: &[ModelPin] = &[
             sha256: "32eef6d63e978aba96b6c4134b93b252eab2eb6ae3f8b1b5d15c96b4473f7eb2",
         }),
         max_seq_length: MAX_SEQ_LENGTH,
+        sizes: PinSizes {
+            tokenizer: 711_396,
+            onnx: Some(91_011_230),
+            onnx_data: None,
+            cuda_onnx: Some(45_447_611),
+        },
     },
     ModelPin {
         model: "IA0x00/codesage-reranker-minilm-l6-header",
@@ -2360,6 +2385,12 @@ const MODEL_PINS: &[ModelPin] = &[
             sha256: "587a07d4b941234930eb1eabaeae6ab12cbd8d294df1d459fb29ee2f84f4a059",
         }),
         max_seq_length: MAX_SEQ_LENGTH,
+        sizes: PinSizes {
+            tokenizer: 711_649,
+            onnx: Some(90_977_967),
+            onnx_data: None,
+            cuda_onnx: Some(45_447_589),
+        },
     },
     ModelPin {
         model: "IA0x00/codesage-reranker-modernbert-l22-header",
@@ -2375,6 +2406,12 @@ const MODEL_PINS: &[ModelPin] = &[
         // The graph accepts 512. 384 costs little quality and saves a third of
         // the time on long chunks.
         max_seq_length: 384,
+        sizes: PinSizes {
+            tokenizer: 3_583_499,
+            onnx: None,
+            onnx_data: None,
+            cuda_onnx: Some(301_609_283),
+        },
     },
     ModelPin {
         model: "jinaai/jina-embeddings-v2-base-code",
@@ -2391,6 +2428,12 @@ const MODEL_PINS: &[ModelPin] = &[
         // of 611 tokens per 1500-byte chunk; data tables are dropped by the
         // chunker before they reach the cap.
         max_seq_length: 1024,
+        sizes: PinSizes {
+            tokenizer: 2_561_316,
+            onnx: Some(641_444_150),
+            onnx_data: None,
+            cuda_onnx: Some(320_724_771),
+        },
     },
     ModelPin {
         model: "IA0x00/codesage-embed-jina-v2-12l",
@@ -2404,6 +2447,12 @@ const MODEL_PINS: &[ModelPin] = &[
             sha256: "93bc25c7a3584576e6f4e0b8d8d7e8d7400158dafe7a657b957979ad1a979535",
         }),
         max_seq_length: 1024,
+        sizes: PinSizes {
+            tokenizer: 2_561_316,
+            onnx: Some(641_444_150),
+            onnx_data: None,
+            cuda_onnx: Some(320_724_771),
+        },
     },
     ModelPin {
         model: "IA0x00/codesage-embed-jina-v2-6l",
@@ -2417,11 +2466,57 @@ const MODEL_PINS: &[ModelPin] = &[
             sha256: "348ebd77b1008b9f25077154a2563f011c439adabcbe378dea1b9e6076b8504c",
         }),
         max_seq_length: 1024,
+        sizes: PinSizes {
+            tokenizer: 2_561_316,
+            onnx: Some(414_509_580),
+            onnx_data: None,
+            cuda_onnx: Some(207_265_630),
+        },
     },
 ];
 
 fn model_pin(model: &str) -> Option<&'static ModelPin> {
     MODEL_PINS.iter().find(|pin| pin.model == model)
+}
+
+/// The pin of `artifact` at exactly this repository commit. A download is
+/// checked against it before the file gets its final name.
+fn pinned_file(repo: &Repo, artifact: &str) -> Option<Pin<'static>> {
+    MODEL_PINS
+        .iter()
+        .filter(|pin| pin.repo == repo.url() && pin.revision == repo.revision())
+        .find_map(|pin| match artifact {
+            "tokenizer.json" => Some((pin.tokenizer_sha256, pin.sizes.tokenizer)),
+            ONNX_ARTIFACT => pin.onnx_sha256.zip(pin.sizes.onnx),
+            ONNX_DATA_ARTIFACT => pin.onnx_data_sha256.zip(pin.sizes.onnx_data),
+            _ => pin
+                .cuda_onnx
+                .as_ref()
+                .filter(|graph| graph.file == artifact)
+                .map(|graph| graph.sha256)
+                .zip(pin.sizes.cuda_onnx),
+        })
+        .map(|(sha256, size)| Pin { sha256, size })
+}
+
+/// With no usable curl, name the command that fills the cache instead.
+fn with_download_hint(
+    error: anyhow::Error,
+    repo: &str,
+    revision: Option<&str>,
+    files: &[&str],
+) -> anyhow::Error {
+    if !error
+        .chain()
+        .any(|cause| cause.is::<crate::hf_client::CurlUnusable>())
+    {
+        return error;
+    }
+    error.context(format!(
+        "cannot download the model; fill the cache with: hf download {repo} {} --revision {}",
+        files.join(" "),
+        revision.unwrap_or("main")
+    ))
 }
 
 /// The files a model load opens: the tokenizer, the ONNX graph, and the
@@ -2827,12 +2922,11 @@ fn cached_model_artifacts_in_hub(
 ) -> Option<ModelArtifacts> {
     let (repo, commit_hash) = match revision {
         Some(revision) if is_valid_snapshot_commit(revision) => (
-            Repo::with_revision(repo_id.to_string(), RepoType::Model, revision.to_string()),
+            Repo::with_revision(repo_id.to_string(), revision.to_string()),
             revision.to_string(),
         ),
         Some(revision) => {
-            let repo =
-                Repo::with_revision(repo_id.to_string(), RepoType::Model, revision.to_string());
+            let repo = Repo::with_revision(repo_id.to_string(), revision.to_string());
             let commit_hash = cached_ref_target(hub_root, &repo)?;
             if !is_valid_snapshot_commit(&commit_hash) {
                 return None;
@@ -2848,7 +2942,7 @@ fn cached_model_artifacts_in_hub(
             (repo, commit_hash)
         }
     };
-    let snapshot = hf_hub::Cache::new(hub_root.to_path_buf())
+    let snapshot = Cache::new(hub_root.to_path_buf())
         .repo(repo)
         .pointer_path(&commit_hash);
     let existing = |rel: &str| {
@@ -2871,7 +2965,7 @@ fn cached_model_artifacts_in_hub(
     })
 }
 
-/// Match hf-hub's HF_HOME precedence without Cache::default's HOME-less panic.
+/// Match hf-hub's HF_HOME precedence; `None` without HOME, never a panic.
 /// Non-UTF-8 HF_HOME falls back to HOME; no passwd lookup is attempted.
 /// Shared by the fetcher, cache-only probes, memo keys, and unpinned ref
 /// observer so every cache operation watches the exact same hub directory.
@@ -2904,12 +2998,12 @@ fn hf_cache_root_from_env() -> Option<PathBuf> {
 fn hf_cache_from_env_values(
     hf_home: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
-) -> Option<hf_hub::Cache> {
-    hf_cache_root_from_env_values(hf_home, home).map(hf_hub::Cache::new)
+) -> Option<Cache> {
+    hf_cache_root_from_env_values(hf_home, home).map(Cache::new)
 }
 
-fn hf_cache_from_env() -> Option<hf_hub::Cache> {
-    hf_cache_root_from_env().map(hf_hub::Cache::new)
+fn hf_cache_from_env() -> Option<Cache> {
+    hf_cache_root_from_env().map(Cache::new)
 }
 
 const ONNX_ARTIFACT: &str = "onnx/model.onnx";
@@ -2982,7 +3076,6 @@ struct ArtifactMemo {
 // Memoize snapshot paths to avoid repeated hub-client construction on queries.
 // Refetches preserve paths; content digests separately track size and mtime.
 // Follow symlinks when checking existence so deleted blobs invalidate the memo.
-// hf-hub cannot replace dangling snapshot links (EEXIST); those require removal.
 static ARTIFACT_PATHS: OnceLock<Mutex<HashMap<ArtifactKey, ArtifactMemo>>> = OnceLock::new();
 
 fn artifact_paths_memo() -> &'static Mutex<HashMap<ArtifactKey, ArtifactMemo>> {
@@ -3090,8 +3183,8 @@ fn memoized_artifacts(key: &ArtifactKey) -> Option<ArtifactMemo> {
 /// one snapshot commit and pins graph, sidecar, and absence checks to that same
 /// commit so concurrent ref moves can neither return nor cache a mixed tuple.
 ///
-/// Unpinned fetch errors cannot prove absence: hf-hub conflates HTTP and network
-/// failures. Only the revision's file list can settle absence. An unavailable
+/// Unpinned fetch errors cannot prove absence: an HTTP error and a network
+/// failure look alike here. Only the revision's file list can settle absence. An unavailable
 /// list or a listed-but-unfetched sidecar leaves that sidecar retryable.
 /// Never hold the memo lock across network calls; racing first calls may refetch.
 struct HfArtifactRequest<'a> {
@@ -3366,7 +3459,11 @@ fn resolve_model_artifacts_at(
     expectation: SidecarExpectation,
 ) -> Result<ModelArtifacts> {
     let hub_root = hf_cache_root_from_env();
-    let cache = hub_root.clone().map(hf_hub::Cache::new);
+    let cache = hub_root.clone().map(Cache::new);
+    let mut files = vec!["tokenizer.json", graph];
+    if expectation == SidecarExpectation::Required {
+        files.push(ONNX_DATA_ARTIFACT);
+    }
     let (tokenizer, onnx, onnx_data) = resolve_hf_artifact_paths_with_revision(
         HfArtifactRequest {
             hub_root: hub_root.as_deref(),
@@ -3383,7 +3480,8 @@ fn resolve_model_artifacts_at(
             _ => hf_get_model_file_in_cache(cache.clone(), repo, effective_rev, artifact),
         },
         |effective_rev| hf_sidecar_listed_in_cache(cache.clone(), repo, effective_rev),
-    )?;
+    )
+    .map_err(|error| with_download_hint(error, repo, revision, &files))?;
     Ok(ModelArtifacts {
         tokenizer,
         onnx,
@@ -3657,7 +3755,7 @@ fn verify_with_refetch<P>(
 /// blobs may be shared with another already-verified snapshot (e.g., if a wrong
 /// graph download returned the tokenizer's bytes) or locked by a concurrent
 /// download. The locked downloader (`HfClient::download`) verifies or repairs
-/// the blob itself under `BlobLock` and atomically replaces the snapshot link.
+/// the blob itself under its lock and atomically replaces the snapshot link.
 fn evict_cached_artifact(path: &Path) -> Result<()> {
     // Purge before refetch: identical size/mtime must not reuse the old digest.
     crate::fingerprint::forget_cached_digest(path);
@@ -3721,6 +3819,10 @@ fn repair_pinned_model_artifacts(
     needs: PinnedRepairNeeds,
 ) -> Result<Option<ModelArtifacts>> {
     let mut repaired = false;
+    let fetch = |file: &'static str| {
+        hf_get_model_file(pin.repo, Some(pin.revision), file)
+            .map_err(|error| with_download_hint(error, pin.repo, Some(pin.revision), &[file]))
+    };
     if needs.tokenizer {
         tracing::warn!(
             model,
@@ -3729,7 +3831,7 @@ fn repair_pinned_model_artifacts(
             "cached model artifact failed verification; evicting and re-downloading once"
         );
         evict_cached_artifact(&artifacts.tokenizer)?;
-        artifacts.tokenizer = hf_get_model_file(pin.repo, Some(pin.revision), "tokenizer.json")?;
+        artifacts.tokenizer = fetch("tokenizer.json")?;
         repaired = true;
     }
     let graph_file = graph.map_or(ONNX_ARTIFACT, |g| g.file);
@@ -3741,7 +3843,7 @@ fn repair_pinned_model_artifacts(
             "cached model artifact failed verification; evicting and re-downloading once"
         );
         evict_cached_artifact(&artifacts.onnx)?;
-        artifacts.onnx = hf_get_model_file(pin.repo, Some(pin.revision), graph_file)?;
+        artifacts.onnx = fetch(graph_file)?;
         repaired = true;
     }
     if needs.onnx_data
@@ -3754,11 +3856,7 @@ fn repair_pinned_model_artifacts(
             "cached model artifact failed verification; evicting and re-downloading once"
         );
         evict_cached_artifact(path)?;
-        artifacts.onnx_data = Some(hf_get_model_file(
-            pin.repo,
-            Some(pin.revision),
-            ONNX_DATA_ARTIFACT,
-        )?);
+        artifacts.onnx_data = Some(fetch(ONNX_DATA_ARTIFACT)?);
         repaired = true;
     }
     Ok(repaired.then_some(artifacts))
@@ -7193,6 +7291,22 @@ pub(crate) mod tests {
                 );
                 assert_ne!(graph.file, ONNX_ARTIFACT);
             }
+            // A digest without its size would be downloaded as if unpinned.
+            let repo = Repo::with_revision(pin.repo.to_string(), pin.revision.to_string());
+            let graph = pin.cuda_onnx.as_ref();
+            for (file, sha256) in [
+                ("tokenizer.json", Some(pin.tokenizer_sha256)),
+                (ONNX_ARTIFACT, pin.onnx_sha256),
+                (ONNX_DATA_ARTIFACT, pin.onnx_data_sha256),
+                (
+                    graph.map_or("", |graph| graph.file),
+                    graph.map(|graph| graph.sha256),
+                ),
+            ] {
+                let found = pinned_file(&repo, file);
+                assert_eq!(found.map(|pin| pin.sha256), sha256, "{model} {file}");
+                assert!(found.is_none_or(|pin| pin.size > 0), "{model} {file}");
+            }
         }
     }
 
@@ -7261,6 +7375,12 @@ pub(crate) mod tests {
             onnx_data_sha256: None,
             cuda_onnx: None,
             max_seq_length: 128,
+            sizes: PinSizes {
+                tokenizer: 9,
+                onnx: Some(15),
+                onnx_data: None,
+                cuda_onnx: None,
+            },
         };
         let mut noop_ort = |_: &Path, _: OrtRuntimeArg<'_>| Ok(());
 
@@ -8008,14 +8128,10 @@ pub(crate) mod tests {
         panic!("the file list must not be consulted when the sidecar fetch succeeds")
     }
 
-    /// The error hf-hub's `get` returns when the snapshot path is a dangling
-    /// symlink: `symlink_or_rename` sees `!dst.exists()`, then `symlink`
-    /// fails with `EEXIST` on the occupied name.
+    /// A refetch that fails on the occupied name of a dangling snapshot link.
     fn hf_dangling_symlink_error(artifact: &str) -> anyhow::Error {
-        anyhow::Error::from(hf_hub::api::sync::ApiError::IoError(std::io::Error::from(
-            std::io::ErrorKind::AlreadyExists,
-        )))
-        .context(format!("failed to download {artifact}"))
+        anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+            .context(format!("failed to download {artifact}"))
     }
 
     #[test]
@@ -8184,10 +8300,8 @@ pub(crate) mod tests {
         );
 
         // A snapshot symlink over a deleted blob is a miss too: the entry
-        // must be dropped. Recovery is not asserted because production has
-        // none here: hf-hub's `symlink_or_rename` fails with EEXIST on the
-        // dangling name, so the refetch surfaces that error and nothing is
-        // memoized until the link is removed by hand.
+        // must be dropped, and a failed refetch surfaces its error and
+        // memoizes nothing.
         fs::remove_file(&first.1).unwrap();
         std::os::unix::fs::symlink(root.path().join("gone-blob"), &first.1).unwrap();
         graph_symlink_dangling.set(true);
@@ -8445,6 +8559,12 @@ pub(crate) mod tests {
             ),
             cuda_onnx: None,
             max_seq_length: MAX_SEQ_LENGTH,
+            sizes: PinSizes {
+                tokenizer: 1,
+                onnx: Some(1),
+                onnx_data: Some(1),
+                cuda_onnx: None,
+            },
         };
         assert_eq!(
             SidecarExpectation::from_pin(Some(&pinned_with_sidecar)),
@@ -9498,7 +9618,7 @@ pub(crate) mod tests {
         });
 
         let client = crate::hf_client::HfClient::with_parts(
-            hf_hub::Cache::new(hf_home.path().join("hub")),
+            Cache::new(hf_home.path().join("hub")),
             format!("http://{addr}"),
             None,
         )
@@ -9595,16 +9715,12 @@ pub(crate) mod tests {
             backlog_fill.len()
         );
 
-        let (connect_pending_tx, connect_pending_rx) = mpsc::sync_channel::<()>(1);
         let client = crate::hf_client::HfClient::with_parts(
-            hf_hub::Cache::new(hf_home.path().join("hub")),
+            Cache::new(hf_home.path().join("hub")),
             format!("http://{addr}"),
             None,
         )
-        .unwrap()
-        .with_on_connect_poll_registered(move || {
-            let _ = connect_pending_tx.try_send(());
-        });
+        .unwrap();
 
         let dropped = Arc::new(AtomicBool::new(false));
         let control = WorkControl::new(None);
@@ -9614,9 +9730,8 @@ pub(crate) mod tests {
 
         let canceller = control.clone();
         let cancel_thread = thread::spawn(move || {
-            connect_pending_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("worker must enter connect_tcp_cancellable poll");
+            // Long enough for curl to start and sit in the connect.
+            thread::sleep(Duration::from_millis(300));
             canceller.cancel(StopReason::ClientCancelled);
         });
 
@@ -9689,56 +9804,39 @@ pub(crate) mod tests {
         let (release_server_tx, release_server_rx) = mpsc::channel::<()>();
 
         let server = thread::spawn(move || {
-            let mut held = Vec::new();
-            for req_idx in 0..2 {
+            for request in 0..2 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
-                let mut has_range = false;
-                loop {
+                while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
                     line.clear();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                        break;
-                    }
-                    if line.to_ascii_lowercase().starts_with("range:") {
-                        has_range = true;
-                    }
                 }
-                if req_idx == 0 && has_range {
+                if request == 0 {
+                    let body = format!(
+                        r#"{{"sha":"0123456789abcdef0123456789abcdef01234567","siblings":[{{"rfilename":"tokenizer.json","lfs":{{"sha256":"{CANCEL_ETAG}","size":1024}}}}]}}"#
+                    );
                     let resp = format!(
-                        "HTTP/1.1 206 Partial Content\r\n\
-                         x-repo-commit: 0123456789abcdef0123456789abcdef01234567\r\n\
-                         x-linked-etag: \"{CANCEL_ETAG}\"\r\n\
-                         Content-Range: bytes 0-0/1024\r\n\
-                         Content-Length: 1\r\n\
-                         Connection: close\r\n\r\n\
-                         x"
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
                     );
                     let _ = stream.write_all(resp.as_bytes());
-                    let _ = stream.flush();
                 } else {
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\n\
-                         x-repo-commit: 0123456789abcdef0123456789abcdef01234567\r\n\
-                         etag: \"{CANCEL_ETAG}\"\r\n\
-                         Content-Length: 1024\r\n\
-                         Connection: close\r\n\r\n\
-                         partial-16-bytes"
-                    );
+                    let resp = "HTTP/1.1 200 OK\r\n\
+                                Content-Length: 1024\r\n\
+                                Connection: close\r\n\r\n\
+                                partial-16-bytes";
                     let _ = stream.write_all(resp.as_bytes());
                     let _ = stream.flush();
                     let _ = body_stalled_tx.send(());
-                    held.push(stream);
                     let _ = release_server_rx.recv_timeout(Duration::from_secs(10));
-                    break;
                 }
             }
         });
 
         let client = crate::hf_client::HfClient::with_parts(
-            hf_hub::Cache::new(hf_home.path().join("hub")),
+            Cache::new(hf_home.path().join("hub")),
             format!("http://{addr}"),
             None,
         )
@@ -9751,10 +9849,17 @@ pub(crate) mod tests {
         control.set_work_lease(weak_lease.clone());
 
         let canceller = control.clone();
+        let part = hf_home.path().join(format!(
+            "hub/models--test--cancel-model/blobs/{CANCEL_ETAG}.part"
+        ));
         let cancel_thread = thread::spawn(move || {
             body_stalled_rx
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            while fs::metadata(&part).map_or(0, |m| m.len()) < 16 && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
             canceller.cancel(StopReason::ClientCancelled);
         });
 
@@ -9861,7 +9966,6 @@ pub(crate) mod tests {
                     .nth(1)
                     .unwrap_or("")
                     .to_string();
-                let mut has_range = false;
                 let mut auth_header = None;
                 let mut line = String::new();
                 loop {
@@ -9869,44 +9973,22 @@ pub(crate) mod tests {
                     if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                         break;
                     }
-                    let lower = line.to_ascii_lowercase();
-                    if lower.starts_with("range:") {
-                        has_range = true;
-                    } else if lower.starts_with("authorization:") {
+                    if line.to_ascii_lowercase().starts_with("authorization:") {
                         auth_header = Some(line["authorization:".len()..].trim().to_string());
                     }
                 }
                 auth_log.lock().unwrap().push(auth_header);
 
-                if path == "/test/ok-model/resolve/rev42/onnx/model.onnx" && has_range {
-                    // Relative redirect during metadata probe.
-                    let resp = "HTTP/1.1 302 Found\r\n\
+                if path == pinned_body_path {
+                    let resp = "HTTP/1.1 307 Temporary Redirect\r\n\
                                 Location: /redirected/model.onnx\r\n\
                                 Content-Length: 0\r\n\
                                 Connection: close\r\n\r\n";
                     let _ = stream.write_all(resp.as_bytes());
-                } else if path == "/redirected/model.onnx" && has_range {
-                    let resp = format!(
-                        "HTTP/1.1 206 Partial Content\r\n\
-                         x-repo-commit: {COMMIT}\r\n\
-                         x-linked-etag: \"{etag_srv}\"\r\n\
-                         Content-Range: bytes 0-0/{}\r\n\
-                         Content-Length: 1\r\n\
-                         Connection: close\r\n\r\n\
-                         h",
-                        payload.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                } else if path == pinned_body_path {
-                    // Body transfer must pin to the probed immutable commit hash.
-                    // Pause longer than IO_SLICE_TIMEOUT mid-body to verify uninterrupted streaming.
+                } else if path == "/redirected/model.onnx" {
                     let half = payload.len() / 2;
                     let header = format!(
-                        "HTTP/1.1 200 OK\r\n\
-                         x-repo-commit: {COMMIT}\r\n\
-                         etag: \"{etag_srv}\"\r\n\
-                         Content-Length: {}\r\n\
-                         Connection: close\r\n\r\n",
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         payload.len()
                     );
                     let _ = stream.write_all(header.as_bytes());
@@ -9914,8 +9996,11 @@ pub(crate) mod tests {
                     let _ = stream.flush();
                     thread::sleep(Duration::from_millis(250));
                     let _ = stream.write_all(&payload[half..]);
-                } else if path == "/api/models/test/ok-model/revision/rev42" {
-                    let body = r#"{"siblings":[{"rfilename":"onnx/model.onnx"},{"rfilename":"onnx/model.onnx_data"}]}"#;
+                } else if path == "/api/models/test/ok-model/revision/rev42?blobs=true" {
+                    let body = format!(
+                        r#"{{"sha":"{COMMIT}","siblings":[{{"rfilename":"onnx/model.onnx","lfs":{{"sha256":"{etag_srv}","size":{}}}}},{{"rfilename":"onnx/model.onnx_data"}}]}}"#,
+                        payload.len()
+                    );
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\n\
                          Content-Type: application/json\r\n\
@@ -9935,7 +10020,7 @@ pub(crate) mod tests {
         });
 
         let client = crate::hf_client::HfClient::with_parts(
-            hf_hub::Cache::new(hf_home.path().join("hub")),
+            Cache::new(hf_home.path().join("hub")),
             format!("http://{addr}"),
             Some("test-secret-token".to_string()),
         )
@@ -10046,6 +10131,22 @@ pub(crate) mod tests {
                     let msg = err.to_string();
                     assert!(msg.contains("HF_HOME") && msg.contains("HOME"), "{msg}");
                 }
+                "no_curl" => {
+                    let err =
+                        resolve_model_artifacts("sentence-transformers/all-MiniLM-L6-v2", "cpu")
+                            .expect_err("an empty cache and no curl cannot resolve");
+                    let msg = format!("{err:#}");
+                    let command = format!(
+                        "hf download IA0x00/all-MiniLM-L6-v2-codesage tokenizer.json onnx/model.onnx \
+                         --revision {MINILM_DERIVED_REVISION}"
+                    );
+                    assert!(msg.contains(&command), "{msg}");
+                    let path = std::env::var("PATH").unwrap();
+                    assert!(
+                        msg.contains(&format!("not found on PATH ({path})")),
+                        "{msg}"
+                    );
+                }
                 other => panic!("unexpected child mode: {other}"),
             }
             return;
@@ -10120,7 +10221,7 @@ pub(crate) mod tests {
                                 Some(line["authorization:".len()..].trim().to_string());
                         }
                     }
-                    let body = r#"{"siblings":[{"rfilename":"onnx/model.onnx_data"}]}"#;
+                    let body = r#"{"sha":"0123456789abcdef0123456789abcdef01234567","siblings":[{"rfilename":"onnx/model.onnx_data"}]}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -10193,6 +10294,24 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&home_fallback_out.stderr)
         );
 
+        let empty = tempfile::tempdir().unwrap();
+        let no_curl_out = Command::new(&exe)
+            .args(["--exact", test_name, "--nocapture"])
+            .env("CODESAGE_TEST_HF_ENV_CHILD", "no_curl")
+            .env("HF_HOME", empty.path())
+            .env("PATH", empty.path())
+            .env_remove("HF_ENDPOINT")
+            .env_remove("HF_TOKEN")
+            .env_remove("CODESAGE_ALLOW_ANY_MODEL")
+            .output()
+            .unwrap();
+        assert!(
+            no_curl_out.status.success(),
+            "isolated missing-curl child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&no_curl_out.stdout),
+            String::from_utf8_lossy(&no_curl_out.stderr)
+        );
+
         let unresolvable_out = Command::new(&exe)
             .args(["--exact", test_name, "--nocapture"])
             .env("CODESAGE_TEST_HF_ENV_CHILD", "cache_unresolvable")
@@ -10224,17 +10343,17 @@ pub(crate) mod tests {
         let server = thread::spawn(move || {
             let responses = [
                 // Missing required `siblings` array.
-                r#"{"id":"test/malformed-list"}"#,
-                // Positional tuple-array shape that derived serde would accept as empty siblings.
+                r#"{"sha":"0123456789abcdef0123456789abcdef01234567"}"#,
+                // Positional tuple-array shape.
                 r#"[[]]"#,
                 // Positional sibling array instead of object with string `rfilename`.
-                r#"{"siblings":[["onnx/model.onnx"]]}"#,
+                r#"{"sha":"0123456789abcdef0123456789abcdef01234567","siblings":[["onnx/model.onnx"]]}"#,
                 // Duplicate `siblings` key (last-wins under serde_json::Value would hide sidecar).
-                r#"{"siblings":[{"rfilename":"onnx/model.onnx_data"}],"siblings":[]}"#,
+                r#"{"sha":"0123456789abcdef0123456789abcdef01234567","siblings":[{"rfilename":"onnx/model.onnx_data"}],"siblings":[]}"#,
                 // Duplicate `rfilename` key inside sibling object.
-                r#"{"siblings":[{"rfilename":"onnx/model.onnx_data","rfilename":"onnx/model.onnx"}]}"#,
+                r#"{"sha":"0123456789abcdef0123456789abcdef01234567","siblings":[{"rfilename":"onnx/model.onnx_data","rfilename":"onnx/model.onnx"}]}"#,
                 // Valid object listing settling sidecar absence.
-                r#"{"siblings":[{"rfilename":"onnx/model.onnx"}]}"#,
+                r#"{"sha":"0123456789abcdef0123456789abcdef01234567","siblings":[{"rfilename":"onnx/model.onnx"}]}"#,
             ];
             for body in responses {
                 let Ok((mut stream, _)) = listener.accept() else {
@@ -10256,7 +10375,7 @@ pub(crate) mod tests {
         });
 
         let client = crate::hf_client::HfClient::with_parts(
-            hf_hub::Cache::new(hf_home.path().join("hub")),
+            Cache::new(hf_home.path().join("hub")),
             format!("http://{addr}"),
             None,
         )
@@ -10345,7 +10464,7 @@ pub(crate) mod tests {
         });
 
         let client = crate::hf_client::HfClient::with_parts(
-            hf_hub::Cache::new(hf_home.path().join("hub")),
+            Cache::new(hf_home.path().join("hub")),
             format!("http://{addr}"),
             None,
         )

@@ -15,8 +15,10 @@ Options:
   --no-mcp                Skip global MCP registration
   --no-hooks              Skip git hook installation
   --no-hint               Skip writing .claude/CLAUDE.md hint file
-  --refresh-hint          Overwrite an existing .claude/CLAUDE.md hint
-                          (default: skip when present, preserve user edits)
+  --refresh-hint          Replace the marked CodeSage block in an existing
+                          .claude/CLAUDE.md and keep the rest of the file, or
+                          append the block when there is none
+                          (default: skip when the file exists)
   --hint-only             Only (re)write the agent hint; skip MCP registration,
                           init, indexing, and hooks. Use with --refresh-hint to
                           refresh an already-onboarded repo's hint without a
@@ -216,75 +218,33 @@ fi
 
 if [ "$skip_hint" -eq 0 ]; then
 	if [ "$hint_mode" = "claude" ] && [ -f "$hint_file" ] && [ "$refresh_hint" -eq 0 ]; then
-		echo "==> [7/7] $hint_file already exists, skipping (pass --refresh-hint to overwrite)"
+		echo "==> [7/7] $hint_file already exists, skipping (pass --refresh-hint to update its CodeSage block)"
 	else
-		case "$hint_mode" in
-		agents)
-			if grep -q '^<!-- codesage-onboard-hint-begin' "$hint_file" 2>/dev/null; then
-				echo "==> [7/7] updating marked codesage block in $hint_file"
-			else
-				echo "==> [7/7] appending marked codesage block to $hint_file"
-			fi
-			;;
-		claude)
-			if [ -f "$hint_file" ]; then
-				echo "==> [7/7] refreshing $hint_file (--refresh-hint)"
-			else
-				echo "==> [7/7] writing $hint_file"
-			fi
-			;;
-		esac
+		if [ -e "$hint_file" ]; then
+			echo "==> [7/7] updating the CodeSage block in $hint_file (the rest of the file stays)"
+		else
+			echo "==> [7/7] writing $hint_file"
+		fi
 
-		hint_tmp="$(mktemp)"
-		temp_files+=("$hint_tmp")
-		script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-		python3 "${script_dir}/render-guidance.py" --hint "${project}" >"${hint_tmp}"
-
-		case "$hint_mode" in
-		agents)
-			# Both rewrite and append would follow a clone-planted symlink.
-			if [ -L "$hint_file" ]; then
-				echo "error: $hint_file is a symlink -- refusing to write the hint through it" >&2
-				exit 1
-			fi
-			# A predictable temporary name could be a clone-planted symlink.
-			hint_new="$(mktemp "$(dirname "$hint_file")/.codesage-hint.XXXXXX")"
-			temp_files+=("$hint_new")
-			if grep -q '^<!-- codesage-onboard-hint-begin' "$hint_file" 2>/dev/null; then
-				awk -v block_file="$hint_tmp" '
-                        BEGIN { in_block = 0; injected = 0 }
-                        /^<!-- codesage-onboard-hint-begin/ {
-                            in_block = 1
-                            while ((getline line < block_file) > 0) print line
-                            close(block_file)
-                            injected = 1
-                            next
-                        }
-                        /^<!-- codesage-onboard-hint-end/ && in_block { in_block = 0; next }
-                        in_block { next }
-                        { print }
-                    ' "$hint_file" >"$hint_new"
-				mv "$hint_new" "$hint_file"
-			else
-				if [ -s "$hint_file" ] && [ "$(tail -c 1 "$hint_file" | wc -l)" -eq 0 ]; then
-					printf '\n' >>"$hint_file"
-				fi
-				printf '\n---\n\n' >>"$hint_file"
-				cat "$hint_tmp" >>"$hint_file"
-			fi
-			;;
-		claude)
-			# mkdir and cp follow clone-planted directory symlinks.
+		# mkdir, python3 and cp would follow clone-planted symlinks.
+		if [ "$hint_mode" = "claude" ]; then
 			if [ -L "$project/.claude" ]; then
 				echo "error: $project/.claude is a symlink -- refusing to write the hint through it" >&2
 				exit 1
 			fi
 			mkdir -p "$project/.claude"
-			if [ -L "$hint_file" ] || { [ -e "$hint_file" ] && [ ! -f "$hint_file" ]; }; then
-				echo "error: $hint_file is not a regular file -- refusing to write the hint" >&2
-				exit 1
-			fi
-			cp "$hint_tmp" "$hint_file"
+		fi
+		if [ -L "$hint_file" ] || { [ -e "$hint_file" ] && [ ! -f "$hint_file" ]; }; then
+			echo "error: $hint_file is not a regular file -- refusing to write the hint" >&2
+			exit 1
+		fi
+		hint_tmp="$(mktemp)"
+		temp_files+=("$hint_tmp")
+		script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+		python3 "${script_dir}/render-guidance.py" --hint "${project}" --into "${hint_file}" >"${hint_tmp}"
+		cp "$hint_tmp" "$hint_file"
+
+		if [ "$hint_mode" = "claude" ]; then
 			# Keep the local hint out of the project's commit history.
 			if [ -e "$project/.git" ]; then
 				exclude_file="$(git -C "$project" rev-parse --git-path info/exclude 2>/dev/null)"
@@ -300,8 +260,7 @@ if [ "$skip_hint" -eq 0 ]; then
 					fi
 				fi
 			fi
-			;;
-		esac
+		fi
 	fi
 else
 	if [ -f "$project/.codesage/no-agent-hint" ]; then

@@ -548,7 +548,14 @@ To use another embedding model for every new project, write its name into `~/.co
 
 To change the embedding model of an indexed project, run `codesage index --switch-model MODEL`, for example with `IA0x00/codesage-embed-jina-v2-6l`, the default since 0.64. It embeds the project with the new model and then updates `[embedding] model`; searches use the current model until that is done. `codesage cleanup` drops the old model's vectors afterwards. Changing `reranker` needs no indexing.
 
-Models download from Hugging Face the first time you use them.
+Models download from Hugging Face the first time you use them, through the
+system's `curl` (7.68 or newer). Proxies work as curl reads them
+(`HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and lowercase `http_proxy`), as do
+the system's CA certificates and `CURL_CA_BUNDLE`; `~/.curlrc` is ignored.
+`HF_ENDPOINT` selects a mirror, and `HF_TOKEN` or the `token` file in
+`HF_HOME` gives access to private repositories. Without a usable `curl`, the
+error prints an `hf download` command that fills the cache. A cached model needs
+no `curl`.
 `CODESAGE_HF_DOWNLOAD_TIMEOUT_SECS` sets how long CodeSage waits for each
 model artifact fetch or repository file-listing operation. Set it to a positive
 whole number of seconds. The default is 120 seconds per operation; an unset or

@@ -25,7 +25,8 @@ def model_pins(source: str) -> list[dict]:
         r'cuda_onnx:\s*(?:None|Some\(GraphPin\s*\{\s*'
         r'file:\s*"(?P<cuda_file>[^"\n]+)",\s*'
         r'sha256:\s*"(?P<cuda_hash>[0-9a-f]{64})",\s*\}\)),\s*'
-        r'max_seq_length:\s*[A-Za-z0-9_]+,\s*\},\s*'
+        r'max_seq_length:\s*[A-Za-z0-9_]+,\s*'
+        r'(?:sizes:\s*PinSizes\s*\{[^}]*\},\s*)?\},\s*'
     )
     pins = []
     remaining = table.strip()

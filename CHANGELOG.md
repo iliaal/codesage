@@ -1,11 +1,29 @@
 ## [Unreleased]
 
+### Changed
+
+- Model downloads use the system's `curl`, 7.68 or newer, and the first download of a model needs it. Without it, the error prints the `hf download` command that fills the cache. Cached models need no `curl`.
+- Model downloads trust the system's CA certificates instead of a built-in list, work through SOCKS and HTTPS proxies, and no longer refuse redirects to private network addresses. An `http://` endpoint ignores uppercase `HTTP_PROXY`, as curl does.
+
 ### Fixed
 
-- Rust anonymous constants (`const _`) no longer appear as named symbols or targets of discard assignments after reindexing; references in their types and initializers remain indexed.
+- Model downloads work behind an HTTP proxy on a machine that cannot resolve outside names. CodeSage resolved the host itself and asked the proxy to connect to an IP address.
+- `codesage from-trace` reads Python exception groups, such as those of `asyncio.TaskGroup`: one stack per traceback, sub-exceptions before their group. It skipped their frames, and reported none when the trace held no other.
+
+## [0.65.8] - 2026-12-25
+
+### Changed
+
+- `codesage-onboard --refresh-hint` replaces only the marked CodeSage block in `.claude/CLAUDE.md` and keeps your own text. It overwrote the whole file. A file without the block keeps its text and gets the block appended.
+
+### Fixed
+
+- `codesage-onboard` stops when a hint block in `.claude/CLAUDE.md` or a gitignored `AGENTS.md` has no end marker. In `AGENTS.md` it deleted everything after the begin marker.
+- Rust anonymous constants (`const _`) no longer appear as named symbols or targets of discard assignments; references in their types and initializers remain indexed. The next `codesage index` reparses every file once.
 - `codesage from-trace` keeps gdb and sanitizer frames of C++ `const` methods, templates, lambdas, operators, and anonymous namespaces, and of source paths with spaces. It dropped them, and gave `operator()` the name `operator`.
 - `codesage from-trace` names a gdb or sanitizer frame's function without template arguments or ABI tags: `Cart::add`, not `Cart::add<int>`.
-- `codesage from-trace` reads Python exception groups, such as those of `asyncio.TaskGroup`: one stack per traceback, sub-exceptions before their group. It skipped their frames, and reported none when the trace held no other.
+- `find-references` and MCP `find_references` with a full PHP class name such as `App\Models\User` also list the uses after a plain `use` and in the class's own namespace. For 60 classes of a Laravel project they returned 9 of 683 uses besides the `use` lines, now all of them. A method's full name returned no rows; it now gives the rows of its `sym:` handle.
+- `find-references` fills `to` when a PHP class is used from its own namespace without a `use` line.
 
 ## [0.65.7] - 2026-12-25
 
@@ -1853,5 +1871,7 @@ Initial public release.
 
 [0.65.6]: https://github.com/iliaal/codesage/releases/tag/v0.65.6
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.7...HEAD
 [0.65.7]: https://github.com/iliaal/codesage/releases/tag/v0.65.7
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.65.8...HEAD
+[0.65.8]: https://github.com/iliaal/codesage/releases/tag/v0.65.8

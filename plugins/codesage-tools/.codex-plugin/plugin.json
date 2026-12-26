@@ -1,6 +1,6 @@
 {
   "name": "codesage-tools",
-  "version": "0.65.7",
+  "version": "0.65.8",
   "description": "CodeSage retrieval routing and code-intelligence workflows for Codex.",
   "author": {
     "name": "Ilia Alshanetsky",

@@ -544,3 +544,89 @@ fn a_lowercase_global_use_lists_the_importer_under_the_class_file() {
         ["B/Lower.php"]
     );
 }
+
+#[test]
+fn a_qualified_class_query_lists_the_bare_uses_that_bind_to_it() {
+    let (_root, db) = project(&[
+        (
+            "A/Foo.php",
+            "<?php\nnamespace App\\A;\nclass Foo { public static function build() { return new Foo(); } }\n",
+        ),
+        ("C/Foo.php", "<?php\nnamespace App\\C;\nclass Foo {}\n"),
+        (
+            "Imported.php",
+            "<?php\nnamespace Web;\nuse App\\A\\Foo;\nclass Imported extends Foo { public function run(Foo $foo) { return Foo::build(); } }\n",
+        ),
+        (
+            "A/Sibling.php",
+            "<?php\nnamespace App\\A;\nclass Sibling { public function run() { return new Foo(); } }\n",
+        ),
+        (
+            "Renamed.php",
+            "<?php\nnamespace Web;\nuse App\\A\\Foo as Maker;\nclass Renamed { public function run() { return new Maker(); } }\n",
+        ),
+        (
+            "Unrelated.php",
+            "<?php\nnamespace Web;\nclass Unrelated { public function run() { return new Foo(); } }\n",
+        ),
+        (
+            "OtherFoo.php",
+            "<?php\nnamespace Web;\nuse App\\C\\Foo;\nclass OtherFoo { public function run() { return new Foo(); } }\n",
+        ),
+    ]);
+    let rows = |name: &str, kind| {
+        let mut rows: Vec<_> = find_references(
+            &db,
+            &FindReferencesRequest {
+                symbol_name: name.into(),
+                kind,
+            },
+        )
+        .unwrap()
+        .results
+        .into_iter()
+        .map(|row| {
+            (
+                row.from_file,
+                row.line,
+                row.col,
+                row.kind.to_string(),
+                row.to,
+            )
+        })
+        .collect();
+        rows.sort();
+        rows
+    };
+    let handle = "sym:A/Foo.php#App\\A\\Foo";
+    let bound = |kind| {
+        let mut rows = rows(handle, kind);
+        rows.retain(|row| row.4.as_deref() == Some(handle));
+        rows
+    };
+    let all = rows("App\\A\\Foo", None);
+    assert_eq!(all, bound(None));
+    let mut files: Vec<_> = all.iter().map(|row| row.0.as_str()).collect();
+    files.dedup();
+    assert_eq!(
+        files,
+        ["A/Foo.php", "A/Sibling.php", "Imported.php", "Renamed.php"]
+    );
+    let created = Some(codesage_protocol::ReferenceKind::Instantiation);
+    assert_eq!(rows("App\\A\\Foo", created), bound(created));
+    assert_eq!(rows("App\\A\\Foo", created).len(), 3);
+}
+
+#[test]
+fn a_qualified_method_query_matches_its_handle() {
+    let (_root, db) = project(&[
+        FOO,
+        (
+            "Caller.php",
+            "<?php\nnamespace Web;\nuse App\\A\\Foo;\nclass Caller { public function run() { return Foo::build(); } }\n",
+        ),
+    ]);
+    let rows = targets(&db, "App\\A\\Foo\\build");
+    assert_eq!(rows, targets(&db, "sym:A/Foo.php#App\\A\\Foo\\build"));
+    assert!(rows.iter().any(|row| row.0 == "Caller.php"), "{rows:?}");
+}
