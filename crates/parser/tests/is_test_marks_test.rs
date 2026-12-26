@@ -143,6 +143,43 @@ fn rust_cfg_test_modules_and_test_attributes_mark_symbols() {
     assert!(!is_test(&syms, "NotTestGated"));
 }
 
+#[test]
+fn rust_cfg_test_requires_a_predicate_not_text_in_a_literal() {
+    let cases = [
+        (r#"all(backend = "a,test,b")"#, false),
+        (r#"all(unix, all(backend = "a,test,b"))"#, false),
+        (r##"all(backend = r#"a,test,b"#)"##, false),
+        (r#"all(feature = "x(", test)"#, true),
+        (r#"all(feature = "x\\", test)"#, true),
+        (r#"all(feature = "x,\"test\",b")"#, false),
+        (r#"all(/* before */ test /* after */, unix)"#, true),
+        (r#"all(unix, all(/* before */ test, feature = "x"))"#, true),
+        (r#"all(unix, any(test, feature = "x"))"#, false),
+        (r#"all(unix, not(test))"#, false),
+        (r#"all(unix, test = "x")"#, false),
+        (r#"all(unix, /* test, */ feature = "x")"#, false),
+        ("test,", true),
+        ("all(test,)", true),
+    ];
+    let mut mismatches = Vec::new();
+    for (predicate, expected) in cases {
+        let outer = format!("#[cfg({predicate})]\nmod gated {{ fn helper() {{}} }}");
+        let syms = symbols(&outer, Language::Rust, "src/lib.rs");
+        let inner = format!("#![cfg({predicate})]\npub fn product() {{}}");
+        let tree = parse_file(inner.as_bytes(), Language::Rust).unwrap();
+        let actual = [
+            is_test(&syms, "gated"),
+            is_test(&syms, "helper"),
+            file_is_test_by_syntax(&tree, inner.as_bytes(), Language::Rust),
+            is_test(&symbols(&inner, Language::Rust, "src/lib.rs"), "product"),
+        ];
+        if actual != [expected; 4] {
+            mismatches.push((predicate, expected, actual));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
 const PYTHON_SOURCE: &str = r#"
 import pytest
 

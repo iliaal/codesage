@@ -20,4 +20,5 @@ pub mod rust_uses;
 pub mod signature;
 pub mod source;
 mod test_marks;
+pub use test_marks::rust_attribute_is_cfg_test;
 pub mod validate;

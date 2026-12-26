@@ -756,43 +756,7 @@ fn test_gated(item: Node<'_>, source: &str) -> bool {
 }
 
 fn test_attribute(node: Node<'_>, source: &str) -> bool {
-    let compact: String = source[node.byte_range()]
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
-    compact
-        .strip_prefix("#[cfg(")
-        .or_else(|| compact.strip_prefix("#![cfg("))
-        .and_then(|rest| rest.strip_suffix(")]"))
-        .is_some_and(requires_test)
-}
-
-fn requires_test(predicate: &str) -> bool {
-    if predicate == "test" {
-        return true;
-    }
-    let Some(args) = predicate
-        .strip_prefix("all(")
-        .and_then(|rest| rest.strip_suffix(')'))
-    else {
-        return false;
-    };
-    let mut depth = 0usize;
-    let mut start = 0;
-    for (index, byte) in args.bytes().enumerate() {
-        match byte {
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => {
-                if requires_test(&args[start..index]) {
-                    return true;
-                }
-                start = index + 1;
-            }
-            _ => {}
-        }
-    }
-    requires_test(&args[start..])
+    codesage_parser::rust_attribute_is_cfg_test(&node, source.as_bytes())
 }
 
 #[cfg(test)]
@@ -1502,6 +1466,39 @@ mod tests {
             .collect();
         assert_eq!(names, ["OptionalProduct", "Product"]);
         assert!(map_source("#![cfg(test)]\nimpl rmcp::ServerHandler for TestFile {}").is_empty());
+    }
+
+    #[test]
+    fn mcp_service_cfg_predicates_ignore_literals_and_comments() {
+        let services = map_source(
+            r###"
+            use rmcp::ServerHandler;
+            #[cfg(all(backend = "a,test,b"))]
+            impl ServerHandler for LiteralProduct {}
+            #[cfg(all(unix, all(backend = r#"a,test,b"#)))]
+            mod nested { impl rmcp::ServerHandler for NestedProduct {} }
+            #[cfg(all(feature = "x(", test))]
+            impl ServerHandler for RealTestOnly {}
+            mod inner {
+                #![cfg(all(backend = "a,test,b"))]
+                impl rmcp::ServerHandler for InnerProduct {}
+            }
+            #[cfg(all(/* before */ test, unix))]
+            impl ServerHandler for CommentedTestOnly {}
+            "###,
+        );
+        let names: Vec<_> = services
+            .iter()
+            .map(|seed| seed.entry_symbol.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "LiteralProduct",
+                "inner::InnerProduct",
+                "nested::NestedProduct"
+            ]
+        );
     }
 
     #[test]

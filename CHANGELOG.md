@@ -7,6 +7,7 @@
 
 ### Fixed
 
+- Rust parser and MCP service mapping treat `test` in `cfg(all(...))` as a predicate, not text inside a string literal; comments and literal parentheses no longer hide real test gates. The next `codesage index` reparses files and refreshes feature mapping.
 - Model downloads work behind an HTTP proxy on a machine that cannot resolve outside names. CodeSage resolved the host itself and asked the proxy to connect to an IP address.
 
 ## [0.65.8] - 2026-12-25
