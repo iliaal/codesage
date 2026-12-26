@@ -479,8 +479,11 @@ impl HfClient {
         let mut child = Running(child);
         let status = loop {
             let ended = child.0.try_wait()?;
-            // curl ignores `--max-filesize` when no length is declared.
-            if std::fs::metadata(out).is_ok_and(|m| m.len() > limit) {
+            // 63: curl stopped at `--max-filesize`. An older one ignores the
+            // option when no length is declared.
+            if ended.is_some_and(|status| status.code() == Some(63))
+                || std::fs::metadata(out).is_ok_and(|m| m.len() > limit)
+            {
                 drop(child);
                 let _ = std::fs::remove_file(out);
                 bail!("HuggingFace response exceeded {limit}-byte limit");
@@ -1335,22 +1338,30 @@ mod tests {
             }
         });
         let dir = tempfile::tempdir().unwrap();
-        let client = client(dir.path(), &hub, None);
+        let mut client = client(dir.path(), &hub, None);
         let digest = sha(b"x");
-        let pinned = [0; 1 << 16];
-        for (name, expected) in [
-            ("endless", "exceeded 65536-byte limit"),
-            ("declared", "(63)"),
-        ] {
-            let err = client
-                .get_at_commit("org/name", COMMIT, name, pin(&digest, &pinned), soon())
-                .unwrap_err();
-            assert!(format!("{err:#}").contains(expected), "{name}: {err:#}");
-        }
         let part = dir
             .path()
             .join(format!("hub/models--org--name/blobs/{digest}.part"));
-        assert!(!part.exists());
+        for name in ["endless", "declared", "stopped by a newer curl"] {
+            if name.starts_with("stopped") {
+                let script = "while [ \"$1\" != --output ]; do shift; done\n\
+                              head -c 65536 /dev/zero > \"$2\"; exit 63";
+                fake_curl(&mut client, dir.path(), script);
+            }
+            let err = client
+                .get_at_commit(
+                    "org/name",
+                    COMMIT,
+                    name.split(' ').next().unwrap(),
+                    pin(&digest, &[0; 1 << 16]),
+                    soon(),
+                )
+                .unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains("exceeded 65536-byte limit"), "{name}: {err}");
+            assert!(!part.exists(), "{name}");
+        }
     }
 
     #[test]
