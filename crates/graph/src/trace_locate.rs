@@ -46,8 +46,12 @@ enum Location {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StackOrder {
     /// The first stack printed is the root cause (ASan access → freed →
-    /// allocated, PHP `Next` exception chains).
+    /// allocated).
     AsPrinted,
+    /// As printed, which puts the cause first in PHP's own `Next` chains. The
+    /// `[previous exception]` stacks of a Monolog entry are printed after the
+    /// exception they caused and come before it, the last one first.
+    PreviousFirst,
     /// As printed, but an exception group's own stack comes after those of its
     /// sub-exceptions: the group is raised where the failures were collected,
     /// often inside `asyncio.TaskGroup` (Python). The `Current thread` of a
@@ -96,7 +100,7 @@ const FORMATS: &[Format] = &[
         location: Location::CallSite,
         extract: extract_php,
         separator: Some(&PHP_SEP),
-        stack_order: StackOrder::AsPrinted,
+        stack_order: StackOrder::PreviousFirst,
         languages: &[Language::Php],
         qualified_names_absolute: true,
     },
@@ -182,27 +186,57 @@ re!(
     r#"^\s*(?:Traceback \(most recent call first\):|File "[^"]+", line [\d?]+ in )"#
 );
 re!(PY_THREAD, r"^\s*(?P<name>Current thread|Thread) 0x");
+// An absolute path may hold spaces and parentheses, and ends in
+// `(12) : eval()'d code` for evaluated code; `(line): ` closes it.
 re!(
     PHP_FRAME,
-    r"^\s*#\d+\s+(?P<file>[^\s(]+)\((?P<line>\d+)\): (?P<func>[^(]+)\("
-);
-re!(
-    PHP_INTERNAL,
-    r"^\s*#\d+\s+\[internal function\]: (?P<func>[^(]+)\("
+    r"^\s*#\d+\s+(?:\[internal function\]|(?P<file>[^\s(]+|(?:phar://)?(?:/|[A-Za-z]:[/\\]).*?)\((?P<line>\d+)\)): (?P<call>.+)"
 );
 re!(PHP_MAIN, r"^\s*#\d+\s+\{main\}\s*$");
-// `.* in ` is greedy so a message that itself contains " in " does not
-// truncate the path; the last " in " is the one PHP appends.
+re!(PHP_EVAL, r"^(?P<file>.+?)\((?P<line>\d+)\) : ");
+// Where an exception was thrown or an error raised. `.* in ` is greedy so a
+// message that itself contains " in " does not truncate the path; the last one
+// is PHP's. Only an absolute path may hold spaces.
 re!(
-    PHP_FATAL,
-    r"^\s*(?:PHP )?(?:Fatal error|Warning|Notice|Deprecated|Parse error|Uncaught [A-Za-z\\_]+|Next [A-Za-z\\_]+).* in (?P<file>(?:[A-Za-z]:)?[^\s:(]+)(?::(?P<line1>\d+)| on line (?P<line2>\d+))"
+    PHP_SITE,
+    r"^.* in (?P<file>(?:phar://)?(?:/|[A-Za-z]:[/\\]).*?)(?::(?P<line>\d+)| on line (?P<on_line>\d+))"
 );
-re!(PHP_SEP, r"^\s*Next [A-Za-z\\_]+");
+re!(
+    PHP_SITE_RELATIVE,
+    r"^.* in (?P<file>[^\s:(]+)(?::(?P<line>\d+)| on line (?P<on_line>\d+))"
+);
+// Monolog closes the exception right after the line: ` at a.php:12)`.
+re!(
+    MONOLOG_SITE,
+    r#"^.* at (?P<file>(?:phar://)?(?:/|[A-Za-z]:[/\\]).*?):(?P<line>\d+)\)(?:"[,}]|\s*$)"#
+);
+// First line of a logged error. A log puts a timestamp, `PHP message: ` or
+// Apache's fields ahead of `PHP Fatal error:`.
+re!(
+    PHP_ERROR,
+    r"^(?:.*\bPHP |\s*)(?:Fatal error|Warning|Notice|Deprecated|Parse error|Uncaught [A-Za-z\\_]+|Next [A-Za-z\\_]+)|\[object\] \([^(]+\(code: "
+);
+re!(
+    PHP_SEP,
+    r"^\[\d+-[\w-]+[ T]\d+:\d+:[^\]]+\] |^(?:.*\bPHP |\s*)(?:Fatal error|Warning|Notice|Deprecated|Parse error|Uncaught [A-Za-z\\_]+|Next [A-Za-z\\_]+)|^\s*\[previous exception\] "
+);
+re!(PHP_TRACE, r"^\s*(?:Stack trace:|\[stacktrace\])\s*$");
+// Apache and Monolog's default format write a line break as `\n`. Splitting
+// only ahead of a known line keeps a path such as `C:\new\a.php` whole.
+re!(
+    PHP_BREAK,
+    r#"(?:\\n)+\s*(?P<next>Stack trace:|\[previous exception\] |#\d+ |Next [A-Za-z\\_]+|thrown in )"#
+);
 // Xdebug `Call Stack:` table: `N  time  memory  func()  file:line`, or the
 // compact `N. func() file:line` form.
 re!(
     XDEBUG_FRAME,
     r"^\s*(?:[\d.]+\s+\d+\s+)?\d+[.)]?\s+(?P<func>[^\s(]+)\((?:[^()]|\([^()]*\))*\)\s+(?P<file>(?:[A-Za-z]:)?[^\s:]+):(?P<line>\d+)\s*$"
+);
+// The same line with an absolute path, which may hold spaces.
+re!(
+    XDEBUG_ABSOLUTE,
+    r"^\s*(?:[\d.]+\s+\d+\s+)?\d+[.)]?\s+(?P<call>\S.*\))\s+(?P<file>(?:phar://)?(?:/|[A-Za-z]:[/\\]).*):(?P<line>\d+)\s*$"
 );
 re!(
     RUST_FRAME,
@@ -286,38 +320,88 @@ fn extract_python(lines: &[&str]) -> Vec<RawFrame> {
     frames
 }
 
+/// The function printed ahead of its arguments. A closure's name holds
+/// parentheses of its own from PHP 8.4 on: `{closure:App\Foo::bar():12}`.
+/// Apache and Monolog write each backslash twice.
+fn php_callee(call: &str) -> Option<String> {
+    let mut depth = 0usize;
+    let end = call.find(|c: char| {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && (c == '(' || c.is_whitespace())
+    });
+    // A closure's path may hold a lone brace, which leaves no end.
+    let name = &call[..end.or_else(|| call.find('('))?];
+    if !call[name.len()..].starts_with('(') {
+        return None;
+    }
+    (!name.is_empty()).then(|| name.replace(r"\\", r"\"))
+}
+
+/// Code run by `eval()` has no file of its own, so its frames point at the
+/// `eval()` call: `a.php(12) : eval()'d code` line 3 is `a.php` line 12.
+fn php_location(file: &str, line: Option<u32>) -> (Option<String>, Option<u32>) {
+    match PHP_EVAL.captures(file) {
+        Some(caps) => (cap_str(&caps, "file"), cap_u32(&caps, "line")),
+        None => (Some(file.to_string()), line),
+    }
+}
+
+fn php_log_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(lines.len());
+    for l in lines {
+        let mut start = 0;
+        if PHP_ERROR.is_match(l) {
+            for caps in PHP_BREAK.captures_iter(l) {
+                out.push(&l[start..caps.get(0).expect("whole match").start()]);
+                start = caps.name("next").expect("always set").start();
+            }
+        }
+        out.push(&l[start..]);
+    }
+    out
+}
+
 fn extract_php(lines: &[&str]) -> Vec<RawFrame> {
     let mut out = Vec::new();
-    for l in lines {
-        if let Some(caps) = PHP_FRAME.captures(l) {
-            out.push(RawFrame {
-                raw: l.trim_end().to_string(),
-                function: cap_str(&caps, "func").map(|f| f.trim().to_string()),
-                file: cap_str(&caps, "file"),
-                line: cap_u32(&caps, "line"),
-            });
-        } else if let Some(caps) = PHP_INTERNAL.captures(l) {
-            out.push(RawFrame {
-                raw: l.trim_end().to_string(),
-                function: cap_str(&caps, "func").map(|f| f.trim().to_string()),
-                file: None,
-                line: None,
-            });
-        } else if PHP_MAIN.is_match(l) {
-            out.push(RawFrame {
-                raw: l.trim_end().to_string(),
-                function: Some("{main}".to_string()),
-                file: None,
-                line: None,
-            });
-        } else if let Some(caps) = PHP_FATAL.captures(l) {
-            out.push(RawFrame {
-                raw: l.trim_end().to_string(),
-                function: None,
-                file: cap_str(&caps, "file"),
-                line: cap_u32(&caps, "line1").or_else(|| cap_u32(&caps, "line2")),
-            });
-        }
+    for (i, l) in lines.iter().enumerate() {
+        let (function, (file, line)) = if PHP_MAIN.is_match(l) {
+            (Some("{main}".to_string()), (None, None))
+        } else if let Some(caps) = PHP_FRAME.captures(l) {
+            let Some(function) = caps.name("call").and_then(|c| php_callee(c.as_str())) else {
+                continue;
+            };
+            let location = match caps.name("file") {
+                Some(file) => php_location(file.as_str(), cap_u32(&caps, "line")),
+                None => (None, None),
+            };
+            (Some(function), location)
+        } else if PHP_ERROR.is_match(l) || lines.get(i + 1).is_some_and(|n| PHP_TRACE.is_match(n)) {
+            // A message may hold line breaks, so the site can be on its last
+            // line, right ahead of the trace.
+            let caps = match MONOLOG_SITE.captures(l) {
+                None if !l.contains("[object] (") => PHP_SITE
+                    .captures(l)
+                    .or_else(|| PHP_SITE_RELATIVE.captures(l)),
+                site => site,
+            };
+            let Some(caps) = caps else {
+                continue;
+            };
+            let line = cap_u32(&caps, "line").or_else(|| cap_u32(&caps, "on_line"));
+            (None, php_location(&caps["file"], line))
+        } else {
+            continue;
+        };
+        out.push(RawFrame {
+            raw: l.trim_end().to_string(),
+            function,
+            file,
+            line,
+        });
     }
     out
 }
@@ -328,12 +412,19 @@ fn extract_xdebug(lines: &[&str]) -> Vec<RawFrame> {
         .iter()
         .rev()
         .filter_map(|l| {
-            let caps = XDEBUG_FRAME.captures(l)?;
+            let (function, caps) = match XDEBUG_ABSOLUTE.captures(l) {
+                Some(caps) => (php_callee(&caps["call"])?, caps),
+                None => {
+                    let caps = XDEBUG_FRAME.captures(l)?;
+                    (cap_str(&caps, "func")?, caps)
+                }
+            };
+            let (file, line) = php_location(&caps["file"], cap_u32(&caps, "line"));
             Some(RawFrame {
                 raw: l.trim_end().to_string(),
-                function: cap_str(&caps, "func"),
-                file: cap_str(&caps, "file"),
-                line: cap_u32(&caps, "line"),
+                function: Some(function),
+                file,
+                line,
             })
         })
         .collect()
@@ -710,7 +801,11 @@ struct Parsed {
 }
 
 fn parse_with(f: &Format, lines: &[&str]) -> Parsed {
-    let chunks = split_stacks(lines, f.separator);
+    let chunks = if f.stack_order == StackOrder::PreviousFirst {
+        split_stacks(&php_log_lines(lines), f.separator)
+    } else {
+        split_stacks(lines, f.separator)
+    };
     let stacks: Vec<(Option<&str>, usize, Vec<RawFrame>)> = chunks
         .iter()
         .map(|chunk| {
@@ -719,10 +814,29 @@ fn parse_with(f: &Format, lines: &[&str]) -> Parsed {
         })
         // A frameless Python chunk, a group's `+---- 2 ----` rule or a chain
         // message, still tells which groups are complete.
-        .filter(|(_, _, frames)| !frames.is_empty() || f.stack_order == StackOrder::GroupsLast)
+        .filter(|(_, _, frames)| {
+            !frames.is_empty()
+                || matches!(
+                    f.stack_order,
+                    StackOrder::GroupsLast | StackOrder::PreviousFirst
+                )
+        })
         .collect();
     let (ordered, root_cause_first): (Vec<Vec<RawFrame>>, bool) = match f.stack_order {
         StackOrder::AsPrinted => (stacks.into_iter().map(|(_, _, s)| s).collect(), false),
+        StackOrder::PreviousFirst => {
+            let mut done: Vec<Vec<RawFrame>> = Vec::new();
+            // Where in `done` the current log entry begins.
+            let mut entry = 0;
+            for (header, _, frames) in stacks {
+                if !header.is_some_and(|h| h.trim_start().starts_with("[previous exception]")) {
+                    entry = done.len();
+                }
+                done.insert(entry, frames);
+            }
+            done.retain(|frames| !frames.is_empty());
+            (done, false)
+        }
         StackOrder::GroupsLast => {
             let mut done: Vec<Vec<RawFrame>> = Vec::new();
             // Groups whose sub-exceptions are still being read, innermost last.
@@ -850,10 +964,21 @@ fn is_rust_shim(seg: &str) -> bool {
 /// `crate::mod::func` → `[crate, mod, func]`, `Ns\Class->method` →
 /// `[Ns, Class, method]`, `main.(*T).m` → `[main, T, m]`. Rust closure
 /// segments are dropped, a leading `<T as Trait>` group is stripped, and a
-/// trailing generic list is cut. Empty when the name is a placeholder
-/// (`<module>`, `{main}`, `??`, `Object.<anonymous>`) or a Java lambda.
+/// trailing generic list is cut. A PHP 8.4 closure gives the function that
+/// declares it: `{closure:Ns\Class::method():12}` → `[Ns, Class, method]`.
+/// Empty when the name is a placeholder (`<module>`, `{main}`, `??`,
+/// `Object.<anonymous>`) or a Java lambda.
 pub fn name_segments(function: &str) -> Vec<String> {
     let f = function.trim().trim_end_matches("()");
+    if let Some((_, closure)) = f.split_once("{closure:") {
+        // `scope:line}`; the scope is a function, an outer closure or a file.
+        let scope = closure.rsplit_once(':').map_or("", |(scope, _)| scope);
+        return if scope.ends_with("()") || scope.starts_with("{closure:") {
+            name_segments(scope)
+        } else {
+            Vec::new()
+        };
+    }
     let f = strip_generic_prefix(f);
     // Go's elided type arguments: `main.(*List[...]).Push`.
     let normalized = f
@@ -1421,7 +1546,7 @@ fn empty_report(note: String) -> FromTraceReport {
 pub fn from_trace(db: &Database, root: &Path, req: &FromTraceRequest) -> Result<FromTraceReport> {
     let Some(parsed) = parse_trace(&req.trace) else {
         return Ok(empty_report(
-            "no stack frames recognized; supported formats: python (traceback, faulthandler), php (fatal, stack trace, Xdebug), rust, java, go, node, gdb/asan/ubsan"
+            "no stack frames recognized; supported formats: python (traceback, faulthandler), php (fatal, stack trace, Monolog/Laravel log, Xdebug), rust, java, go, node, gdb/asan/ubsan"
                 .to_string(),
         ));
     };
@@ -1627,6 +1752,122 @@ Stack trace:
             brief(&frames[3].1),
             (None, Some("/srv/app/src/Repo.php"), Some(10))
         );
+    }
+
+    /// `stack function file:line` per frame, `-` for what a frame lacks.
+    fn php_rows(trace: &str) -> Vec<String> {
+        let (fmt, frames) = frames_of(trace);
+        assert!(fmt.starts_with("php"), "{fmt}");
+        frames
+            .iter()
+            .map(|(stack, f)| {
+                let line = f.line.map_or("-".to_string(), |l| l.to_string());
+                let function = f.function.as_deref().unwrap_or("-");
+                format!(
+                    "{stack} {function} {}:{line}",
+                    f.file.as_deref().unwrap_or("-")
+                )
+            })
+            .collect()
+    }
+
+    /// Shortened from real PHP 8.3 output; the messages span two lines.
+    #[test]
+    fn php_exceptions_are_found_in_every_log_format() {
+        let cause = [
+            "0 - /srv/app/Repo.php:8",
+            "0 App\\Repo->find /srv/app/Repo.php:43",
+            "0 {main} -:-",
+            "1 - /srv/app/Repo.php:45",
+            "1 App\\Repo->wrapped /srv/run.php:7",
+            "1 {main} -:-",
+        ];
+        let printed = "RuntimeException: no such table: users\nwhere id = 1 in /srv/app/Repo.php:8\nStack trace:\n#0 /srv/app/Repo.php(43): App\\Repo->find(1)\n#1 {main}\n\nNext LogicException: load\nfailed in /srv/app/Repo.php:45\nStack trace:\n#0 /srv/run.php(7): App\\Repo->wrapped()\n#1 {main}";
+        let fatal = format!(
+            "PHP Fatal error:  Uncaught {printed}\n  thrown in /srv/app/Repo.php on line 45"
+        );
+        let apache = fatal.replace('\\', "\\\\").replace('\n', "\\n");
+        let laravel = "[2026-12-27 03:55:03] local.ERROR: load in step:4 {\"exception\":\"[object] (LogicException(code: 5): load\nfailed at /srv/app/Repo.php:45)\n[stacktrace]\n#0 /srv/run.php(7): App\\\\Repo->wrapped()\n#1 {main}\n\n[previous exception] [object] (RuntimeException(code: 0): no such table: users\nwhere id = 1 at /srv/app/Repo.php:8)\n[stacktrace]\n#0 /srv/app/Repo.php(43): App\\\\Repo->find(1)\n#1 {main}\n\"} \n";
+        for trace in [
+            printed.to_string(),
+            fatal.clone(),
+            format!("[27-Dec-2026 03:55:03 UTC] {fatal}"),
+            format!("[27-Dec-2026 03:55:03 UTC] {printed}"),
+            format!("[Sun Dec 27 03:58:26.32 2026] [php:notice] [pid 1] {apache}"),
+            laravel.to_string(),
+        ] {
+            assert_eq!(php_rows(&trace), cause, "{trace}");
+        }
+        // An escaped line break ends the frame's own text.
+        let raw = &frames_of(&apache).1[0].1.raw;
+        assert!(raw.ends_with("Repo.php:8"), "{raw}");
+
+        // Monolog without traces puts the entry on one line.
+        let line = "[2026-12-27T03:55:03+00:00] local.ERROR: load in step:4 {\"exception\":\"[object] (LogicException(code: 5): load failed at /srv/app/Repo.php:45)\\n[previous exception] [object] (RuntimeException(code: 0): users in /tmp/x:80 at /srv/app/Repo.php:8)\"} []";
+        assert_eq!(php_rows(line), [cause[0], cause[3]]);
+
+        // Entries stay in the log's order, each with its own causes. The second
+        // has no location, and still keeps its cause apart from the first.
+        let stdin = line.replace("/srv/app/Repo.php:45)", "Standard input code:2)");
+        assert_eq!(
+            php_rows(&format!("{line}\n{stdin}\n{line}")),
+            [
+                "0 - /srv/app/Repo.php:8",
+                "1 - /srv/app/Repo.php:45",
+                "2 - /srv/app/Repo.php:8",
+                "3 - /srv/app/Repo.php:8",
+                "4 - /srv/app/Repo.php:45",
+            ]
+        );
+        assert_eq!(
+            php_rows(
+                "PHP Warning:  a in C:\\new\\#1 (x)\\a.php on line 9\nPHP Notice:  b in lib/b.php on line 2\n[27-Dec-2026 03:55:03 UTC] E: c in /c.php:3\nStack trace:\n#0 {main}\nWarning: d in phar:///a b.phar/d.php on line 4\n[object] (E(code: 0): e at phar:///a b.phar/e.php:5)\n[object] (E(code: 0): f at C:/a b/f.php:6)\n"
+            ),
+            [
+                "0 - C:\\new\\#1 (x)\\a.php:9",
+                "1 - lib/b.php:2",
+                "2 - /c.php:3",
+                "2 {main} -:-",
+                "3 - phar:///a b.phar/d.php:4",
+                "3 - phar:///a b.phar/e.php:5",
+                "3 - C:/a b/f.php:6",
+            ]
+        );
+    }
+
+    #[test]
+    fn php_paths_closures_and_evaluated_code_are_read_whole() {
+        // PHP 8.4 names a closure after the function or file that declares it.
+        let trace = "Error: x in /srv/Work in Progress (2)/a.php(9) : eval()'d code:1\nStack trace:\n#0 /srv/My App (v2)/Repo.php(32) : eval()'d code(1): App\\Repo->find(3)\n#1 /srv/My App (v2)/Repo.php(13): App\\Repo->{closure:App\\Repo::each():25}(1)\n#2 [internal function]: {closure:{closure:/srv/My App (v2)/run.php:5}:6}()\n#3 C:\\My App (v2)\\run.php(8): {closure:/srv/a{b/run.php:5}()\n#4 phar:///srv/a b.phar/c.php(4): foo('x(3): y')\n#5 {main}\nsee note (12): find()\n#1 see note (12): find()\n#1 /srv/note(12): see find()\n";
+        assert_eq!(
+            php_rows(trace),
+            [
+                "0 - /srv/Work in Progress (2)/a.php:9",
+                "0 App\\Repo->find /srv/My App (v2)/Repo.php:32",
+                "0 App\\Repo->{closure:App\\Repo::each():25} /srv/My App (v2)/Repo.php:13",
+                "0 {closure:{closure:/srv/My App (v2)/run.php:5}:6} -:-",
+                "0 {closure:/srv/a{b/run.php:5} C:\\My App (v2)\\run.php:8",
+                "0 foo phar:///srv/a b.phar/c.php:4",
+                "0 {main} -:-",
+            ]
+        );
+        let xdebug = "Call Stack:\n    0.0001     495968   1. {main}() /srv/My App (v2)/run.php:0\n    0.0002     503232   2. eval('/srv/My App (v2)/Repo.php(32) : eval()'d code') /srv/My App (v2)/Repo.php:32\n    0.0002     503232   3. App\\Repo->find($id = 3) /srv/My App (v2)/Repo.php(32) : eval()'d code:1\n    0.0002     503336   4. App\\Repo->App\\{closure:/srv/My App (v2)/Repo.php:26-26}($id = 1) C:\\My App\\Repo.php:13\n    5. App\\Repo->each() phar:///srv/a b.phar/c.php:4\n    6 find (x) /srv/a.php:3\n";
+        assert_eq!(
+            php_rows(xdebug),
+            [
+                "0 App\\Repo->each phar:///srv/a b.phar/c.php:4",
+                "0 App\\Repo->App\\{closure:/srv/My App (v2)/Repo.php:26-26} C:\\My App\\Repo.php:13",
+                "0 App\\Repo->find /srv/My App (v2)/Repo.php:32",
+                "0 eval /srv/My App (v2)/Repo.php:32",
+                "0 {main} /srv/My App (v2)/run.php:0",
+            ]
+        );
+        let bar = "App\\Foo->{closure:App\\Foo::bar():12}";
+        assert_eq!(name_segments(bar), ["App", "Foo", "bar"]);
+        let nested = "{closure:{closure:App\\Foo::bar():12}:13}";
+        assert_eq!(name_segments(nested), ["App", "Foo", "bar"]);
+        assert!(name_segments("{closure:/srv/run.php:5}").is_empty());
+        assert!(name_segments("App\\{closure}").is_empty());
     }
 
     #[test]
@@ -2819,6 +3060,16 @@ SUMMARY: AddressSanitizer: heap-use-after-free /home/u/proj/src/parse.c:123:12 i
             f.candidates,
             vec![format!("{MODEL}:1459"), format!("{SESSION_HANDLER}:170")]
         );
+
+        // A PHP 8.4 closure resolves to the method that declares it, not to the
+        // other `performUpdate`.
+        let r = run(
+            &db,
+            "#0 /var/www/src/Illuminate/Database/Eloquent/Model.php(1350): Illuminate\\Database\\Eloquent\\Model->{closure:Illuminate\\Database\\Eloquent\\Model::performUpdate():1470}()\n",
+        );
+        let f = &r.frames[0];
+        assert_eq!(f.status, TraceFrameStatus::Resolved, "{f:#?}");
+        assert_eq!(f.symbol.as_ref().unwrap().line_start, 1459);
 
         // The fatal line names the throw point: the spanning method.
         let r = run(

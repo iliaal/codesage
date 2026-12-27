@@ -1,5 +1,12 @@
 ## [Unreleased]
 
+### Fixed
+
+- `codesage from-trace` reads the line that threw and each exception of a Laravel or Monolog line-format log entry: one stack per exception, the last `[previous exception]` first. It skipped that line and joined the exceptions into one stack.
+- `codesage from-trace` finds where a PHP exception was thrown when the line has a log timestamp or Apache fields, comes from printing the exception, or ends a message with line breaks. It left that frame out, and read nothing from an Apache log.
+- `codesage from-trace` keeps PHP and Xdebug frames whose path has a space or a parenthesis, and frames in `eval()`'d code, reported at the `eval()` call. It skipped them.
+- `codesage from-trace` maps a PHP 8.4 closure, `{closure:App\Foo::bar():12}`, to the function that declares it. It cut the name at the first parenthesis and listed functions named `bar` as candidates.
+
 ## [0.67.0] - 2026-12-26
 
 ### Added
