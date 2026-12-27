@@ -3,6 +3,7 @@
 ### Fixed
 
 - Extensionless Python scripts using `env -S` with inline comments or escaped argument separators are recognized, and escaped separators no longer hide a non-Python command after an assignment. The next `codesage index` reparses unchanged files.
+- `codesage from-trace` names Go methods from gdb backtraces in full: `main.(*T).Method`, not `main.`. Type arguments read `[...]`, as in Go's own tracebacks: `main.(*List[...]).Push`.
 
 ## [0.67.0] - 2026-12-26
 
