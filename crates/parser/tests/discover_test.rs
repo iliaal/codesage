@@ -453,6 +453,14 @@ fn extensionless_python_shebang_discovery_and_coverage_matrix() {
             b"#!/usr/bin/env -S python3 -u\ndef j(): pass\n",
         ),
         (
+            "bin/env-s-comment",
+            b"#!/usr/bin/env -S python3 -u # don't buffer\ndef n(): pass\n",
+        ),
+        (
+            "bin/env-s-split",
+            b"#!/usr/bin/env -S FOO=1\\_python3 -u\ndef o(): pass\n",
+        ),
+        (
             "bin/space-after-bang",
             b"#! /usr/bin/python3\ndef m(): pass\n",
         ),
@@ -466,6 +474,14 @@ fn extensionless_python_shebang_discovery_and_coverage_matrix() {
     // and prefix caps, ignored/excluded files, directories, symlinks, unreadable.
     write_bytes("bin/bare-env", b"#!/usr/bin/env\nprint(1)\n");
     write_bytes("bin/env-s-only-assign", b"#!/usr/bin/env -S FOO=python3\n");
+    write_bytes(
+        "bin/env-comment-no-command",
+        b"#!/usr/bin/env -S FOO=1 # python3\n",
+    );
+    write_bytes(
+        "bin/env-other-command",
+        b"#!/usr/bin/env -S FOO=1\\_node python3\n",
+    );
     write_bytes("bin/env-unset-only", b"#!/usr/bin/env -u python3\n");
     write_bytes("bin/shell", b"#!/usr/bin/env bash\necho hi\n");
     write_bytes("bin/node-tool", b"#!/usr/bin/env node\nconsole.log(1)\n");

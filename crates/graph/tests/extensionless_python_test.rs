@@ -254,7 +254,7 @@ fn drift_tracks_extensionless_python_adds_shebang_changes_and_deletions() {
         root,
         &[(
             "bin/plain",
-            b"#!/usr/bin/env -S python3 -u\ndef wake():\n    return 2\n",
+            b"#!/usr/bin/env -S FOO=1\\_python3 -u # don't buffer\ndef wake():\n    return 2\n",
         )],
         "add python shebang to plain file",
     );

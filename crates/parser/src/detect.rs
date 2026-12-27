@@ -137,12 +137,49 @@ fn is_env_assignment(token: &str) -> bool {
             .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
 }
 
-fn split_env_tokens(input: &str) -> Option<Vec<String>> {
+fn split_env_tokens(input: &str, split_string: bool) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
     let mut quote: Option<char> = None;
-    for ch in input.chars() {
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        // GNU env -S treats an unquoted # at the start of an argument as
+        // a comment. A # in a quote, escape, or existing token is literal.
+        if split_string && quote.is_none() && !in_token && ch == '#' {
+            break;
+        }
+        if split_string && ch == '\\' {
+            match chars.peek().copied() {
+                Some('_') if quote.is_none() => {
+                    chars.next();
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                    continue;
+                }
+                Some('_') if quote == Some('"') => {
+                    chars.next();
+                    current.push(' ');
+                    in_token = true;
+                    continue;
+                }
+                Some(next @ ('\\' | '\'')) => {
+                    chars.next();
+                    current.push(next);
+                    in_token = true;
+                    continue;
+                }
+                Some(next @ ('"' | '#')) if quote != Some('\'') => {
+                    chars.next();
+                    current.push(next);
+                    in_token = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match quote {
             Some(q) if ch == q => quote = None,
             Some(_) => current.push(ch),
@@ -174,7 +211,8 @@ fn split_env_tokens(input: &str) -> Option<Vec<String>> {
 /// Recognize `env` shebang forms: optional `-S`, optional `--`, zero or more
 /// `NAME=VALUE` assignments, then a Python interpreter name or path.
 fn env_targets_python(args: &str) -> bool {
-    let Some(tokens) = split_env_tokens(args) else {
+    let (option, _) = split_first_whitespace(args.trim_start_matches([' ', '\t']));
+    let Some(tokens) = split_env_tokens(args, option == "-S") else {
         return false;
     };
     let mut rest = tokens.as_slice();
@@ -488,6 +526,34 @@ mod tests {
     }
 
     #[test]
+    fn env_split_string_keeps_quoted_and_escaped_literals() {
+        let input = r#"-S A="one\_two" B='one\_two' C=\# D='a\'b' E="a\"b" F=a\\_b G=a#b H="\#literal" I='a\#b' J='a\"b' python3\_-u # don't buffer"#;
+        assert_eq!(
+            split_env_tokens(input, true).unwrap(),
+            [
+                "-S",
+                "A=one two",
+                r"B=one\_two",
+                "C=#",
+                "D=a'b",
+                r#"E=a"b"#,
+                r"F=a\_b",
+                "G=a#b",
+                "H=#literal",
+                r"I=a\#b",
+                r#"J=a\"b"#,
+                "python3",
+                "-u",
+            ]
+        );
+        // The legacy parser (without a literal -S) retains its prior behavior.
+        assert_eq!(
+            split_env_tokens(r"FOO=1\_node python3", false).unwrap(),
+            [r"FOO=1\_node", "python3"]
+        );
+    }
+
+    #[test]
     fn python_shebang_accepts_direct_and_env_forms_and_rejects_controls() {
         for valid in [
             b"#!/usr/bin/python\n".as_slice(),
@@ -502,7 +568,17 @@ mod tests {
             b"#!/usr/bin/env -S python3 -u\n",
             b"#!/usr/bin/env -S FOO=1 BAR=\"a b\" python3.12 -B\n",
             b"#!/usr/bin/env -S -- python3\n",
+            b"#!/usr/bin/env -S python3 -u # don't buffer\n",
+            br"#!/usr/bin/env -S python3\_-u",
+            br"#!/usr/bin/env -S FOO=1\_python3 -u",
+            br#"#!/usr/bin/env -S FOO="a\"b" python3"#,
+            br"#!/usr/bin/env -S FOO='a\'b' python3",
+            br#"#!/usr/bin/env -S FOO="one\_two" python3"#,
+            br"#!/usr/bin/env -S FOO=\# python3",
+            br#"#!/usr/bin/env -S FOO='#not comment' python3"#,
+            b"#!/usr/bin/env -S FOO=a#b python3\n",
             b"#!/usr/bin/env FOO=1 python3\n",
+            br"#!/usr/bin/env FOO=1\_node python3",
             b"#!/usr/bin/env /opt/venv/bin/python3.13\n",
         ] {
             assert_eq!(
@@ -523,6 +599,13 @@ mod tests {
             b"#!/usr/bin/env\n",
             b"#!/usr/bin/env -S\n",
             b"#!/usr/bin/env -S FOO=python3\n",
+            b"#!/usr/bin/env -S # python3\n",
+            b"#!/usr/bin/env -S FOO=1 # python3\n",
+            br"#!/usr/bin/env -S FOO=1\_node python3",
+            br#"#!/usr/bin/env -S "python3\_-u""#,
+            br"#!/usr/bin/env -S 'python3\_-u'",
+            br"#!/usr/bin/env -S \# python3",
+            br"#!/usr/bin/env -S python3\#not-command",
             b"#!/usr/bin/env -S \"\" python3\n",
             b"#!/usr/bin/env -u python3\n",
             b"#!/usr/bin/env -u PYTHONPATH python3\n",
