@@ -459,12 +459,6 @@ pub(crate) fn list_dir_subdirs_snapshot(
         if !parent_prefix.is_empty() && !rel.starts_with(&parent_prefix) {
             continue;
         }
-        if should_skip(&rel) {
-            continue;
-        }
-        if excludes.is_some_and(|g| path_excluded(g, &rel, true)) {
-            continue;
-        }
         eligible_subdirs.insert(rel);
     }
     let subdirs_sorted: Vec<String> = eligible_subdirs.into_iter().collect();
@@ -622,8 +616,10 @@ fn filtered_walk_builder_from_root(
         if should_skip(&rel) {
             return false;
         }
+        // This walk starts at the project root and prunes excluded directories
+        // before descent, so every ancestor has already passed the filter.
         if let Some(ref globs) = excludes_owned
-            && path_excluded(globs, &rel, is_dir)
+            && matches_exclude_entry(globs, &rel, is_dir)
         {
             return false;
         }
@@ -702,12 +698,6 @@ pub fn walk_files_bounded_matching(
             continue;
         };
         if !start_prefix.is_empty() && !rel.starts_with(&start_prefix) {
-            continue;
-        }
-        if should_skip(&rel) {
-            continue;
-        }
-        if excludes.is_some_and(|g| path_excluded(g, &rel, false)) {
             continue;
         }
         if !pred(&rel) {
@@ -819,12 +809,6 @@ pub(crate) fn list_dir_children_outcome(
             continue;
         };
         if !start_prefix.is_empty() && !rel.starts_with(&start_prefix) {
-            continue;
-        }
-        if should_skip(&rel) {
-            continue;
-        }
-        if excludes.is_some_and(|g| path_excluded(g, &rel, want_dirs)) {
             continue;
         }
         if !pred(&rel) {

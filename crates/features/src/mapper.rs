@@ -240,7 +240,15 @@ pub fn map_features_detailed(
             {
                 continue;
             }
-            db.upsert_feature(&record)?;
+            if exists {
+                // Match the ORDER BY role, path used by load_feature.
+                record.files.sort_unstable_by(|a, b| {
+                    (a.role.as_str(), &a.path).cmp(&(b.role.as_str(), &b.path))
+                });
+            }
+            if existing.as_ref() != Some(&record) {
+                db.upsert_feature(&record)?;
+            }
             if record.source == "php-ext-source-group" {
                 emitted_php_group_exts.insert(php_source_group_extension(&record.entry_path));
             }
@@ -1064,6 +1072,11 @@ mod tests {
             .into_iter()
             .map(|f| f.feature_id)
             .collect();
+        db.execute_raw_for_tests(
+            "CREATE TRIGGER reject_rewrite BEFORE UPDATE ON features
+             BEGIN SELECT RAISE(ABORT, 'unchanged feature rewritten'); END;",
+        )
+        .unwrap();
         let second = map_features(root, &db, &[]).unwrap();
         let ids_after: Vec<String> = db
             .list_features(None, None, None, 1000)
@@ -1075,6 +1088,18 @@ mod tests {
         assert_eq!(first.total_features, second.total_features);
         assert_eq!(second.created, 0);
         assert!(second.updated >= 1);
+
+        db.execute_raw_for_tests(
+            "DROP TRIGGER reject_rewrite;
+             INSERT INTO feature_files (feature_id, path, role)
+             SELECT feature_id, 'obsolete.rs', 'owned' FROM features;",
+        )
+        .unwrap();
+        map_features(root, &db, &[]).unwrap();
+        for id in ids_before {
+            let feature = db.load_feature(&id).unwrap().unwrap();
+            assert!(feature.files.iter().all(|file| file.path != "obsolete.rs"));
+        }
     }
 
     #[test]
@@ -1126,11 +1151,24 @@ mod tests {
             "tail lookup missed route edge: {by_tail:?}"
         );
 
+        // A matching route spelling can still have a stale derived lookup key.
+        db.execute_raw_for_tests(
+            "UPDATE refs SET to_name_tail='stale', macro_mask=1 WHERE kind='route_handler'",
+        )
+        .unwrap();
+        assert!(db.find_references("index", None).unwrap().is_empty());
         map_features(root, &db, &[]).unwrap();
+        let restored = db.find_references("index", None).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].macro_mask, 0);
         let after = db
             .find_references("App\\Http\\Controllers\\UserController\\index", None)
             .unwrap();
         assert_eq!(after.len(), 1, "remap duplicated the route edge: {after:?}");
+
+        write(root, "routes/web.php", "<?php\n");
+        map_features(root, &db, &[]).unwrap();
+        assert!(db.find_references("index", None).unwrap().is_empty());
     }
     #[test]
     fn laravel_route_edges_respect_mapper_exclusions() {

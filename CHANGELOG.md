@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- `codesage map` skips writes for unchanged features and avoids rechecking parent directories for every file in a walk. On a TypeScript project with 3,023 indexed files, a repeat map fell from 1,435 to 949 ms (34%, median of 15 interleaved runs under build load).
+
 ### Fixed
 
 - Extensionless Python scripts using `env -S` with inline comments or escaped argument separators are recognized, and escaped separators no longer hide a non-Python command after an assignment. The next `codesage index` reparses unchanged files.
