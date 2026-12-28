@@ -701,9 +701,18 @@ fn local_scope(after: &str) -> Option<usize> {
     rest.starts_with("::").then(|| after.len() - rest.len())
 }
 
+/// `(*List[go.shape.int])` as Go's own tracebacks print it: `(*List[...])`.
+fn elide_go_types(receiver: &str) -> String {
+    match (receiver.find('['), receiver.rfind(']')) {
+        (Some(from), Some(to)) => format!("{}[...]{}", &receiver[..from], &receiver[to + 1..]),
+        _ => receiver.to_string(),
+    }
+}
+
 /// A gdb or sanitizer frame after its `#N 0x… in ` head. The function is named
 /// as its definition: no return type, parameters, template arguments, ABI tag
-/// or `(anonymous namespace)::`. `None` when the line has no function, or
+/// or `(anonymous namespace)::`. A Go name is kept as Go's tracebacks print it,
+/// with type arguments as `[...]`. `None` when the line has no function, or
 /// neither a `file:line` nor, after an address, a `(module+0x…)`.
 fn cpp_frame(sig: &str, has_addr: bool) -> Option<(String, Option<(String, u32)>)> {
     let b = sig.as_bytes();
@@ -725,8 +734,9 @@ fn cpp_frame(sig: &str, has_addr: bool) -> Option<(String, Option<(String, u32)>
             b'(' => b')',
             b'[' => b']',
             b'{' => b'}',
-            // Inside parentheses `<` may be text, as in gdb's `<optimized out>`.
-            b'<' if parens == 0 => b'>',
+            // Inside parentheses `<` may be text, as in gdb's `<optimized out>`,
+            // and inside brackets half of Go's `chan<- int` or `<-chan int`.
+            b'<' if parens == 0 && !open.contains(&b']') => b'>',
             _ => 0,
         };
         if close != 0 {
@@ -752,9 +762,21 @@ fn cpp_frame(sig: &str, has_addr: bool) -> Option<(String, Option<(String, u32)>
                         }
                     }
                     b')' if name == "decltype" => {}
+                    // Go: the receiver of `main.(*T).Method`.
+                    b')' if name.ends_with('.') => {
+                        name.push_str(&elide_go_types(text));
+                    }
                     b')' => params_seen = true,
                     b'>' if !at_scope => {}
                     b']' if params_seen || text.starts_with("[abi:") => {}
+                    // Go: `main.Map[go.shape.int]`. Kept: `operator[]`, the crate
+                    // hash of Rust's `core[8b…]::f`, Objective-C's `-[A b]`.
+                    b']' if text != "[]"
+                        && name.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                        && !sig[end..].starts_with("::") =>
+                    {
+                        name.push_str("[...]");
+                    }
                     _ => name.push_str(text),
                 }
             }
@@ -2660,6 +2682,19 @@ SUMMARY: AddressSanitizer: heap-use-after-free /home/u/proj/src/parse.c:123:12 i
             ),
             (r#"0x1 in f (s="\\") at a.c:5"#, "f a.c:5"),
             ("0x1 in f (t=12:30, u=1) at a.c:5", "f a.c:5"),
+            // Templates and comparisons inside brackets.
+            (
+                "0x1 in f(int) [with T = P<A<int>, B[3]>; U = void (*)(A<T>)] /a.cpp:5",
+                "f /a.cpp:5",
+            ),
+            (
+                "0x1 in P<int [(1<2)], A<int [3]> >::go (this=0x0) at a.cpp:5",
+                "P::go a.cpp:5",
+            ),
+            (
+                "0x1 in <[A<T>; 3] as Iterator>::next /a.rs:5",
+                "<[A<T>; 3] as Iterator>::next /a.rs:5",
+            ),
             // No debug info: the module is no source file.
             (
                 "0x1 in A::f(int) const (/my app (v2)/a.so+0x1f) (BuildId: ab)",
@@ -2686,6 +2721,86 @@ SUMMARY: AddressSanitizer: heap-use-after-free /home/u/proj/src/parse.c:123:12 i
         ] {
             assert!(parse_trace(&format!("#4  {frame}")).is_none(), "{frame}");
         }
+    }
+
+    #[test]
+    fn gdb_names_go_methods_and_generics_as_go_tracebacks_do() {
+        // As gdb 15 prints them for a Go 1.27 binary. The dot in the package
+        // path `pkg.v3` is `%2e` there too.
+        for (frame, want) in [
+            (
+                r#"0x1 in main.(*T).Method (t=0xc000012080, a=3, s="x (y)", ~r0=0) at /srv/main.go:8"#,
+                "main.(*T).Method /srv/main.go:8",
+            ),
+            (
+                "main.(*T).Method (t=<optimized out>) at /srv/main.go:8",
+                "main.(*T).Method /srv/main.go:8",
+            ),
+            (
+                "0x1 in main.V.Val (v=..., a=3, ~r0=0) at /srv/main.go:13",
+                "main.V.Val /srv/main.go:13",
+            ),
+            (
+                "0x1 in main.(*T).Method.func1 () at /srv/main.go:9",
+                "main.(*T).Method.func1 /srv/main.go:9",
+            ),
+            (
+                "0x1 in main.(*T).Run-range1 (x=1) at /srv/main.go:12",
+                "main.(*T).Run-range1 /srv/main.go:12",
+            ),
+            (
+                "0x1 in example.com/my-app/pkg%2ev3.(*Pair[go.shape.string,go.shape.func(int) string]).Set (p=0x1, .dict=0x492460 <example.com/my-app/pkg%2ev3..dict.Pair[string,func(int) string]>, k=...) at /srv/p.go:19",
+                "example.com/my-app/pkg%2ev3.(*Pair[...]).Set /srv/p.go:19",
+            ),
+            (
+                "0x1 in main.Pair[go.shape.int,go.shape.map[string][]int].Get (p=...) at /srv/p.go:22",
+                "main.Pair[...].Get /srv/p.go:22",
+            ),
+            (
+                "0x1 in main.Map[go.shape.struct { main.a string; main.b string }] (k=...) at /srv/main.go:21",
+                "main.Map[...] /srv/main.go:21",
+            ),
+            // The arrow of a channel type is no bracket.
+            (
+                "0x1 in main.Box[go.shape.chan<- int].Get (b=...) at /srv/main.go:8",
+                "main.Box[...].Get /srv/main.go:8",
+            ),
+            (
+                "0x1 in main.Map[go.shape.<-chan int,go.shape.struct { main.a <-chan int }] (k=...) at /srv/main.go:21",
+                "main.Map[...] /srv/main.go:21",
+            ),
+            (
+                "0x1 in main.(*Box[go.shape.<-chan int]).Put (b=0x1) at /srv/main.go:9",
+                "main.(*Box[...]).Put /srv/main.go:9",
+            ),
+            // A sanitizer prints no arguments.
+            (
+                "0x1 in main.(*T).Method /srv/main.go:8",
+                "main.(*T).Method /srv/main.go:8",
+            ),
+            // Not Go: C++ operators and clones, a Rust crate hash, Objective-C.
+            (
+                "0x1 in A::operator[](int) const /a.cpp:5",
+                "A::operator[] /a.cpp:5",
+            ),
+            (
+                "0x1 in core[8b5fd0a1]::fmt::write (out=...) at a.rs:5",
+                "core[8b5fd0a1]::fmt::write a.rs:5",
+            ),
+            (
+                "0x1 in -[Cart total:] (self=0x1) at a.m:5",
+                "-[Cart total:] a.m:5",
+            ),
+            ("0x1 in f.part.0(int*) at a.cpp:5", "f.part.0 a.cpp:5"),
+        ] {
+            let got: Vec<String> = located(&format!("#1  {frame}"))
+                .into_iter()
+                .map(|(_, function, file, line)| format!("{function} {file}:{line}"))
+                .collect();
+            assert_eq!(got, [want], "{frame}");
+        }
+        assert_eq!(name_segments("main.(*T).Method"), ["main", "T", "Method"]);
+        assert_eq!(name_segments("main.Pair[...].Get"), ["main", "Pair", "Get"]);
     }
 
     #[test]
