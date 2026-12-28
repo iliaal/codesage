@@ -7,7 +7,7 @@
 
 ### Fixed
 
-- `codesage index` attests the structural index stamp to the Git HEAD observed across the structural pass (retrying incrementally once if HEAD moved during structural indexing, and clearing the stamp only if HEAD stays unstable), so commits arriving during feature mapping or semantic indexing cannot mark old symbols as fresh and no longer fail the pass.
+- A commit that arrives while `codesage index` runs no longer fails the pass or marks symbols of the older commit as fresh. If HEAD moves during the structural pass, the pass runs once more.
 - `codesage impact --limit 0` reports truncation when it hides affected files and still prints the requested summary.
 - `codesage status` reports drift as unknown if it cannot read the structural index stamp.
 - Drift checks recommend reindexing after a committed `.gitignore` or `.ignore` change, which can change the set of indexed files without changing their contents.
