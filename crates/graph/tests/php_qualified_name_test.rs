@@ -606,6 +606,7 @@ fn a_qualified_class_query_lists_the_bare_uses_that_bind_to_it() {
     };
     let all = rows("App\\A\\Foo", None);
     assert_eq!(all, bound(None));
+    assert_eq!(rows("app\\a\\FOO", None), all);
     let mut files: Vec<_> = all.iter().map(|row| row.0.as_str()).collect();
     files.dedup();
     assert_eq!(
@@ -614,6 +615,7 @@ fn a_qualified_class_query_lists_the_bare_uses_that_bind_to_it() {
     );
     let created = Some(codesage_protocol::ReferenceKind::Instantiation);
     assert_eq!(rows("App\\A\\Foo", created), bound(created));
+    assert_eq!(rows("app\\a\\FOO", created), bound(created));
     assert_eq!(rows("App\\A\\Foo", created).len(), 3);
 }
 

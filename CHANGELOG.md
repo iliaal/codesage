@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- `find_references` keeps a qualified PHP class query within its namespace when the query changes case.
 - Extensionless Python scripts using `env -S` with inline comments or escaped argument separators are recognized, and escaped separators no longer hide a non-Python command after an assignment. The next `codesage index` reparses unchanged files.
 
 ## [0.67.0] - 2026-12-26

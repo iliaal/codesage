@@ -100,9 +100,11 @@ pub fn find_references_with_budget(
         && !definitions.iter().any(crate::bundle::is_php_class_like);
     let as_written = !php_member
         && (definitions.is_empty()
-            || definitions
-                .iter()
-                .any(|s| s.name == spelling || s.qualified_name == spelling));
+            || definitions.iter().any(|s| {
+                s.name == spelling
+                    || s.qualified_name == spelling
+                    || (spelling.contains('\\') && s.qualified_name.eq_ignore_ascii_case(spelling))
+            }));
     let mut caches = EvidenceCaches::new(db);
     let mut results = if as_written {
         let mut rows = db.find_references(spelling, req.kind)?;
