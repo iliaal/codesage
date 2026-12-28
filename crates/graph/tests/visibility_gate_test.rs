@@ -12,7 +12,7 @@ use codesage_protocol::{
 use codesage_storage::Database;
 
 fn fixture_db(name: &str) -> Database {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("run tests with Cargo"))
         .join("tests/fixtures/visibility")
         .join(name);
     let db = Database::open_in_memory().unwrap();

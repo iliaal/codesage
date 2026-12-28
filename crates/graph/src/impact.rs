@@ -1992,8 +1992,10 @@ mod tests {
 
     #[test]
     fn header_include_deadline_does_not_cache_an_incomplete_reference_walk() {
-        let root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/visibility/c");
+        let root = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").expect("run tests with Cargo"),
+        )
+        .join("tests/fixtures/visibility/c");
         let db = Database::open_in_memory().unwrap();
         crate::full_index(&root, &db, &[], false).unwrap();
         let definitions = db.find_symbols("clamp", None).unwrap();

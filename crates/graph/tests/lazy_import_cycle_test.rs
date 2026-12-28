@@ -9,10 +9,10 @@ use codesage_graph::{
 };
 use codesage_protocol::{ImpactRequest, ImpactTarget, ReferenceKind};
 use codesage_storage::Database;
-use std::path::Path;
+use std::path::PathBuf;
 
-fn fixture_dir(name: &str) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+fn fixture_dir(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("run tests with Cargo"))
         .join("tests/fixtures/lazy_imports")
         .join(name)
 }
