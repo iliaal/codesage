@@ -459,7 +459,7 @@ fn attach_handles(
     let mut js_private = crate::bundle::JsPrivateMethodCache::default();
     for (index, row) in rows.iter_mut().enumerate() {
         codesage_protocol::work::checkpoint()?;
-        if redirectable.get(index) == Some(&false) {
+        if redirectable.get(index) == Some(&false) || crate::blood_names::unbound_name(row) {
             continue;
         }
         if Instant::now() >= deadline {

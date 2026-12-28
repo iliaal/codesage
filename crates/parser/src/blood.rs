@@ -5,9 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use codesage_protocol::{
-    BLOOD_NOT_NAMESPACE_NAME, Reference, ReferenceKind, SymbolKind, Visibility,
-};
+use codesage_protocol::{BLOOD_UNBOUND_NAME, Reference, ReferenceKind, SymbolKind, Visibility};
 use tree_sitter::Node;
 
 use crate::parse::node_text_lossy;
@@ -395,7 +393,7 @@ impl Rows<'_> {
     /// Mark the row just pushed as not naming a namespace item.
     fn not_namespace_name(&mut self) {
         if let Some(row) = self.refs.last_mut() {
-            row.macro_mask = BLOOD_NOT_NAMESPACE_NAME;
+            row.macro_mask = BLOOD_UNBOUND_NAME;
         }
     }
 

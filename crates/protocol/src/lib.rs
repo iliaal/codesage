@@ -633,9 +633,9 @@ str_enum!(ReferenceKind {
 });
 
 /// The `Reference::macro_mask` value of a Blood reference whose bare spelling
-/// does not name a namespace item: a method called on a value, or a name the
-/// enclosing function binds as a local.
-pub const BLOOD_NOT_NAMESPACE_NAME: u16 = 1;
+/// names no definition: a method called on a value, or a name the enclosing
+/// function binds as a local. Nothing binds such a row by name.
+pub const BLOOD_UNBOUND_NAME: u16 = 1;
 
 /// Wire format is the manual `Serialize` impl below: it adds `from`, the
 /// handle computed from `from_file` + `from_symbol`, next to the stored
@@ -699,7 +699,7 @@ pub struct Reference {
     /// `codesage_parser::references::rust_std_expression_macro_names`. Stored
     /// in `refs.macro_mask`, never sent.
     ///
-    /// A Blood reference uses the column for [`BLOOD_NOT_NAMESPACE_NAME`].
+    /// A Blood reference uses the column for [`BLOOD_UNBOUND_NAME`].
     #[serde(skip)]
     pub macro_mask: u16,
 }
@@ -1186,6 +1186,7 @@ impl FileCategory {
             || path.ends_with("Tests.java")
             || lower.ends_with("_test.py")
             || lower.ends_with("_test.go")
+            || lower.ends_with("_tests.blood")
             || lower.ends_with(".phpt")
         {
             return FileCategory::Test;

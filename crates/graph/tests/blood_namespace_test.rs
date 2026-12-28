@@ -1,5 +1,8 @@
-use codesage_graph::{find_references, full_index, trace_call_path};
-use codesage_protocol::{CallPathRequest, FindReferencesRequest};
+use codesage_graph::{
+    ReachabilityOptions, find_references, full_index, impact_analysis,
+    recommend_tests_with_reachability, trace_call_path,
+};
+use codesage_protocol::{CallPathRequest, FindReferencesRequest, ImpactRequest, ImpactTarget};
 use codesage_storage::Database;
 
 fn indexed(files: &[(&str, &str)]) -> (tempfile::TempDir, Database) {
@@ -82,4 +85,76 @@ fn a_bare_name_binds_the_only_item_of_its_namespace_and_package() {
         .unwrap()
         .found
     );
+}
+
+#[test]
+fn a_method_on_a_value_and_a_local_name_bind_nothing() {
+    let (_dir, db) = indexed(&[
+        (
+            "std/slice.blood",
+            "namespace std\n\nfn std.slice.cmp(a: u64) -> u64 { a }\n\nfn std.slice.search(at: u64, cmp: |u64| -> u64) -> u64 {\n    cmp(at)\n}\n",
+        ),
+        (
+            "std/ops.blood",
+            "namespace std\n\nfn std.bytes.cmp(a: str, b: str) -> u64 {\n    a.len().cmp(b.len())\n}\n",
+        ),
+        (
+            "lib/hook.blood",
+            "namespace lib\n\nfn fire() -> u64 { 1 }\n",
+        ),
+        (
+            "lib/other_tests.blood",
+            "namespace lib\n\ntest \"fires\" {\n    assert fire() == 1\n}\n",
+        ),
+        (
+            "app/user_tests.blood",
+            "namespace app\n\nfn run(fire: Hook) -> u64 { fire() }\n\ntest \"fires\" {\n    assert slot().get().fire() == 1\n}\n",
+        ),
+    ]);
+
+    let cmp = find_references(
+        &db,
+        &FindReferencesRequest {
+            symbol_name: "cmp".into(),
+            kind: None,
+        },
+    )
+    .unwrap()
+    .results;
+    assert_eq!(cmp.len(), 2, "{cmp:?}");
+    assert!(cmp.iter().all(|row| row.to.is_none()), "{cmp:?}");
+
+    let search = CallPathRequest {
+        from: "std.slice.search".into(),
+        to: "std.slice.cmp".into(),
+        max_depth: 1,
+    };
+    assert!(!trace_call_path(&db, &search).unwrap().found);
+
+    // Only the bare call of the namespace's own item is a caller of `lib.fire`.
+    for (name, callers) in [
+        ("std.slice.cmp", &[][..]),
+        ("lib.fire", &["lib/other_tests.blood"][..]),
+    ] {
+        let impact = impact_analysis(
+            &db,
+            &ImpactRequest {
+                target: ImpactTarget::Symbol { name: name.into() },
+                depth: 2,
+                source_only: false,
+            },
+        )
+        .unwrap();
+        let files: Vec<&str> = impact.iter().map(|e| e.file_path.as_str()).collect();
+        assert_eq!(files, callers, "{name}");
+    }
+
+    let tests = recommend_tests_with_reachability(
+        &db,
+        &["lib/hook.blood".to_string()],
+        &ReachabilityOptions::default(),
+    )
+    .unwrap();
+    let reachable: Vec<&str> = tests.reachable.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(reachable, ["lib/other_tests.blood"]);
 }

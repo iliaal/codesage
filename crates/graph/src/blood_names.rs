@@ -7,13 +7,19 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
-use codesage_protocol::{BLOOD_NOT_NAMESPACE_NAME, Reference, ReferenceKind, Symbol, SymbolKind};
+use codesage_protocol::{BLOOD_UNBOUND_NAME, Reference, ReferenceKind, Symbol, SymbolKind};
 use codesage_storage::Database;
+
+/// Whether `row` is a method on a value or a local: it has no definition to be
+/// found by its spelling, so no consumer may bind it.
+pub(crate) fn unbound_name(row: &Reference) -> bool {
+    row.macro_mask == BLOOD_UNBOUND_NAME && row.from_file.ends_with(".blood")
+}
 
 pub(crate) fn scoped_reference(row: &Reference) -> bool {
     row.from_file.ends_with(".blood")
         && !row.to_name.contains('.')
-        && row.macro_mask != BLOOD_NOT_NAMESPACE_NAME
+        && !unbound_name(row)
         && matches!(
             row.kind,
             ReferenceKind::Call

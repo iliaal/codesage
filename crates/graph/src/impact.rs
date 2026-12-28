@@ -476,6 +476,9 @@ impl WalkCache {
         row: &Reference,
         target: Option<&DefinitionKey>,
     ) -> Result<Vec<Symbol>> {
+        if crate::blood_names::unbound_name(row) {
+            return Ok(Vec::new());
+        }
         if crate::bundle::is_js_private_reference(row) {
             let mut resolved = self.js_private.resolve(db, row)?;
             if let Some(target) = target {
@@ -694,6 +697,9 @@ impl WalkCache {
         row: &Reference,
         sym: &Symbol,
     ) -> Result<bool> {
+        if crate::blood_names::unbound_name(row) {
+            return Ok(false);
+        }
         if crate::python_bindings::is_python_file(db, &row.from_file)?
             || is_qualified_symbol_name(&row.to_name)
             || row.from_file == sym.file_path
@@ -1922,6 +1928,7 @@ pub(crate) fn needs_reference_resolution(row: &Reference) -> bool {
         || codesage_parser::detect::is_extensionless(std::path::Path::new(&row.from_file))
         || crate::go_modules::scoped_reference(row)
         || crate::blood_names::scoped_reference(row)
+        || crate::blood_names::unbound_name(row)
         || crate::bundle::is_js_private_reference(row)
         || matches!(
             row.kind,
