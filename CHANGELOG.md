@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- `codesage impact --limit 0` reports truncation when it hides affected files and still prints the requested summary.
 - `codesage status` reports drift as unknown if it cannot read the structural index stamp.
 - Drift checks recommend reindexing after a committed `.gitignore` or `.ignore` change, which can change the set of indexed files without changing their contents.
 - `find_references` keeps a qualified PHP class query within its namespace when the query changes case.

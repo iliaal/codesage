@@ -532,7 +532,8 @@ pub(crate) fn cmd_impact(
     if report.bounded {
         println!("Resolution reached a bound; affected files are a lower bound.");
     }
-    if report.results.is_empty()
+    if !report.truncated
+        && report.results.is_empty()
         && report.forward_dependencies.is_empty()
         && report.sibling_symbols.is_empty()
     {
@@ -541,11 +542,15 @@ pub(crate) fn cmd_impact(
     }
 
     println!(
-        "Impact of '{}' (depth={}, {} files affected{}):",
+        "Impact of '{}' (depth={}, {} {}):",
         target,
         depth,
         report.results.len(),
-        if report.truncated { ", truncated" } else { "" }
+        if report.truncated {
+            "files shown, truncated"
+        } else {
+            "files affected"
+        }
     );
     for e in &report.results {
         let cat = match e.category {
