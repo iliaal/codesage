@@ -42,6 +42,7 @@ const EXPECTED_SYMBOL_PATTERN_COUNTS: &[(Language, usize)] = &[
     (Language::JavaScript, 12),
     (Language::TypeScript, 15),
     (Language::Go, 7),
+    (Language::Blood, 12),
 ];
 
 const EXPECTED_REF_PATTERN_COUNTS: &[(Language, usize)] = &[
@@ -54,6 +55,7 @@ const EXPECTED_REF_PATTERN_COUNTS: &[(Language, usize)] = &[
     (Language::JavaScript, 18),
     (Language::TypeScript, 22),
     (Language::Go, 3),
+    (Language::Blood, 13),
 ];
 
 fn validate_pattern_counts(errors: &mut Vec<String>) {
@@ -172,6 +174,7 @@ mod tests {
             Language::JavaScript,
             Language::TypeScript,
             Language::Go,
+            Language::Blood,
         ];
         for lang in langs {
             assert!(

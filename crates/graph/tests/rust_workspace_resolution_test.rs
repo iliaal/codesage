@@ -1148,7 +1148,8 @@ fn dependency_aliases_custom_library_names_and_renamed_exports_resolve() {
 
 #[test]
 fn actual_codesage_search_page_call_resolves_from_cli_source() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").expect("run tests with Cargo");
+    let root = std::path::Path::new(&manifest)
         .parent()
         .unwrap()
         .parent()

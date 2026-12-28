@@ -1,0 +1,45 @@
+namespace std;
+
+/// An outcome kept as data.
+@derive(Copy, Eq)
+pub enum std.Result<T, E> {
+    Ok { value: T },
+    Err { error: E },
+}
+
+/// Why: a kept failure is read back as an absent value.
+pub fn std.Result.ok<T: ?Discard, E>(move r: Result<T, E>) -> Option<T> {
+    match r {
+        Result.Ok(value) => Option.Some(value),
+        .Err(error) => Option.None,
+    }
+}
+
+pub type std.Width = u64 where self >= 1;
+
+const DEFAULT_PERIOD_US: u64 = 100_000
+
+pub struct Snapshot {
+    period_us: u64 = 100_000,
+    widths: std.cell.Cell<std.Width>,
+}
+
+pub trait Wipe {
+    fn wipe_in_place(mut x: Self);
+}
+
+impl std.Show for Snapshot {
+    fn show(x: Self, mut s: str) {
+        std.Show.show(x.period_us, mut s)
+    }
+}
+
+pub service std.Telemetry default std.Telemetry.Live {
+    fn sample() -> Snapshot
+}
+
+pub layer std.Telemetry.Live: std.Telemetry needs { std.os.Libc } {
+    fn sample() -> Snapshot { Snapshot { period_us: DEFAULT_PERIOD_US } }
+}
+
+priv fn Snapshot.scaled(x: Self, factor: u64 = 2) -> u64 = @intrinsic("scale");

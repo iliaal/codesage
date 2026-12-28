@@ -35,6 +35,7 @@ pub fn detect_language_with_dialect(path: &Path, header_is_cpp: bool) -> Option<
         "js" | "mjs" | "cjs" | "jsx" => Some(Language::JavaScript),
         "ts" | "tsx" | "mts" | "cts" => Some(Language::TypeScript),
         "go" => Some(Language::Go),
+        "blood" => Some(Language::Blood),
         _ => None,
     }
 }

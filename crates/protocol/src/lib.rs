@@ -61,6 +61,7 @@ pub enum Language {
     #[serde(alias = "ts")]
     TypeScript,
     Go,
+    Blood,
 }
 
 str_enum!(Language {
@@ -73,6 +74,7 @@ str_enum!(Language {
     JavaScript => "javascript" | "js",
     TypeScript => "typescript" | "ts",
     Go => "go",
+    Blood => "blood",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
@@ -630,6 +632,11 @@ str_enum!(ReferenceKind {
     ImportBinding => "import_binding",
 });
 
+/// The `Reference::macro_mask` value of a Blood reference whose bare spelling
+/// names no definition: a method called on a value, or a name the enclosing
+/// function binds as a local. Nothing binds such a row by name.
+pub const BLOOD_UNBOUND_NAME: u16 = 1;
+
 /// Wire format is the manual `Serialize` impl below: it adds `from`, the
 /// handle computed from `from_file` + `from_symbol`, next to the stored
 /// fields; the custom `Deserialize` restores `from_line` and handle omission
@@ -659,7 +666,7 @@ pub struct Reference {
     /// `.apply`, or a `.bind(...)` that is itself called) is load-time.
     /// Always false for other kinds and for languages whose imports,
     /// includes, or `use` aliases resolve at compile time (C, C++, Rust,
-    /// PHP, Java, Go).
+    /// PHP, Java, Go, Blood).
     #[serde(default, skip_serializing_if = "is_false")]
     pub lazy: bool,
     /// True for a Python import directive inside the body of
@@ -691,6 +698,8 @@ pub struct Reference {
     /// zero for a reference written outside such arguments. Bit order is
     /// `codesage_parser::references::rust_std_expression_macro_names`. Stored
     /// in `refs.macro_mask`, never sent.
+    ///
+    /// A Blood reference uses the column for [`BLOOD_UNBOUND_NAME`].
     #[serde(skip)]
     pub macro_mask: u16,
 }
@@ -1177,6 +1186,7 @@ impl FileCategory {
             || path.ends_with("Tests.java")
             || lower.ends_with("_test.py")
             || lower.ends_with("_test.go")
+            || lower.ends_with("_tests.blood")
             || lower.ends_with(".phpt")
         {
             return FileCategory::Test;
@@ -1270,6 +1280,7 @@ fn looks_like_file_target(target: &str) -> bool {
             | "php"
             | "py"
             | "rs"
+            | "blood"
             | "toml"
             | "json"
             | "yaml"
@@ -2960,7 +2971,8 @@ pub struct TraceFrame {
     /// `faulthandler` dump, `Current thread` comes before the other threads.
     /// ASan: the access stack, then `freed by`, then `previously allocated by`.
     /// Go: the `[running]` goroutine, then the rest as printed. Rust: one stack
-    /// per `thread '…' panicked at` header. PHP `Next` chains: as printed.
+    /// per `thread '…' panicked at` header. PHP `Next` chains: as printed; a
+    /// Monolog or Laravel log entry: its last `[previous exception]` first.
     /// `FromTraceReport.root_cause_first` says whether stack 0 is a cause or
     /// merely first.
     pub stack: u32,
@@ -2990,7 +3002,8 @@ pub struct TraceFrame {
     /// name disagrees with the spanning symbol (a closure, lambda, or trait
     /// impl the parser did not record), a same-file definition of the printed
     /// name wins; for PHP call-site frames it is the callee's definition,
-    /// possibly in another file.
+    /// possibly in another file, or the function that declares the closure for
+    /// a PHP 8.4 `{closure:Ns\Class::method():12}`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub symbol: Option<TraceSymbol>,
     /// On `ambiguous`: the indexed file paths that share the frame's path
@@ -3020,7 +3033,7 @@ pub struct FromTraceReport {
     /// Stacks found in the input (1 for a plain trace; more for Java
     /// `Caused by`, Python chained tracebacks and `faulthandler` threads, ASan
     /// freed/allocated stacks, Go goroutine dumps, Rust multi-thread panics,
-    /// PHP `Next` chains).
+    /// PHP `Next` and `[previous exception]` chains and log entries).
     pub stacks: usize,
     /// True when the format's semantics make stack 0 the root cause (a Java
     /// cause chain; a Go dump whose `[running]` goroutine was found). False

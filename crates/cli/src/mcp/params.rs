@@ -588,7 +588,7 @@ pub struct FromTraceParams {
     #[schemars(description = PROJECT_ARG_DESC)]
     pub project: String,
     #[schemars(
-        description = "The stack trace or sanitizer report, pasted verbatim (Python traceback or `faulthandler` dump, PHP fatal + `#N` frames or Xdebug `Call Stack`, Rust backtrace, Java/Kotlin `at` lines, Go goroutine dump, Node/JS `at` lines, gdb/ASan/UBSan `#N` frames). Chained reports (`Caused by:`, `During handling …`, `freed by thread`, several goroutines) are split into stacks. Unrecognized lines are skipped."
+        description = "The stack trace or sanitizer report, pasted verbatim (Python traceback or `faulthandler` dump, PHP fatal + `#N` frames, Laravel/Monolog log entry or Xdebug `Call Stack`, Rust backtrace, Java/Kotlin `at` lines, Go goroutine dump, Node/JS `at` lines, gdb/ASan/UBSan `#N` frames). Chained reports (`Caused by:`, `During handling …`, `freed by thread`, several goroutines) are split into stacks. Unrecognized lines are skipped."
     )]
     pub trace: String,
     #[schemars(
@@ -707,7 +707,7 @@ pub struct SearchParams {
     #[serde(default, deserialize_with = "deser_optional_usize")]
     pub offset: Option<usize>,
     #[schemars(
-        description = "Filter by language: php, python, c, cpp, java, rust, javascript, typescript, go"
+        description = "Filter by language: php, python, c, cpp, java, rust, javascript, typescript, go, blood"
     )]
     pub language: Option<Language>,
     #[schemars(description = "Filter by file path glob patterns")]
@@ -738,7 +738,7 @@ pub struct FeaturesParams {
     )]
     pub kind: Option<FeatureKind>,
     #[schemars(
-        description = "Filter by language: php, python, c, cpp, java, rust, javascript, typescript, go"
+        description = "Filter by language: php, python, c, cpp, java, rust, javascript, typescript, go, blood"
     )]
     pub language: Option<Language>,
     #[schemars(description = "Filter by tag substring (e.g. \"framework:laravel\", \"library\")")]
@@ -1128,6 +1128,7 @@ mod tests {
             "javascript",
             "typescript",
             "go",
+            "blood",
         ] {
             let p: FeaturesParams = serde_json::from_value(json!({
                 "project": "/p",

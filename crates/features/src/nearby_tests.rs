@@ -144,7 +144,7 @@ fn file_relates_to(seed: &FeatureSeed, stem: &str, dir: &str, candidate: &str) -
         Language::Rust => &["tests"],
         Language::Php => &["tests", "test"],
         Language::Python => &["tests", "test"],
-        Language::Go => &[],
+        Language::Go | Language::Blood => &[],
         Language::Java => &["src/test", "test", "tests"],
         Language::JavaScript | Language::TypeScript => &["__tests__", "tests"],
         Language::C | Language::Cpp => &["tests", "test"],
@@ -203,7 +203,8 @@ fn stem_at_word_boundary(cand_stem: &str, stem: &str) -> bool {
 /// docs and fixture data out of declared test dirs while still accepting
 /// cross-language suites (.phpt under a C extension's tests dir).
 pub(crate) fn is_test_file_any_language(path: &str) -> bool {
-    const ALL: [Language; 9] = [
+    const ALL: [Language; 10] = [
+        Language::Blood,
         Language::Rust,
         Language::Php,
         Language::Python,
@@ -224,6 +225,7 @@ fn matches_language(path: &str, language: Language) -> bool {
         Language::Php => path.ends_with(".php") || path.ends_with(".phpt"),
         Language::Python => path.ends_with(".py"),
         Language::Go => path.ends_with(".go"),
+        Language::Blood => path.ends_with(".blood"),
         Language::Java => path.ends_with(".java"),
         Language::JavaScript => {
             path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".mjs")
@@ -259,6 +261,7 @@ pub(crate) fn is_test_file(path: &str, language: Language) -> bool {
             is_python_test_basename(path) || path.starts_with("tests/") || path.contains("/tests/")
         }
         Language::Go => path.ends_with("_test.go"),
+        Language::Blood => path.ends_with("_tests.blood"),
         Language::Java => {
             path.ends_with("Test.java")
                 || path.ends_with("Tests.java")

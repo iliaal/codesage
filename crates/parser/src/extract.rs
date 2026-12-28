@@ -15,6 +15,7 @@ static RUST_QUERY: &str = include_str!("queries/rust.scm");
 static JS_QUERY: &str = include_str!("queries/javascript.scm");
 static TS_QUERY: &str = include_str!("queries/typescript.scm");
 static GO_QUERY: &str = include_str!("queries/go.scm");
+static BLOOD_QUERY: &str = include_str!("queries/blood.scm");
 
 /// Cache compiled queries and linear capture-name lookups across files.
 pub(crate) struct SymbolQuerySpec {
@@ -59,6 +60,8 @@ static TS_SYM: LazyLock<SymbolQuerySpec> = LazyLock::new(|| {
 });
 static GO_SYM: LazyLock<SymbolQuerySpec> =
     LazyLock::new(|| compile_symbol_query(crate::parse::ts_language(Language::Go), GO_QUERY));
+static BLOOD_SYM: LazyLock<SymbolQuerySpec> =
+    LazyLock::new(|| compile_symbol_query(crate::parse::ts_language(Language::Blood), BLOOD_QUERY));
 
 pub(crate) fn symbol_query_for(lang: Language) -> &'static SymbolQuerySpec {
     match lang {
@@ -71,6 +74,7 @@ pub(crate) fn symbol_query_for(lang: Language) -> &'static SymbolQuerySpec {
         Language::JavaScript => &JS_SYM,
         Language::TypeScript => &TS_SYM,
         Language::Go => &GO_SYM,
+        Language::Blood => &BLOOD_SYM,
     }
 }
 
@@ -86,6 +90,7 @@ pub(crate) fn kind_map_for(language: Language) -> fn(usize) -> Option<SymbolKind
         Language::JavaScript => js_kind_map,
         Language::TypeScript => ts_kind_map,
         Language::Go => go_kind_map,
+        Language::Blood => blood_kind_map,
     }
 }
 
@@ -100,7 +105,24 @@ pub(crate) const SYMBOL_QUERY_SOURCES: &[(Language, &str)] = &[
     (Language::JavaScript, JS_QUERY),
     (Language::TypeScript, TS_QUERY),
     (Language::Go, GO_QUERY),
+    (Language::Blood, BLOOD_QUERY),
 ];
+
+fn blood_kind_map(pattern_index: usize) -> Option<SymbolKind> {
+    match pattern_index {
+        0 => Some(SymbolKind::Namespace),
+        1 => Some(SymbolKind::Function),
+        2 => Some(SymbolKind::Struct),
+        3 => Some(SymbolKind::Enum),
+        4 => Some(SymbolKind::Trait),
+        5 | 6 => Some(SymbolKind::Constant), // type alias, const
+        7 => Some(SymbolKind::Function),     // test block
+        8 => Some(SymbolKind::Interface),    // service
+        9 => Some(SymbolKind::Class),        // layer
+        10 | 11 => Some(SymbolKind::Constant), // bundle, variant
+        _ => None,
+    }
+}
 
 fn php_kind_map(pattern_index: usize) -> Option<SymbolKind> {
     match pattern_index {
@@ -278,6 +300,11 @@ pub fn extract_symbols(
         Language::Java => find_java_package(&root, source),
         _ => None,
     };
+    let blood_namespaces = if language == Language::Blood {
+        crate::blood::namespaces(root, source)
+    } else {
+        Vec::new()
+    };
     let test_ctx = crate::test_marks::FileTestContext::scan(&root, source, language);
     // Validated once here rather than per symbol in `signature::extract`.
     let source_text = std::str::from_utf8(source).ok();
@@ -354,6 +381,8 @@ pub fn extract_symbols(
 
         let qualified_name = if language == Language::Cpp {
             cpp_qualified_name(&name, &captured_name, kind, &def_node, source)
+        } else if language == Language::Blood {
+            crate::blood::qualified_name(&name, def_node, source, &blood_namespaces)
         } else if language == Language::C
             && kind == SymbolKind::Method
             && let Some((prefix, class)) =
@@ -386,7 +415,8 @@ pub fn extract_symbols(
             | Language::Php
             | Language::Java
             | Language::JavaScript
-            | Language::TypeScript => {
+            | Language::TypeScript
+            | Language::Blood => {
                 crate::rationale::extract_clike_symbol_rationale(&def_node, &name_node, source)
             }
         };
@@ -401,6 +431,7 @@ pub fn extract_symbols(
             Language::C | Language::Cpp => c_visibility(&def_node, source, language, file_path),
             Language::Php => php_visibility(&def_node, source),
             Language::Java => java_visibility(&def_node),
+            Language::Blood => crate::blood::visibility(def_node, source),
             Language::JavaScript | Language::TypeScript if name.starts_with('#') => {
                 Some(Visibility::Private)
             }
@@ -632,6 +663,9 @@ pub(crate) fn definition_capture<'tree>(
     source: &[u8],
     php_aliases: &PhpMethodAliases<'_>,
 ) -> Option<(Node<'tree>, SymbolKind)> {
+    if language == Language::Blood {
+        return Some(crate::blood::definition(definition, name, kind, source));
+    }
     if language == Language::C {
         let name = c_macro_head_name(definition, source).unwrap_or(name);
         let kind = if kind == SymbolKind::Function
@@ -952,6 +986,9 @@ impl<'tree, 'source> DefinitionNames<'tree, 'source> {
     }
 
     pub(crate) fn name(&mut self, node: Node, kind: SymbolKind) -> Option<(String, SymbolKind)> {
+        if self.language == Language::Blood {
+            return Some((crate::blood::name_text(node, self.source), kind));
+        }
         if !matches!(self.language, Language::C | Language::Cpp)
             || node.kind() != "function_declarator"
         {
@@ -1527,6 +1564,8 @@ fn build_qualified_name(
         Language::C => name.to_string(),
         // C++ qualification is handled by `cpp_qualified_name` before dispatch.
         Language::Cpp => name.to_string(),
+        // Blood qualification is handled by `blood::qualified_name` before dispatch.
+        Language::Blood => name.to_string(),
         Language::Java => java_qualified_name(name, kind, def_node, source, namespace),
         Language::Rust => {
             if kind == SymbolKind::Method

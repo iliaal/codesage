@@ -254,6 +254,7 @@ fn convention_commands(
     let mut phpt_dirs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut go_dirs: BTreeSet<String> = BTreeSet::new();
     let mut go_paths: Vec<String> = Vec::new();
+    let mut blood: Vec<String> = Vec::new();
     let mut js: Vec<String> = Vec::new();
     let mut java: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
@@ -289,6 +290,7 @@ fn convention_commands(
                 go_paths.push(path.clone());
             }
             "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => js.push(path.clone()),
+            "blood" => blood.push(path.clone()),
             "java" => java
                 .entry(stem(path).to_string())
                 .or_default()
@@ -360,6 +362,15 @@ fn convention_commands(
             format!("go test {}", path_args(&dirs)),
             go_paths,
             "go",
+            SOURCE_CONVENTION,
+        ));
+    }
+    if !blood.is_empty() {
+        blood.sort();
+        out.push(command(
+            format!("blood test {}", path_args(&blood)),
+            blood,
+            "blood",
             SOURCE_CONVENTION,
         ));
     }

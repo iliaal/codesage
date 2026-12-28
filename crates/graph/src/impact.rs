@@ -140,6 +140,7 @@ pub(crate) struct WalkCache {
     rust_modules: Option<Arc<crate::rust_modules::RustModules>>,
     header_includes: HeaderIncludes,
     go_calls: crate::go_modules::GoCalls,
+    blood_names: crate::blood_names::BloodNames,
     constructors: crate::construction::Constructors,
     /// Raw candidate rows per spelling, read once for all definitions that
     /// share it; charged to its own budget of `MAX_REFERENCE_BYTES` and
@@ -475,6 +476,9 @@ impl WalkCache {
         row: &Reference,
         target: Option<&DefinitionKey>,
     ) -> Result<Vec<Symbol>> {
+        if crate::blood_names::unbound_name(row) {
+            return Ok(Vec::new());
+        }
         if crate::bundle::is_js_private_reference(row) {
             let mut resolved = self.js_private.resolve(db, row)?;
             if let Some(target) = target {
@@ -491,6 +495,13 @@ impl WalkCache {
             return Ok(resolved);
         }
         if let Some(mut resolved) = self.go_package_resolution(db, row)?.into_targets() {
+            if let Some(target) = target {
+                resolved.retain(|candidate| symbol_identity_key(candidate) == *target);
+            }
+            return Ok(resolved);
+        }
+        if let Some(only) = self.blood_names.target(db, row)? {
+            let mut resolved = vec![only];
             if let Some(target) = target {
                 resolved.retain(|candidate| symbol_identity_key(candidate) == *target);
             }
@@ -686,6 +697,9 @@ impl WalkCache {
         row: &Reference,
         sym: &Symbol,
     ) -> Result<bool> {
+        if crate::blood_names::unbound_name(row) {
+            return Ok(false);
+        }
         if crate::python_bindings::is_python_file(db, &row.from_file)?
             || is_qualified_symbol_name(&row.to_name)
             || row.from_file == sym.file_path
@@ -693,6 +707,10 @@ impl WalkCache {
                 self.go_calls.resolve(db, row)?,
                 crate::go_modules::GoResolution::Unrelated
             )
+            || self
+                .blood_names
+                .target(db, row)?
+                .is_some_and(|only| symbol_identity_key(&only) == symbol_identity_key(sym))
         {
             return Ok(true);
         }
@@ -1909,6 +1927,8 @@ pub(crate) fn needs_reference_resolution(row: &Reference) -> bool {
     codesage_protocol::python::is_python_path(&row.from_file)
         || codesage_parser::detect::is_extensionless(std::path::Path::new(&row.from_file))
         || crate::go_modules::scoped_reference(row)
+        || crate::blood_names::scoped_reference(row)
+        || crate::blood_names::unbound_name(row)
         || crate::bundle::is_js_private_reference(row)
         || matches!(
             row.kind,
@@ -1992,8 +2012,10 @@ mod tests {
 
     #[test]
     fn header_include_deadline_does_not_cache_an_incomplete_reference_walk() {
-        let root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/visibility/c");
+        let root = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").expect("run tests with Cargo"),
+        )
+        .join("tests/fixtures/visibility/c");
         let db = Database::open_in_memory().unwrap();
         crate::full_index(&root, &db, &[], false).unwrap();
         let definitions = db.find_symbols("clamp", None).unwrap();

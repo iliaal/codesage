@@ -46,8 +46,12 @@ enum Location {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StackOrder {
     /// The first stack printed is the root cause (ASan access → freed →
-    /// allocated, PHP `Next` exception chains).
+    /// allocated).
     AsPrinted,
+    /// As printed, which puts the cause first in PHP's own `Next` chains. The
+    /// `[previous exception]` stacks of a Monolog entry are printed after the
+    /// exception they caused and come before it, the last one first.
+    PreviousFirst,
     /// As printed, but an exception group's own stack comes after those of its
     /// sub-exceptions: the group is raised where the failures were collected,
     /// often inside `asyncio.TaskGroup` (Python). The `Current thread` of a
@@ -96,7 +100,7 @@ const FORMATS: &[Format] = &[
         location: Location::CallSite,
         extract: extract_php,
         separator: Some(&PHP_SEP),
-        stack_order: StackOrder::AsPrinted,
+        stack_order: StackOrder::PreviousFirst,
         languages: &[Language::Php],
         qualified_names_absolute: true,
     },
@@ -182,27 +186,65 @@ re!(
     r#"^\s*(?:Traceback \(most recent call first\):|File "[^"]+", line [\d?]+ in )"#
 );
 re!(PY_THREAD, r"^\s*(?P<name>Current thread|Thread) 0x");
+// An absolute path may hold spaces and parentheses, and ends in
+// `(12) : eval()'d code` for evaluated code; `(line): ` closes it.
 re!(
     PHP_FRAME,
-    r"^\s*#\d+\s+(?P<file>[^\s(]+)\((?P<line>\d+)\): (?P<func>[^(]+)\("
-);
-re!(
-    PHP_INTERNAL,
-    r"^\s*#\d+\s+\[internal function\]: (?P<func>[^(]+)\("
+    r"^\s*#\d+\s+(?:\[internal function\]|(?P<file>[^\s(]+|(?:phar://)?(?:/|[A-Za-z]:[/\\]).*?)\((?P<line>\d+)\)): (?P<call>.+)"
 );
 re!(PHP_MAIN, r"^\s*#\d+\s+\{main\}\s*$");
-// `.* in ` is greedy so a message that itself contains " in " does not
-// truncate the path; the last " in " is the one PHP appends.
+re!(PHP_EVAL, r"^(?P<file>.+?)\((?P<line>\d+)\) : ");
+// Where an exception was thrown or an error raised. `.* in ` is greedy so a
+// message that itself contains " in " does not truncate the path; the last one
+// is PHP's. Only an absolute path may hold spaces, so `php_site` tries both.
 re!(
-    PHP_FATAL,
-    r"^\s*(?:PHP )?(?:Fatal error|Warning|Notice|Deprecated|Parse error|Uncaught [A-Za-z\\_]+|Next [A-Za-z\\_]+).* in (?P<file>(?:[A-Za-z]:)?[^\s:(]+)(?::(?P<line1>\d+)| on line (?P<line2>\d+))"
+    PHP_SITE,
+    r"^.* in (?P<file>(?:phar://)?(?:/|\\\\|[A-Za-z]:[/\\]).*?)(?::(?P<line>\d+)| on line (?P<on_line>\d+))"
 );
-re!(PHP_SEP, r"^\s*Next [A-Za-z\\_]+");
+re!(
+    PHP_SITE_RELATIVE,
+    r"^.* in (?P<file>[^\s:(]+)(?::(?P<line>\d+)| on line (?P<on_line>\d+))"
+);
+re!(PHP_SITE_AT_END, r" in \S.*(?::\d+| on line \d+)\s*$");
+// Monolog closes the exception right after the line: ` at a.php:12)`.
+re!(
+    MONOLOG_SITE,
+    r#"^.* at (?P<file>(?:phar://)?(?:/|\\\\|[A-Za-z]:[/\\]).*?):(?P<line>\d+)\)(?:"[,}]|\s*$)"#
+);
+// First line of an error as PHP prints it.
+re!(
+    PHP_PLAIN_ERROR,
+    r"^\s*(?:PHP )?(?:Fatal error|Warning|Notice|Deprecated|Parse error|Uncaught [A-Za-z\\_]+|Next [A-Za-z\\_]+)"
+);
+// The same in a log, which puts a timestamp, `PHP message: ` or Apache's fields
+// ahead of `PHP Fatal error:`.
+re!(
+    PHP_ERROR,
+    r"^(?:.*\bPHP |\s*)(?:Fatal error|Warning|Notice|Deprecated|Parse error|Uncaught [A-Za-z\\_]+|Next [A-Za-z\\_]+)"
+);
+re!(MONOLOG_EXCEPTION, r"\[object\] \([^(]+\(code: ");
+re!(
+    PHP_SEP,
+    r"^\[\d+-[\w-]+[ T]\d+:\d+:[^\]]+\] |^(?:.*\bPHP |\s*)(?:Fatal error|Warning|Notice|Deprecated|Parse error|Uncaught [A-Za-z\\_]+|Next [A-Za-z\\_]+)|^\s*\[previous exception\] |\[object\] \([^(]+\(code: "
+);
+re!(PHP_TRACE, r"^\s*(?:Stack trace:|\[stacktrace\])\s*$");
+// Apache and Monolog's default format write a line break as `\n`. Splitting
+// only ahead of a known line, or of the quote that ends Monolog's string, keeps
+// a path such as `C:\new\a.php` whole.
+re!(
+    PHP_BREAK,
+    r#"(?:\\n)+\s*(?P<next>Stack trace:|\[stacktrace\]|\[previous exception\] |#\d+ |Next [A-Za-z\\_]+|thrown in |"[,}])"#
+);
 // Xdebug `Call Stack:` table: `N  time  memory  func()  file:line`, or the
 // compact `N. func() file:line` form.
 re!(
     XDEBUG_FRAME,
     r"^\s*(?:[\d.]+\s+\d+\s+)?\d+[.)]?\s+(?P<func>[^\s(]+)\((?:[^()]|\([^()]*\))*\)\s+(?P<file>(?:[A-Za-z]:)?[^\s:]+):(?P<line>\d+)\s*$"
+);
+// The same line with an absolute path, which may hold spaces.
+re!(
+    XDEBUG_ABSOLUTE,
+    r"^\s*(?:[\d.]+\s+\d+\s+)?\d+[.)]?\s+(?P<call>\S.*\))\s+(?P<file>(?:phar://)?(?:/|[A-Za-z]:[/\\]).*):(?P<line>\d+)\s*$"
 );
 re!(
     RUST_FRAME,
@@ -286,38 +328,147 @@ fn extract_python(lines: &[&str]) -> Vec<RawFrame> {
     frames
 }
 
+/// The function printed ahead of its arguments. A closure's name holds
+/// parentheses of its own from PHP 8.4 on: `{closure:App\Foo::bar():12}`.
+fn php_callee(call: &str) -> Option<String> {
+    let mut depth = 0usize;
+    let end = call.find(|c: char| {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0 && (c == '(' || c.is_whitespace())
+    });
+    // A closure's path may hold a lone brace, which leaves no end.
+    let name = &call[..end.or_else(|| call.find('('))?];
+    if !call[name.len()..].starts_with('(') {
+        return None;
+    }
+    (!name.is_empty()).then(|| php_unescape(name))
+}
+
+/// A field of an escaped log line as PHP had it: Apache and Monolog write each
+/// backslash twice, and Apache a quote as `\"` and a byte outside ASCII as
+/// `\xc3`. Text with any other backslash, such as `C:\srv\a.php`, is not escaped.
+fn php_unescape(text: &str) -> String {
+    let unescaped = || {
+        let mut out = Vec::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find('\\') {
+            out.extend_from_slice(&rest.as_bytes()[..at]);
+            let (byte, len) = match rest.as_bytes().get(at + 1)? {
+                b'x' => (u8::from_str_radix(rest.get(at + 2..at + 4)?, 16).ok()?, 4),
+                c @ (b'\\' | b'"') => (*c, 2),
+                _ => return None,
+            };
+            out.push(byte);
+            rest = &rest[at + len..];
+        }
+        out.extend_from_slice(rest.as_bytes());
+        String::from_utf8(out).ok()
+    };
+    unescaped().unwrap_or_else(|| text.to_string())
+}
+
+/// Code run by `eval()` has no file of its own, so its frames point at the
+/// `eval()` call: `a.php(12) : eval()'d code` line 3 is `a.php` line 12.
+fn php_location(file: &str, line: Option<u32>) -> (Option<String>, Option<u32>) {
+    match PHP_EVAL.captures(file) {
+        Some(caps) => (Some(php_unescape(&caps["file"])), cap_u32(&caps, "line")),
+        None => (Some(php_unescape(file)), line),
+    }
+}
+
+/// Where the message of a PHP error ends in ` in file:line`. A message can name
+/// a path and a line too, so the form that ends later is PHP's. When both end at
+/// the same line number, the absolute path holds an ` in ` of its own.
+fn php_site(l: &str) -> Option<regex::Captures<'_>> {
+    let end = |caps: &regex::Captures<'_>| caps.get(0).map(|m| m.end());
+    [&PHP_SITE, &PHP_SITE_RELATIVE]
+        .into_iter()
+        .filter_map(|form| form.captures(l))
+        .reduce(|a, b| if end(&b) > end(&a) { b } else { a })
+}
+
+/// Whether `lines` go on with the trace of the exception the line before names:
+/// a header, `Stack trace:` or `[stacktrace]`, and a PHP frame. Other runtimes
+/// print the same header.
+fn php_trace_header<'a>(lines: &[&'a str]) -> Option<&'a str> {
+    let (header, frame) = (lines.first()?, lines.get(1)?);
+    (PHP_TRACE.is_match(header) && (PHP_FRAME.is_match(frame) || PHP_MAIN.is_match(frame)))
+        .then(|| header.trim())
+}
+
+/// `lines`, with a log entry that has its line breaks written as `\n` split.
+fn php_log_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(lines.len());
+    for l in lines {
+        let logged = MONOLOG_EXCEPTION.is_match(l);
+        let mut breaks = Vec::new();
+        if logged || PHP_ERROR.is_match(l) {
+            breaks = PHP_BREAK
+                .captures_iter(l)
+                .map(|caps| (caps.get(0), caps.name("next")))
+                .filter_map(|(all, next)| Some((all?.start(), next?.start())))
+                .filter(|&(_, next)| logged || !l[next..].starts_with('"'))
+                .collect();
+        }
+        // An error whose message quotes such an entry ends in its own site.
+        if (!logged || PHP_PLAIN_ERROR.is_match(l))
+            && breaks.last().is_some_and(|&(_, next)| {
+                !l[next..].starts_with("thrown in ") && PHP_SITE_AT_END.is_match(&l[next..])
+            })
+        {
+            breaks.clear();
+        }
+        let mut start = 0;
+        for (end, next) in breaks {
+            out.push(&l[start..end]);
+            start = next;
+        }
+        out.push(&l[start..]);
+    }
+    out
+}
+
 fn extract_php(lines: &[&str]) -> Vec<RawFrame> {
     let mut out = Vec::new();
-    for l in lines {
-        if let Some(caps) = PHP_FRAME.captures(l) {
-            out.push(RawFrame {
-                raw: l.trim_end().to_string(),
-                function: cap_str(&caps, "func").map(|f| f.trim().to_string()),
-                file: cap_str(&caps, "file"),
-                line: cap_u32(&caps, "line"),
-            });
-        } else if let Some(caps) = PHP_INTERNAL.captures(l) {
-            out.push(RawFrame {
-                raw: l.trim_end().to_string(),
-                function: cap_str(&caps, "func").map(|f| f.trim().to_string()),
-                file: None,
-                line: None,
-            });
-        } else if PHP_MAIN.is_match(l) {
-            out.push(RawFrame {
-                raw: l.trim_end().to_string(),
-                function: Some("{main}".to_string()),
-                file: None,
-                line: None,
-            });
-        } else if let Some(caps) = PHP_FATAL.captures(l) {
-            out.push(RawFrame {
-                raw: l.trim_end().to_string(),
-                function: None,
-                file: cap_str(&caps, "file"),
-                line: cap_u32(&caps, "line1").or_else(|| cap_u32(&caps, "line2")),
-            });
-        }
+    for (i, l) in lines.iter().enumerate() {
+        let (function, (file, line)) = if PHP_MAIN.is_match(l) {
+            (Some("{main}".to_string()), (None, None))
+        } else if let Some(caps) = PHP_FRAME.captures(l) {
+            let Some(function) = caps.name("call").and_then(|c| php_callee(c.as_str())) else {
+                continue;
+            };
+            let location = match caps.name("file") {
+                Some(file) => php_location(file.as_str(), cap_u32(&caps, "line")),
+                None => (None, None),
+            };
+            (Some(function), location)
+        } else {
+            // A message may hold line breaks, so the site can be on its last
+            // line, right ahead of the trace.
+            let header = php_trace_header(&lines[i + 1..]);
+            let logged = MONOLOG_EXCEPTION.is_match(l);
+            let plain = PHP_PLAIN_ERROR.is_match(l);
+            let monolog = header == Some("[stacktrace]") || logged && !plain;
+            let php = plain || !monolog && (header.is_some() || PHP_ERROR.is_match(l));
+            let caps = (monolog.then(|| MONOLOG_SITE.captures(l)).flatten())
+                .or_else(|| php.then(|| php_site(l)).flatten())
+                .or_else(|| logged.then(|| MONOLOG_SITE.captures(l)).flatten());
+            let Some(caps) = caps else {
+                continue;
+            };
+            let line = cap_u32(&caps, "line").or_else(|| cap_u32(&caps, "on_line"));
+            (None, php_location(&caps["file"], line))
+        };
+        out.push(RawFrame {
+            raw: l.trim_end().to_string(),
+            function,
+            file,
+            line,
+        });
     }
     out
 }
@@ -328,12 +479,19 @@ fn extract_xdebug(lines: &[&str]) -> Vec<RawFrame> {
         .iter()
         .rev()
         .filter_map(|l| {
-            let caps = XDEBUG_FRAME.captures(l)?;
+            let (function, caps) = match XDEBUG_FRAME.captures(l) {
+                Some(caps) => (cap_str(&caps, "func")?, caps),
+                None => {
+                    let caps = XDEBUG_ABSOLUTE.captures(l)?;
+                    (php_callee(&caps["call"])?, caps)
+                }
+            };
+            let (file, line) = php_location(&caps["file"], cap_u32(&caps, "line"));
             Some(RawFrame {
                 raw: l.trim_end().to_string(),
-                function: cap_str(&caps, "func"),
-                file: cap_str(&caps, "file"),
-                line: cap_u32(&caps, "line"),
+                function: Some(function),
+                file,
+                line,
             })
         })
         .collect()
@@ -543,9 +701,18 @@ fn local_scope(after: &str) -> Option<usize> {
     rest.starts_with("::").then(|| after.len() - rest.len())
 }
 
+/// `(*List[go.shape.int])` as Go's own tracebacks print it: `(*List[...])`.
+fn elide_go_types(receiver: &str) -> String {
+    match (receiver.find('['), receiver.rfind(']')) {
+        (Some(from), Some(to)) => format!("{}[...]{}", &receiver[..from], &receiver[to + 1..]),
+        _ => receiver.to_string(),
+    }
+}
+
 /// A gdb or sanitizer frame after its `#N 0x… in ` head. The function is named
 /// as its definition: no return type, parameters, template arguments, ABI tag
-/// or `(anonymous namespace)::`. `None` when the line has no function, or
+/// or `(anonymous namespace)::`. A Go name is kept as Go's tracebacks print it,
+/// with type arguments as `[...]`. `None` when the line has no function, or
 /// neither a `file:line` nor, after an address, a `(module+0x…)`.
 fn cpp_frame(sig: &str, has_addr: bool) -> Option<(String, Option<(String, u32)>)> {
     let b = sig.as_bytes();
@@ -557,6 +724,7 @@ fn cpp_frame(sig: &str, has_addr: bool) -> Option<(String, Option<(String, u32)>
     let mut params_seen = false;
     let mut open: Vec<u8> = Vec::new();
     let mut parens = 0usize;
+    let mut brackets = 0usize;
     let mut group = 0;
     let mut i = 0;
     let mut location = None;
@@ -567,8 +735,9 @@ fn cpp_frame(sig: &str, has_addr: bool) -> Option<(String, Option<(String, u32)>
             b'(' => b')',
             b'[' => b']',
             b'{' => b'}',
-            // Inside parentheses `<` may be text, as in gdb's `<optimized out>`.
-            b'<' if parens == 0 => b'>',
+            // Inside parentheses `<` may be text, as in gdb's `<optimized out>`,
+            // and inside brackets half of Go's `chan<- int` or `<-chan int`.
+            b'<' if parens == 0 && brackets == 0 => b'>',
             _ => 0,
         };
         if close != 0 {
@@ -577,9 +746,11 @@ fn cpp_frame(sig: &str, has_addr: bool) -> Option<(String, Option<(String, u32)>
             }
             open.push(close);
             parens += usize::from(c == b'(');
+            brackets += usize::from(c == b'[');
         } else if open.last() == Some(&c) {
             open.pop();
             parens -= usize::from(c == b')');
+            brackets -= usize::from(c == b']');
             if open.is_empty() {
                 let text = &sig[group..end];
                 let scope = local_scope(&sig[end..]);
@@ -594,9 +765,21 @@ fn cpp_frame(sig: &str, has_addr: bool) -> Option<(String, Option<(String, u32)>
                         }
                     }
                     b')' if name == "decltype" => {}
+                    // Go: the receiver of `main.(*T).Method`.
+                    b')' if name.ends_with('.') => {
+                        name.push_str(&elide_go_types(text));
+                    }
                     b')' => params_seen = true,
                     b'>' if !at_scope => {}
                     b']' if params_seen || text.starts_with("[abi:") => {}
+                    // Go: `main.Map[go.shape.int]`. Kept: `operator[]`, the crate
+                    // hash of Rust's `core[8b…]::f`, Objective-C's `-[A b]`.
+                    b']' if text != "[]"
+                        && name.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                        && !sig[end..].starts_with("::") =>
+                    {
+                        name.push_str("[...]");
+                    }
                     _ => name.push_str(text),
                 }
             }
@@ -710,7 +893,11 @@ struct Parsed {
 }
 
 fn parse_with(f: &Format, lines: &[&str]) -> Parsed {
-    let chunks = split_stacks(lines, f.separator);
+    let chunks = if f.stack_order == StackOrder::PreviousFirst {
+        split_stacks(&php_log_lines(lines), f.separator)
+    } else {
+        split_stacks(lines, f.separator)
+    };
     let stacks: Vec<(Option<&str>, usize, Vec<RawFrame>)> = chunks
         .iter()
         .map(|chunk| {
@@ -719,10 +906,31 @@ fn parse_with(f: &Format, lines: &[&str]) -> Parsed {
         })
         // A frameless Python chunk, a group's `+---- 2 ----` rule or a chain
         // message, still tells which groups are complete.
-        .filter(|(_, _, frames)| !frames.is_empty() || f.stack_order == StackOrder::GroupsLast)
+        .filter(|(_, _, frames)| {
+            !frames.is_empty()
+                || matches!(
+                    f.stack_order,
+                    StackOrder::GroupsLast | StackOrder::PreviousFirst
+                )
+        })
         .collect();
     let (ordered, root_cause_first): (Vec<Vec<RawFrame>>, bool) = match f.stack_order {
         StackOrder::AsPrinted => (stacks.into_iter().map(|(_, _, s)| s).collect(), false),
+        StackOrder::PreviousFirst => {
+            let mut done: Vec<Vec<RawFrame>> = Vec::new();
+            // Where in `done` the current log entry begins.
+            let mut entry = 0;
+            for (header, _, frames) in stacks {
+                if !header.is_some_and(|h| h.trim_start().starts_with("[previous exception]")) {
+                    done[entry..].reverse();
+                    entry = done.len();
+                }
+                done.push(frames);
+            }
+            done[entry..].reverse();
+            done.retain(|frames| !frames.is_empty());
+            (done, false)
+        }
         StackOrder::GroupsLast => {
             let mut done: Vec<Vec<RawFrame>> = Vec::new();
             // Groups whose sub-exceptions are still being read, innermost last.
@@ -806,6 +1014,15 @@ fn parse_with(f: &Format, lines: &[&str]) -> Parsed {
     }
 }
 
+/// Whether all that was read is PHP errors inside other text, such as a log
+/// line that the message of a Node error quotes.
+fn quotes_php_errors(stacks: &[Vec<RawFrame>]) -> bool {
+    stacks
+        .iter()
+        .flatten()
+        .all(|f| f.function.is_none() && !PHP_PLAIN_ERROR.is_match(&f.raw))
+}
+
 /// Detect the format with the most recognized frames. `None` when no line
 /// parsed.
 pub fn parse_trace(trace: &str) -> Option<ParsedTrace> {
@@ -817,7 +1034,9 @@ pub fn parse_trace(trace: &str) -> Option<ParsedTrace> {
         if count == 0 {
             continue;
         }
-        if best.as_ref().is_none_or(|(_, _, n)| count > *n) {
+        if best.as_ref().is_none_or(|(b, p, n)| {
+            count > *n || count == *n && b.name == "php" && quotes_php_errors(&p.stacks)
+        }) {
             best = Some((f, parsed, count));
         }
     }
@@ -850,10 +1069,21 @@ fn is_rust_shim(seg: &str) -> bool {
 /// `crate::mod::func` → `[crate, mod, func]`, `Ns\Class->method` →
 /// `[Ns, Class, method]`, `main.(*T).m` → `[main, T, m]`. Rust closure
 /// segments are dropped, a leading `<T as Trait>` group is stripped, and a
-/// trailing generic list is cut. Empty when the name is a placeholder
-/// (`<module>`, `{main}`, `??`, `Object.<anonymous>`) or a Java lambda.
+/// trailing generic list is cut. A PHP 8.4 closure gives the function that
+/// declares it: `{closure:Ns\Class::method():12}` → `[Ns, Class, method]`.
+/// Empty when the name is a placeholder (`<module>`, `{main}`, `??`,
+/// `Object.<anonymous>`) or a Java lambda.
 pub fn name_segments(function: &str) -> Vec<String> {
     let f = function.trim().trim_end_matches("()");
+    if let Some((_, closure)) = f.split_once("{closure:") {
+        // `scope:line}`; the scope is a function, an outer closure or a file.
+        let scope = closure.rsplit_once(':').map_or("", |(scope, _)| scope);
+        return if scope.ends_with("()") || scope.starts_with("{closure:") {
+            name_segments(scope)
+        } else {
+            Vec::new()
+        };
+    }
     let f = strip_generic_prefix(f);
     // Go's elided type arguments: `main.(*List[...]).Push`.
     let normalized = f
@@ -1421,7 +1651,7 @@ fn empty_report(note: String) -> FromTraceReport {
 pub fn from_trace(db: &Database, root: &Path, req: &FromTraceRequest) -> Result<FromTraceReport> {
     let Some(parsed) = parse_trace(&req.trace) else {
         return Ok(empty_report(
-            "no stack frames recognized; supported formats: python (traceback, faulthandler), php (fatal, stack trace, Xdebug), rust, java, go, node, gdb/asan/ubsan"
+            "no stack frames recognized; supported formats: python (traceback, faulthandler), php (fatal, stack trace, Monolog/Laravel log, Xdebug), rust, java, go, node, gdb/asan/ubsan"
                 .to_string(),
         ));
     };
@@ -1627,6 +1857,281 @@ Stack trace:
             brief(&frames[3].1),
             (None, Some("/srv/app/src/Repo.php"), Some(10))
         );
+    }
+
+    /// `stack function file:line` per frame, `-` for what a frame lacks.
+    fn php_rows(trace: &str) -> Vec<String> {
+        let (fmt, frames) = frames_of(trace);
+        assert!(fmt.starts_with("php"), "{fmt}");
+        frames
+            .iter()
+            .map(|(stack, f)| {
+                let line = f.line.map_or("-".to_string(), |l| l.to_string());
+                let function = f.function.as_deref().unwrap_or("-");
+                format!(
+                    "{stack} {function} {}:{line}",
+                    f.file.as_deref().unwrap_or("-")
+                )
+            })
+            .collect()
+    }
+
+    /// Shortened from real PHP 8.3 output; the messages span two lines.
+    #[test]
+    fn php_exceptions_are_found_in_every_log_format() {
+        let cause = [
+            "0 - /srv/app/Repo.php:8",
+            "0 App\\Repo->find /srv/app/Repo.php:43",
+            "0 {main} -:-",
+            "1 - /srv/app/Repo.php:45",
+            "1 App\\Repo->wrapped /srv/run.php:7",
+            "1 {main} -:-",
+        ];
+        let printed = "RuntimeException: no such table: users\nwhere id = 1 in /srv/app/Repo.php:8\nStack trace:\n#0 /srv/app/Repo.php(43): App\\Repo->find(1)\n#1 {main}\n\nNext LogicException: load\nfailed in /srv/app/Repo.php:45\nStack trace:\n#0 /srv/run.php(7): App\\Repo->wrapped()\n#1 {main}";
+        let fatal = format!(
+            "PHP Fatal error:  Uncaught {printed}\n  thrown in /srv/app/Repo.php on line 45"
+        );
+        let apache = fatal.replace('\\', "\\\\").replace('\n', "\\n");
+        let laravel = "[2026-12-27 03:55:03] local.ERROR: load in step:4 {\"exception\":\"[object] (LogicException(code: 5): load\nfailed at /srv/app/Repo.php:45)\n[stacktrace]\n#0 /srv/run.php(7): App\\\\Repo->wrapped()\n#1 {main}\n\n[previous exception] [object] (RuntimeException(code: 0): no such table: users\nwhere id = 1 at /srv/app/Repo.php:8)\n[stacktrace]\n#0 /srv/app/Repo.php(43): App\\\\Repo->find(1)\n#1 {main}\n\"} \n";
+        for trace in [
+            printed.to_string(),
+            fatal.clone(),
+            format!("[27-Dec-2026 03:55:03 UTC] {fatal}"),
+            format!("[27-Dec-2026 03:55:03 UTC] {printed}"),
+            format!("[Sun Dec 27 03:58:26.32 2026] [php:notice] [pid 1] {apache}"),
+            laravel.to_string(),
+        ] {
+            assert_eq!(php_rows(&trace), cause, "{trace}");
+        }
+        // An escaped line break ends the frame's own text.
+        let raw = &frames_of(&apache).1[0].1.raw;
+        assert!(raw.ends_with("Repo.php:8"), "{raw}");
+
+        // Monolog without traces puts the entry on one line.
+        let line = "[2026-12-27T03:55:03+00:00] local.ERROR: load in step:4 {\"exception\":\"[object] (LogicException(code: 5): load failed at /srv/app/Repo.php:45)\\n[previous exception] [object] (RuntimeException(code: 0): users in /tmp/x:80 at /srv/app/Repo.php:8)\"} []";
+        assert_eq!(php_rows(line), [cause[0], cause[3]]);
+
+        // Entries stay in the log's order, each with its own causes. The second
+        // has no location, and still keeps its cause apart from the first.
+        let stdin = line.replace("/srv/app/Repo.php:45)", "Standard input code:2)");
+        assert_eq!(
+            php_rows(&format!("{line}\n{stdin}\n{line}")),
+            [
+                "0 - /srv/app/Repo.php:8",
+                "1 - /srv/app/Repo.php:45",
+                "2 - /srv/app/Repo.php:8",
+                "3 - /srv/app/Repo.php:8",
+                "4 - /srv/app/Repo.php:45",
+            ]
+        );
+        assert_eq!(
+            php_rows(
+                "PHP Warning:  a in C:\\new\\#1 (x)\\a.php on line 9\nPHP Notice:  b in lib/b.php on line 2\n[27-Dec-2026 03:55:03 UTC] E: c in /c.php:3\nStack trace:\n#0 {main}\nWarning: d in phar:///a b.phar/d.php on line 4\n[object] (E(code: 0): e at phar:///a b.phar/e.php:5)\n[object] (E(code: 0): f at C:/a b/f.php:6)\n"
+            ),
+            [
+                "0 - C:\\new\\#1 (x)\\a.php:9",
+                "1 - lib/b.php:2",
+                "2 - /c.php:3",
+                "2 {main} -:-",
+                "3 - phar:///a b.phar/d.php:4",
+                "4 - phar:///a b.phar/e.php:5",
+                "5 - C:/a b/f.php:6",
+            ]
+        );
+    }
+
+    #[test]
+    fn php_escaped_log_entries_are_read_whole() {
+        // Monolog's default format on one line, from a Windows server.
+        let entry = r#"[object] (LogicException(code: 5): load at C:\\srv\\new\\Repo.php:45)\n[stacktrace]\n#0 C:\\srv\\run.php(7): App\\Repo->wrapped()\n#1 C:\\srv\\e.php(12) : eval()'d code(1): f()\n#2 {main}\n\n[previous exception] [object] (RuntimeException(code: 0): say \"hi\" at \\\\host\\share\\Repo.php:8)\n[stacktrace]\n#0 {main}\n"#;
+        let rows = [
+            r"0 - \\host\share\Repo.php:8",
+            "0 {main} -:-",
+            r"1 - C:\srv\new\Repo.php:45",
+            r"1 App\Repo->wrapped C:\srv\run.php:7",
+            r"1 f C:\srv\e.php:12",
+            "1 {main} -:-",
+        ];
+        let line =
+            format!(r#"[2026-12-27 03:55:03] local.ERROR: load {{"exception":"{entry}"}} []"#);
+        assert_eq!(php_rows(&line), rows);
+        assert_eq!(php_rows(&format!("{line} in /srv/log.php:3")), rows);
+        // Laravel keeps the line breaks and still writes each backslash twice.
+        let broken = |text: &str| {
+            text.replace(r"\\", "\0")
+                .replace(r"\n", "\n")
+                .replace('\0', r"\\")
+        };
+        assert_eq!(php_rows(&broken(&line)), rows);
+        // Entries cut out of a log have no timestamp to tell them apart.
+        let stacks: Vec<u32> = frames_of(&broken(&format!("{entry}{entry}")))
+            .1
+            .iter()
+            .map(|(stack, _)| *stack)
+            .collect();
+        assert_eq!(stacks, [0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 3]);
+        // Apache escapes quotes and bytes outside ASCII too.
+        assert_eq!(
+            php_rows(
+                r#"[Sun Dec 27 03:58:26.32 2026] [php:error] [pid 1] PHP Fatal error:  Uncaught E: x in /srv/caf\xc3\xa9/say \"hi\".php:3\nStack trace:\n#0 /srv/caf\xc3\xa9/a.php(4): App\\\xc3\x89t\xc3\xa9->go()\n#1 {main}\n  thrown in /srv/caf\xc3\xa9/say \"hi\".php on line 3, referer: http://h/"#
+            ),
+            [
+                r#"0 - /srv/café/say "hi".php:3"#,
+                r"0 App\Été->go /srv/café/a.php:4",
+                "0 {main} -:-",
+            ]
+        );
+        // An exception handler prints no `thrown in`.
+        assert_eq!(
+            php_rows(r"PHP message: PHP Warning:  E: x in /a.php:3\nStack trace:\n#0 {main}"),
+            ["0 - /a.php:3", "0 {main} -:-"]
+        );
+        // Not escaped: a backslash that starts no escape, or bytes that are no text.
+        for file in [
+            r"\\host\share\a.php",
+            r"C:\xampp\a.php",
+            r"C:\srv\a.php",
+            r"/a\xff.php",
+        ] {
+            assert_eq!(
+                php_rows(&format!("#0 {file}(3): f()")),
+                [format!("0 f {file}:3")]
+            );
+        }
+    }
+
+    /// The later of two sites in a line is PHP's, whichever form it has.
+    #[test]
+    fn php_sites_are_found_after_messages_that_look_like_one() {
+        for (line, site) in [
+            ("failed in /tmp/x:80 in lib/b.php on line 2", "lib/b.php:2"),
+            (
+                "failed in lib/q.php:7 in /srv/b.php on line 2",
+                "/srv/b.php:2",
+            ),
+            (
+                r"failed in /tmp/x in \\host\share\b.php:2",
+                r"\\host\share\b.php:2",
+            ),
+            ("x in /a.php:3 (called at /b.php:9)", "/a.php:3"),
+            (
+                "cannot show [object] (foo) in lib/b.php on line 2",
+                "lib/b.php:2",
+            ),
+            (
+                "got [object] (E(code: 0): m at /a.php:3)\", in lib/b.php on line 2",
+                "lib/b.php:2",
+            ),
+            (
+                r"log x in /a.php:3\nStack trace:\n#0 {main} in lib/b.php on line 2",
+                "lib/b.php:2",
+            ),
+            (
+                r#"log {"t":"[object] (E(code: 0): m at /a.php:3)\n#0 {main}\n"} in lib/b.php on line 2"#,
+                "lib/b.php:2",
+            ),
+            (r#"bad \n", in lib/b.php on line 2, retry"#, "lib/b.php:2"),
+            // Only an absolute path holds spaces.
+            (
+                "failed in /tmp/x:80 in /srv/My App/b.php on line 2",
+                "/srv/My App/b.php:2",
+            ),
+            (
+                "failed in /tmp in /srv/look in here/b.php on line 2",
+                "/srv/look in here/b.php:2",
+            ),
+        ] {
+            assert_eq!(
+                php_rows(&format!("PHP Warning:  {line}")),
+                [format!("0 - {site}")],
+                "{line}"
+            );
+        }
+        let call = "1. log('(see) /tmp/x') src/b.php:3";
+        assert_eq!(php_rows(call), ["0 log src/b.php:3"]);
+        // A Monolog message can start like an error.
+        let steps = "Next steps {\"exception\":\"[object] (E(code: 0): m at /srv/a.php:3)\"}";
+        assert_eq!(php_rows(steps), ["0 - /srv/a.php:3"]);
+        let last = "Warning: b in /srv/b.php on line 2 at /srv/a.php:3)\n[stacktrace]\n#0 {main}";
+        assert_eq!(php_rows(last), ["0 - /srv/a.php:3", "0 {main} -:-"]);
+        let plain = "Warning: b in /srv/b.php on line 2\n[stacktrace]\n#0 {main}";
+        assert_eq!(php_rows(plain), ["0 - /srv/b.php:2", "0 {main} -:-"]);
+        let message = format!("local.ERROR: PHP Warning:  x in step:4 {steps}");
+        assert_eq!(php_rows(&message), ["0 - /srv/a.php:3"]);
+        let stdin =
+            "[object] (E(code: 0): x in step:4 at Standard input code:2)\n[stacktrace]\n#0 {main}";
+        assert_eq!(php_rows(stdin), ["0 {main} -:-"]);
+        let log = "[27-Dec-2026 03:55:03 UTC] PHP Warning:  b in /srv/b.php on line 2";
+        assert_eq!(php_rows(log), ["0 - /srv/b.php:2"]);
+    }
+
+    #[test]
+    fn traces_that_quote_php_keep_their_own_format() {
+        let node = "\n    at handler (/app/server.js:12:5)";
+        for (trace, format) in [
+            (
+                format!("Error: boom in /app/server.js:12\nStack trace:{node}"),
+                "node",
+            ),
+            (
+                format!("Error: boom at /app/server.js:12)\n[stacktrace]{node}"),
+                "node",
+            ),
+            (
+                format!("Error: PHP Warning:  x in /srv/a.php:3{node}"),
+                "node",
+            ),
+            (
+                "Error in /srv/app.c:12\nStack trace:\n#0 0x5581 in main /srv/app.c:12:3".into(),
+                "gdb-asan",
+            ),
+            (format!("  File \"/app/a.py\", line 3{node}"), "python"),
+            // An error on a line of its own still counts, and so does a frame.
+            (format!("#0 /srv/a.php(3): f(){node}"), "php"),
+            (format!("PHP Warning:  x in /srv/a.php:3{node}"), "php"),
+            (
+                format!("Error: PHP Warning:  x in /srv/a.php:3\n#0 {{main}}{node}"),
+                "php",
+            ),
+        ] {
+            assert_eq!(frames_of(&trace).0, format, "{trace}");
+        }
+        assert!(parse_trace("Stopped in /app/a.c:3\nStack trace:\n  main + 0x12\n").is_none());
+    }
+
+    #[test]
+    fn php_paths_closures_and_evaluated_code_are_read_whole() {
+        // PHP 8.4 names a closure after the function or file that declares it.
+        let trace = "Error: x in /srv/Work in Progress (2)/a.php(9) : eval()'d code:1\nStack trace:\n#0 /srv/My App (v2)/Repo.php(32) : eval()'d code(1): App\\Repo->find(3)\n#1 /srv/My App (v2)/Repo.php(13): App\\Repo->{closure:App\\Repo::each():25}(1)\n#2 [internal function]: {closure:{closure:/srv/My App (v2)/run.php:5}:6}()\n#3 C:\\My App (v2)\\run.php(8): {closure:/srv/a{b/run.php:5}()\n#4 phar:///srv/a b.phar/c.php(4): foo('x(3): y')\n#5 {main}\nsee note (12): find()\n#1 see note (12): find()\n#1 /srv/note(12): see find()\n";
+        assert_eq!(
+            php_rows(trace),
+            [
+                "0 - /srv/Work in Progress (2)/a.php:9",
+                "0 App\\Repo->find /srv/My App (v2)/Repo.php:32",
+                "0 App\\Repo->{closure:App\\Repo::each():25} /srv/My App (v2)/Repo.php:13",
+                "0 {closure:{closure:/srv/My App (v2)/run.php:5}:6} -:-",
+                "0 {closure:/srv/a{b/run.php:5} C:\\My App (v2)\\run.php:8",
+                "0 foo phar:///srv/a b.phar/c.php:4",
+                "0 {main} -:-",
+            ]
+        );
+        let xdebug = "Call Stack:\n    0.0001     495968   1. {main}() /srv/My App (v2)/run.php:0\n    0.0002     503232   2. eval('/srv/My App (v2)/Repo.php(32) : eval()'d code') /srv/My App (v2)/Repo.php:32\n    0.0002     503232   3. App\\Repo->find($id = 3) /srv/My App (v2)/Repo.php(32) : eval()'d code:1\n    0.0002     503336   4. App\\Repo->App\\{closure:/srv/My App (v2)/Repo.php:26-26}($id = 1) C:\\My App\\Repo.php:13\n    5. App\\Repo->each() phar:///srv/a b.phar/c.php:4\n    6 find (x) /srv/a.php:3\n";
+        assert_eq!(
+            php_rows(xdebug),
+            [
+                "0 App\\Repo->each phar:///srv/a b.phar/c.php:4",
+                "0 App\\Repo->App\\{closure:/srv/My App (v2)/Repo.php:26-26} C:\\My App\\Repo.php:13",
+                "0 App\\Repo->find /srv/My App (v2)/Repo.php:32",
+                "0 eval /srv/My App (v2)/Repo.php:32",
+                "0 {main} /srv/My App (v2)/run.php:0",
+            ]
+        );
+        let bar = "App\\Foo->{closure:App\\Foo::bar():12}";
+        assert_eq!(name_segments(bar), ["App", "Foo", "bar"]);
+        let nested = "{closure:{closure:App\\Foo::bar():12}:13}";
+        assert_eq!(name_segments(nested), ["App", "Foo", "bar"]);
+        assert!(name_segments("{closure:/srv/run.php:5}").is_empty());
+        assert!(name_segments("App\\{closure}").is_empty());
     }
 
     #[test]
@@ -2182,6 +2687,19 @@ SUMMARY: AddressSanitizer: heap-use-after-free /home/u/proj/src/parse.c:123:12 i
             ),
             (r#"0x1 in f (s="\\") at a.c:5"#, "f a.c:5"),
             ("0x1 in f (t=12:30, u=1) at a.c:5", "f a.c:5"),
+            // Templates and comparisons inside brackets.
+            (
+                "0x1 in f(int) [with T = P<A<int>, B[3]>; U = void (*)(A<T>)] /a.cpp:5",
+                "f /a.cpp:5",
+            ),
+            (
+                "0x1 in P<int [(1<2)], A<int [3]> >::go (this=0x0) at a.cpp:5",
+                "P::go a.cpp:5",
+            ),
+            (
+                "0x1 in <[A<T>; 3] as Iterator>::next /a.rs:5",
+                "<[A<T>; 3] as Iterator>::next /a.rs:5",
+            ),
             // No debug info: the module is no source file.
             (
                 "0x1 in A::f(int) const (/my app (v2)/a.so+0x1f) (BuildId: ab)",
@@ -2208,6 +2726,86 @@ SUMMARY: AddressSanitizer: heap-use-after-free /home/u/proj/src/parse.c:123:12 i
         ] {
             assert!(parse_trace(&format!("#4  {frame}")).is_none(), "{frame}");
         }
+    }
+
+    #[test]
+    fn gdb_names_go_methods_and_generics_as_go_tracebacks_do() {
+        // As gdb 15 prints them for a Go 1.27 binary. The dot in the package
+        // path `pkg.v3` is `%2e` there too.
+        for (frame, want) in [
+            (
+                r#"0x1 in main.(*T).Method (t=0xc000012080, a=3, s="x (y)", ~r0=0) at /srv/main.go:8"#,
+                "main.(*T).Method /srv/main.go:8",
+            ),
+            (
+                "main.(*T).Method (t=<optimized out>) at /srv/main.go:8",
+                "main.(*T).Method /srv/main.go:8",
+            ),
+            (
+                "0x1 in main.V.Val (v=..., a=3, ~r0=0) at /srv/main.go:13",
+                "main.V.Val /srv/main.go:13",
+            ),
+            (
+                "0x1 in main.(*T).Method.func1 () at /srv/main.go:9",
+                "main.(*T).Method.func1 /srv/main.go:9",
+            ),
+            (
+                "0x1 in main.(*T).Run-range1 (x=1) at /srv/main.go:12",
+                "main.(*T).Run-range1 /srv/main.go:12",
+            ),
+            (
+                "0x1 in example.com/my-app/pkg%2ev3.(*Pair[go.shape.string,go.shape.func(int) string]).Set (p=0x1, .dict=0x492460 <example.com/my-app/pkg%2ev3..dict.Pair[string,func(int) string]>, k=...) at /srv/p.go:19",
+                "example.com/my-app/pkg%2ev3.(*Pair[...]).Set /srv/p.go:19",
+            ),
+            (
+                "0x1 in main.Pair[go.shape.int,go.shape.map[string][]int].Get (p=...) at /srv/p.go:22",
+                "main.Pair[...].Get /srv/p.go:22",
+            ),
+            (
+                "0x1 in main.Map[go.shape.struct { main.a string; main.b string }] (k=...) at /srv/main.go:21",
+                "main.Map[...] /srv/main.go:21",
+            ),
+            // The arrow of a channel type is no bracket.
+            (
+                "0x1 in main.Box[go.shape.chan<- int].Get (b=...) at /srv/main.go:8",
+                "main.Box[...].Get /srv/main.go:8",
+            ),
+            (
+                "0x1 in main.Map[go.shape.<-chan int,go.shape.struct { main.a <-chan int }] (k=...) at /srv/main.go:21",
+                "main.Map[...] /srv/main.go:21",
+            ),
+            (
+                "0x1 in main.(*Box[go.shape.<-chan int]).Put (b=0x1) at /srv/main.go:9",
+                "main.(*Box[...]).Put /srv/main.go:9",
+            ),
+            // A sanitizer prints no arguments.
+            (
+                "0x1 in main.(*T).Method /srv/main.go:8",
+                "main.(*T).Method /srv/main.go:8",
+            ),
+            // Not Go: C++ operators and clones, a Rust crate hash, Objective-C.
+            (
+                "0x1 in A::operator[](int) const /a.cpp:5",
+                "A::operator[] /a.cpp:5",
+            ),
+            (
+                "0x1 in core[8b5fd0a1]::fmt::write (out=...) at a.rs:5",
+                "core[8b5fd0a1]::fmt::write a.rs:5",
+            ),
+            (
+                "0x1 in -[Cart total:] (self=0x1) at a.m:5",
+                "-[Cart total:] a.m:5",
+            ),
+            ("0x1 in f.part.0(int*) at a.cpp:5", "f.part.0 a.cpp:5"),
+        ] {
+            let got: Vec<String> = located(&format!("#1  {frame}"))
+                .into_iter()
+                .map(|(_, function, file, line)| format!("{function} {file}:{line}"))
+                .collect();
+            assert_eq!(got, [want], "{frame}");
+        }
+        assert_eq!(name_segments("main.(*T).Method"), ["main", "T", "Method"]);
+        assert_eq!(name_segments("main.Pair[...].Get"), ["main", "Pair", "Get"]);
     }
 
     #[test]
@@ -2819,6 +3417,16 @@ SUMMARY: AddressSanitizer: heap-use-after-free /home/u/proj/src/parse.c:123:12 i
             f.candidates,
             vec![format!("{MODEL}:1459"), format!("{SESSION_HANDLER}:170")]
         );
+
+        // A PHP 8.4 closure resolves to the method that declares it, not to the
+        // other `performUpdate`.
+        let r = run(
+            &db,
+            "#0 /var/www/src/Illuminate/Database/Eloquent/Model.php(1350): Illuminate\\Database\\Eloquent\\Model->{closure:Illuminate\\Database\\Eloquent\\Model::performUpdate():1470}()\n",
+        );
+        let f = &r.frames[0];
+        assert_eq!(f.status, TraceFrameStatus::Resolved, "{f:#?}");
+        assert_eq!(f.symbol.as_ref().unwrap().line_start, 1459);
 
         // The fatal line names the throw point: the spanning method.
         let r = run(

@@ -12,7 +12,7 @@ use codesage_protocol::{FeatureFileRef, FeatureFileRole};
 use codesage_storage::Database;
 
 fn codesage_repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("run tests with Cargo"))
         .parent()
         .unwrap()
         .parent()
