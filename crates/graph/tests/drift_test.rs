@@ -98,6 +98,60 @@ fn commits_touching_only_unindexed_paths_report_no_affected_files() {
 }
 
 #[test]
+fn a_changed_ignore_file_can_hide_unchanged_source() {
+    for ignore in ["src/.gitignore", "src/.ignore"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_hermetic_repo(root);
+        commit(root, &[("src/lib.rs", "pub fn keep() {}\n")], "base");
+        let db = index_at_head(root);
+        commit(root, &[(ignore, "lib.rs\n")], "ignore lib");
+
+        let report = check_drift(root, &db);
+        assert!(report.recommends_reindex(), "{ignore}: {report:?}");
+        assert!(report.indexed_files_behind_bounded);
+        let stats = codesage_graph::incremental_index(root, &db, &[], false).unwrap();
+        assert_eq!(stats.files_removed, 1);
+    }
+}
+
+#[test]
+fn a_parent_gitignore_change_flags_a_subdirectory_project() {
+    for ignore in [".gitignore", ".ignore"] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_hermetic_repo(repo);
+        commit(repo, &[("sub/src/lib.rs", "pub fn keep() {}\n")], "base");
+        let sub = repo.join("sub");
+        let db = index_at_head(&sub);
+        commit(repo, &[(ignore, "sub/src/lib.rs\n")], "ignore sub lib");
+
+        let report = check_drift(&sub, &db);
+        assert!(report.recommends_reindex(), "{ignore}: {report:?}");
+        assert!(report.indexed_files_behind_bounded);
+        let stats = codesage_graph::incremental_index(&sub, &db, &[], false).unwrap();
+        assert_eq!(stats.files_removed, 1);
+    }
+}
+
+#[test]
+fn committing_codesage_gitignore_does_not_flag_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init_hermetic_repo(root);
+    commit(root, &[("src/lib.rs", "pub fn keep() {}\n")], "base");
+    let db = index_at_head(root);
+    std::fs::write(root.join(".codesage/.gitignore"), "*\n!.gitignore\n").unwrap();
+    git(root, &["add", "-f", ".codesage/.gitignore"]);
+    git(root, &["commit", "-q", "-m", "commit codesage gitignore"]);
+
+    let report = check_drift(root, &db);
+    assert_eq!(report.indexed_files_behind, Some(0));
+    assert!(!report.indexed_files_behind_bounded);
+    assert!(!report.recommends_reindex(), "{report:?}");
+}
+
+#[test]
 fn a_commit_changing_an_indexed_file_names_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
