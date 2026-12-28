@@ -79,6 +79,10 @@ pub fn find_references_with_budget(
     req: &FindReferencesRequest,
     to_budget: Duration,
 ) -> Result<FindReferencesResults> {
+    // Repeated Python calls share module and symbol reads. Keep them and
+    // the reference rows on the same revision if another process indexes.
+    let _snapshot = db.read_snapshot()?;
+    let _python_memo = db.python_memo_scope();
     let (target, candidates) = resolve_symbols(
         db,
         &req.symbol_name,
@@ -183,6 +187,8 @@ pub fn find_references_with_budget(
             }
         }
     }
+    #[cfg(test)]
+    tests::before_handle_pass(db);
     let (to_resolution, resolved_targets) = attach_handles(
         db,
         &mut caches,
@@ -2560,5 +2566,121 @@ mod tests {
             same_json["target"]["resolved"][0].get("handle").is_none(),
             "same-line C frameless/struct collision must omit handle from target: {same_json}"
         );
+    }
+
+    type BeforeHandlesHook = Box<dyn FnMut(&Database)>;
+
+    thread_local! {
+        static BEFORE_HANDLES: std::cell::RefCell<Option<BeforeHandlesHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_handle_pass(db: &Database) {
+        BEFORE_HANDLES.with(|hook| {
+            if let Some(callback) = hook.borrow_mut().as_mut() {
+                callback(db);
+            }
+        });
+    }
+
+    struct ResetBeforeHandles;
+    impl Drop for ResetBeforeHandles {
+        fn drop(&mut self) {
+            BEFORE_HANDLES.with(|hook| {
+                *hook.borrow_mut() = None;
+            });
+        }
+    }
+
+    #[test]
+    fn find_references_pins_read_snapshot_and_python_memo_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("mod_a.py"), "def helper():\n    return 1\n").unwrap();
+        std::fs::write(root.join("mod_b.py"), "def helper():\n    return 2\n").unwrap();
+        std::fs::write(
+            root.join("app.py"),
+            "from mod_a import helper\n\ndef run():\n    return helper()\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join(".codesage")).unwrap();
+        let db_path = root.join(".codesage/index.db");
+        let writer = Database::open(&db_path).unwrap();
+        crate::index::full_index(root, &writer, &[], false).unwrap();
+        let reader = Database::open_read_only(&db_path).unwrap();
+
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let observed_cb = std::sync::Arc::clone(&observed);
+        let root_cb = root.to_path_buf();
+        let db_path_cb = db_path.clone();
+        BEFORE_HANDLES.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |db: &Database| {
+                let snap = db.read_snapshot_active();
+                let first = db.python_indexed_files().unwrap();
+                let second = db.python_indexed_files().unwrap();
+                let memo_reused = std::sync::Arc::ptr_eq(&first, &second);
+                // Commit a new Python import target while `find_references` is mid-request.
+                std::fs::write(
+                    root_cb.join("app.py"),
+                    "from mod_b import helper\n\ndef run():\n    return helper()\n",
+                )
+                .unwrap();
+                let concurrent = Database::open(&db_path_cb).unwrap();
+                crate::index::full_index(&root_cb, &concurrent, &[], false).unwrap();
+                *observed_cb.lock().unwrap() = Some((snap, memo_reused, first));
+            }));
+        });
+        let _reset = ResetBeforeHandles;
+
+        let req = FindReferencesRequest {
+            symbol_name: "helper".into(),
+            kind: Some(ReferenceKind::Call),
+        };
+        let first_res = find_references(&reader, &req).unwrap();
+        drop(_reset);
+
+        let (snap_active, memo_reused, in_call_indexed) =
+            observed.lock().unwrap().take().expect("hook ran");
+        assert!(
+            snap_active,
+            "find_references must hold a read snapshot across definition, ref, and binding reads"
+        );
+        assert!(
+            memo_reused,
+            "find_references must open a PythonMemoScope so python_indexed_files reuses its Arc"
+        );
+        assert!(
+            !reader.read_snapshot_active(),
+            "find_references must release its read snapshot before returning"
+        );
+        assert!(
+            !std::sync::Arc::ptr_eq(&in_call_indexed, &reader.python_indexed_files().unwrap()),
+            "find_references must drop its PythonMemoScope before returning"
+        );
+        let first_to: Vec<_> = first_res.results.iter().map(|r| r.to.as_deref()).collect();
+        assert_eq!(first_to, vec![Some("sym:mod_a.py#helper")]);
+
+        // After return, the next lookup observes the concurrent commit cleanly.
+        let second_res = find_references(&reader, &req).unwrap();
+        let second_to: Vec<_> = second_res.results.iter().map(|r| r.to.as_deref()).collect();
+        assert_eq!(second_to, vec![Some("sym:mod_b.py#helper")]);
+
+        // An outer PythonMemoScope is preserved across nested find_references calls.
+        let outer = reader.python_memo_scope();
+        let outer_indexed = reader.python_indexed_files().unwrap();
+        let nested_res = find_references(&reader, &req).unwrap();
+        assert_eq!(
+            nested_res
+                .results
+                .iter()
+                .map(|r| r.to.as_deref())
+                .collect::<Vec<_>>(),
+            second_to
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&outer_indexed, &reader.python_indexed_files().unwrap()),
+            "nested find_references must preserve an outer PythonMemoScope"
+        );
+        drop(outer);
     }
 }
