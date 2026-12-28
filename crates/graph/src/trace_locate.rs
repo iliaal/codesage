@@ -919,10 +919,12 @@ fn parse_with(f: &Format, lines: &[&str]) -> Parsed {
             let mut entry = 0;
             for (header, _, frames) in stacks {
                 if !header.is_some_and(|h| h.trim_start().starts_with("[previous exception]")) {
+                    done[entry..].reverse();
                     entry = done.len();
                 }
-                done.insert(entry, frames);
+                done.push(frames);
             }
+            done[entry..].reverse();
             done.retain(|frames| !frames.is_empty());
             (done, false)
         }
