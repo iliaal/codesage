@@ -196,36 +196,44 @@ re!(PHP_MAIN, r"^\s*#\d+\s+\{main\}\s*$");
 re!(PHP_EVAL, r"^(?P<file>.+?)\((?P<line>\d+)\) : ");
 // Where an exception was thrown or an error raised. `.* in ` is greedy so a
 // message that itself contains " in " does not truncate the path; the last one
-// is PHP's. Only an absolute path may hold spaces.
+// is PHP's. Only an absolute path may hold spaces, so `php_site` tries both.
 re!(
     PHP_SITE,
-    r"^.* in (?P<file>(?:phar://)?(?:/|[A-Za-z]:[/\\]).*?)(?::(?P<line>\d+)| on line (?P<on_line>\d+))"
+    r"^.* in (?P<file>(?:phar://)?(?:/|\\\\|[A-Za-z]:[/\\]).*?)(?::(?P<line>\d+)| on line (?P<on_line>\d+))"
 );
 re!(
     PHP_SITE_RELATIVE,
     r"^.* in (?P<file>[^\s:(]+)(?::(?P<line>\d+)| on line (?P<on_line>\d+))"
 );
+re!(PHP_SITE_AT_END, r" in \S.*(?::\d+| on line \d+)\s*$");
 // Monolog closes the exception right after the line: ` at a.php:12)`.
 re!(
     MONOLOG_SITE,
-    r#"^.* at (?P<file>(?:phar://)?(?:/|[A-Za-z]:[/\\]).*?):(?P<line>\d+)\)(?:"[,}]|\s*$)"#
+    r#"^.* at (?P<file>(?:phar://)?(?:/|\\\\|[A-Za-z]:[/\\]).*?):(?P<line>\d+)\)(?:"[,}]|\s*$)"#
 );
-// First line of a logged error. A log puts a timestamp, `PHP message: ` or
-// Apache's fields ahead of `PHP Fatal error:`.
+// First line of an error as PHP prints it.
+re!(
+    PHP_PLAIN_ERROR,
+    r"^\s*(?:PHP )?(?:Fatal error|Warning|Notice|Deprecated|Parse error|Uncaught [A-Za-z\\_]+|Next [A-Za-z\\_]+)"
+);
+// The same in a log, which puts a timestamp, `PHP message: ` or Apache's fields
+// ahead of `PHP Fatal error:`.
 re!(
     PHP_ERROR,
-    r"^(?:.*\bPHP |\s*)(?:Fatal error|Warning|Notice|Deprecated|Parse error|Uncaught [A-Za-z\\_]+|Next [A-Za-z\\_]+)|\[object\] \([^(]+\(code: "
+    r"^(?:.*\bPHP |\s*)(?:Fatal error|Warning|Notice|Deprecated|Parse error|Uncaught [A-Za-z\\_]+|Next [A-Za-z\\_]+)"
 );
+re!(MONOLOG_EXCEPTION, r"\[object\] \([^(]+\(code: ");
 re!(
     PHP_SEP,
-    r"^\[\d+-[\w-]+[ T]\d+:\d+:[^\]]+\] |^(?:.*\bPHP |\s*)(?:Fatal error|Warning|Notice|Deprecated|Parse error|Uncaught [A-Za-z\\_]+|Next [A-Za-z\\_]+)|^\s*\[previous exception\] "
+    r"^\[\d+-[\w-]+[ T]\d+:\d+:[^\]]+\] |^(?:.*\bPHP |\s*)(?:Fatal error|Warning|Notice|Deprecated|Parse error|Uncaught [A-Za-z\\_]+|Next [A-Za-z\\_]+)|^\s*\[previous exception\] |\[object\] \([^(]+\(code: "
 );
 re!(PHP_TRACE, r"^\s*(?:Stack trace:|\[stacktrace\])\s*$");
 // Apache and Monolog's default format write a line break as `\n`. Splitting
-// only ahead of a known line keeps a path such as `C:\new\a.php` whole.
+// only ahead of a known line, or of the quote that ends Monolog's string, keeps
+// a path such as `C:\new\a.php` whole.
 re!(
     PHP_BREAK,
-    r#"(?:\\n)+\s*(?P<next>Stack trace:|\[previous exception\] |#\d+ |Next [A-Za-z\\_]+|thrown in )"#
+    r#"(?:\\n)+\s*(?P<next>Stack trace:|\[stacktrace\]|\[previous exception\] |#\d+ |Next [A-Za-z\\_]+|thrown in |"[,}])"#
 );
 // Xdebug `Call Stack:` table: `N  time  memory  func()  file:line`, or the
 // compact `N. func() file:line` form.
@@ -322,7 +330,6 @@ fn extract_python(lines: &[&str]) -> Vec<RawFrame> {
 
 /// The function printed ahead of its arguments. A closure's name holds
 /// parentheses of its own from PHP 8.4 on: `{closure:App\Foo::bar():12}`.
-/// Apache and Monolog write each backslash twice.
 fn php_callee(call: &str) -> Option<String> {
     let mut depth = 0usize;
     let end = call.find(|c: char| {
@@ -338,27 +345,87 @@ fn php_callee(call: &str) -> Option<String> {
     if !call[name.len()..].starts_with('(') {
         return None;
     }
-    (!name.is_empty()).then(|| name.replace(r"\\", r"\"))
+    (!name.is_empty()).then(|| php_unescape(name))
+}
+
+/// A field of an escaped log line as PHP had it: Apache and Monolog write each
+/// backslash twice, and Apache a quote as `\"` and a byte outside ASCII as
+/// `\xc3`. Text with any other backslash, such as `C:\srv\a.php`, is not escaped.
+fn php_unescape(text: &str) -> String {
+    let unescaped = || {
+        let mut out = Vec::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find('\\') {
+            out.extend_from_slice(&rest.as_bytes()[..at]);
+            let (byte, len) = match rest.as_bytes().get(at + 1)? {
+                b'x' => (u8::from_str_radix(rest.get(at + 2..at + 4)?, 16).ok()?, 4),
+                c @ (b'\\' | b'"') => (*c, 2),
+                _ => return None,
+            };
+            out.push(byte);
+            rest = &rest[at + len..];
+        }
+        out.extend_from_slice(rest.as_bytes());
+        String::from_utf8(out).ok()
+    };
+    unescaped().unwrap_or_else(|| text.to_string())
 }
 
 /// Code run by `eval()` has no file of its own, so its frames point at the
 /// `eval()` call: `a.php(12) : eval()'d code` line 3 is `a.php` line 12.
 fn php_location(file: &str, line: Option<u32>) -> (Option<String>, Option<u32>) {
     match PHP_EVAL.captures(file) {
-        Some(caps) => (cap_str(&caps, "file"), cap_u32(&caps, "line")),
-        None => (Some(file.to_string()), line),
+        Some(caps) => (Some(php_unescape(&caps["file"])), cap_u32(&caps, "line")),
+        None => (Some(php_unescape(file)), line),
     }
 }
 
+/// Where the message of a PHP error ends in ` in file:line`. A message can name
+/// a path and a line too, so the form that ends later is PHP's. When both end at
+/// the same line number, the absolute path holds an ` in ` of its own.
+fn php_site(l: &str) -> Option<regex::Captures<'_>> {
+    let end = |caps: &regex::Captures<'_>| caps.get(0).map(|m| m.end());
+    [&PHP_SITE, &PHP_SITE_RELATIVE]
+        .into_iter()
+        .filter_map(|form| form.captures(l))
+        .reduce(|a, b| if end(&b) > end(&a) { b } else { a })
+}
+
+/// Whether `lines` go on with the trace of the exception the line before names:
+/// a header, `Stack trace:` or `[stacktrace]`, and a PHP frame. Other runtimes
+/// print the same header.
+fn php_trace_header<'a>(lines: &[&'a str]) -> Option<&'a str> {
+    let (header, frame) = (lines.first()?, lines.get(1)?);
+    (PHP_TRACE.is_match(header) && (PHP_FRAME.is_match(frame) || PHP_MAIN.is_match(frame)))
+        .then(|| header.trim())
+}
+
+/// `lines`, with a log entry that has its line breaks written as `\n` split.
 fn php_log_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
     let mut out = Vec::with_capacity(lines.len());
     for l in lines {
+        let logged = MONOLOG_EXCEPTION.is_match(l);
+        let mut breaks = Vec::new();
+        if logged || PHP_ERROR.is_match(l) {
+            breaks = PHP_BREAK
+                .captures_iter(l)
+                .map(|caps| (caps.get(0), caps.name("next")))
+                .filter_map(|(all, next)| Some((all?.start(), next?.start())))
+                .filter(|&(_, next)| logged || !l[next..].starts_with('"'))
+                .collect();
+        }
+        // An error whose message quotes such an entry ends in its own site.
+        if (!logged || PHP_PLAIN_ERROR.is_match(l))
+            && breaks.last().is_some_and(|&(_, next)| {
+                !l[next..].starts_with("thrown in ") && PHP_SITE_AT_END.is_match(&l[next..])
+            })
+        {
+            breaks.clear();
+        }
         let mut start = 0;
-        if PHP_ERROR.is_match(l) {
-            for caps in PHP_BREAK.captures_iter(l) {
-                out.push(&l[start..caps.get(0).expect("whole match").start()]);
-                start = caps.name("next").expect("always set").start();
-            }
+        for (end, next) in breaks {
+            out.push(&l[start..end]);
+            start = next;
         }
         out.push(&l[start..]);
     }
@@ -379,22 +446,22 @@ fn extract_php(lines: &[&str]) -> Vec<RawFrame> {
                 None => (None, None),
             };
             (Some(function), location)
-        } else if PHP_ERROR.is_match(l) || lines.get(i + 1).is_some_and(|n| PHP_TRACE.is_match(n)) {
+        } else {
             // A message may hold line breaks, so the site can be on its last
             // line, right ahead of the trace.
-            let caps = match MONOLOG_SITE.captures(l) {
-                None if !l.contains("[object] (") => PHP_SITE
-                    .captures(l)
-                    .or_else(|| PHP_SITE_RELATIVE.captures(l)),
-                site => site,
-            };
+            let header = php_trace_header(&lines[i + 1..]);
+            let logged = MONOLOG_EXCEPTION.is_match(l);
+            let plain = PHP_PLAIN_ERROR.is_match(l);
+            let monolog = header == Some("[stacktrace]") || logged && !plain;
+            let php = plain || !monolog && (header.is_some() || PHP_ERROR.is_match(l));
+            let caps = (monolog.then(|| MONOLOG_SITE.captures(l)).flatten())
+                .or_else(|| php.then(|| php_site(l)).flatten())
+                .or_else(|| logged.then(|| MONOLOG_SITE.captures(l)).flatten());
             let Some(caps) = caps else {
                 continue;
             };
             let line = cap_u32(&caps, "line").or_else(|| cap_u32(&caps, "on_line"));
             (None, php_location(&caps["file"], line))
-        } else {
-            continue;
         };
         out.push(RawFrame {
             raw: l.trim_end().to_string(),
@@ -412,11 +479,11 @@ fn extract_xdebug(lines: &[&str]) -> Vec<RawFrame> {
         .iter()
         .rev()
         .filter_map(|l| {
-            let (function, caps) = match XDEBUG_ABSOLUTE.captures(l) {
-                Some(caps) => (php_callee(&caps["call"])?, caps),
+            let (function, caps) = match XDEBUG_FRAME.captures(l) {
+                Some(caps) => (cap_str(&caps, "func")?, caps),
                 None => {
-                    let caps = XDEBUG_FRAME.captures(l)?;
-                    (cap_str(&caps, "func")?, caps)
+                    let caps = XDEBUG_ABSOLUTE.captures(l)?;
+                    (php_callee(&caps["call"])?, caps)
                 }
             };
             let (file, line) = php_location(&caps["file"], cap_u32(&caps, "line"));
@@ -920,6 +987,15 @@ fn parse_with(f: &Format, lines: &[&str]) -> Parsed {
     }
 }
 
+/// Whether all that was read is PHP errors inside other text, such as a log
+/// line that the message of a Node error quotes.
+fn quotes_php_errors(stacks: &[Vec<RawFrame>]) -> bool {
+    stacks
+        .iter()
+        .flatten()
+        .all(|f| f.function.is_none() && !PHP_PLAIN_ERROR.is_match(&f.raw))
+}
+
 /// Detect the format with the most recognized frames. `None` when no line
 /// parsed.
 pub fn parse_trace(trace: &str) -> Option<ParsedTrace> {
@@ -931,7 +1007,9 @@ pub fn parse_trace(trace: &str) -> Option<ParsedTrace> {
         if count == 0 {
             continue;
         }
-        if best.as_ref().is_none_or(|(_, _, n)| count > *n) {
+        if best.as_ref().is_none_or(|(b, p, n)| {
+            count > *n || count == *n && b.name == "php" && quotes_php_errors(&p.stacks)
+        }) {
             best = Some((f, parsed, count));
         }
     }
@@ -1829,10 +1907,169 @@ Stack trace:
                 "2 - /c.php:3",
                 "2 {main} -:-",
                 "3 - phar:///a b.phar/d.php:4",
-                "3 - phar:///a b.phar/e.php:5",
-                "3 - C:/a b/f.php:6",
+                "4 - phar:///a b.phar/e.php:5",
+                "5 - C:/a b/f.php:6",
             ]
         );
+    }
+
+    #[test]
+    fn php_escaped_log_entries_are_read_whole() {
+        // Monolog's default format on one line, from a Windows server.
+        let entry = r#"[object] (LogicException(code: 5): load at C:\\srv\\new\\Repo.php:45)\n[stacktrace]\n#0 C:\\srv\\run.php(7): App\\Repo->wrapped()\n#1 C:\\srv\\e.php(12) : eval()'d code(1): f()\n#2 {main}\n\n[previous exception] [object] (RuntimeException(code: 0): say \"hi\" at \\\\host\\share\\Repo.php:8)\n[stacktrace]\n#0 {main}\n"#;
+        let rows = [
+            r"0 - \\host\share\Repo.php:8",
+            "0 {main} -:-",
+            r"1 - C:\srv\new\Repo.php:45",
+            r"1 App\Repo->wrapped C:\srv\run.php:7",
+            r"1 f C:\srv\e.php:12",
+            "1 {main} -:-",
+        ];
+        let line =
+            format!(r#"[2026-12-27 03:55:03] local.ERROR: load {{"exception":"{entry}"}} []"#);
+        assert_eq!(php_rows(&line), rows);
+        assert_eq!(php_rows(&format!("{line} in /srv/log.php:3")), rows);
+        // Laravel keeps the line breaks and still writes each backslash twice.
+        let broken = |text: &str| {
+            text.replace(r"\\", "\0")
+                .replace(r"\n", "\n")
+                .replace('\0', r"\\")
+        };
+        assert_eq!(php_rows(&broken(&line)), rows);
+        // Entries cut out of a log have no timestamp to tell them apart.
+        let stacks: Vec<u32> = frames_of(&broken(&format!("{entry}{entry}")))
+            .1
+            .iter()
+            .map(|(stack, _)| *stack)
+            .collect();
+        assert_eq!(stacks, [0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 3]);
+        // Apache escapes quotes and bytes outside ASCII too.
+        assert_eq!(
+            php_rows(
+                r#"[Sun Dec 27 03:58:26.32 2026] [php:error] [pid 1] PHP Fatal error:  Uncaught E: x in /srv/caf\xc3\xa9/say \"hi\".php:3\nStack trace:\n#0 /srv/caf\xc3\xa9/a.php(4): App\\\xc3\x89t\xc3\xa9->go()\n#1 {main}\n  thrown in /srv/caf\xc3\xa9/say \"hi\".php on line 3, referer: http://h/"#
+            ),
+            [
+                r#"0 - /srv/café/say "hi".php:3"#,
+                r"0 App\Été->go /srv/café/a.php:4",
+                "0 {main} -:-",
+            ]
+        );
+        // An exception handler prints no `thrown in`.
+        assert_eq!(
+            php_rows(r"PHP message: PHP Warning:  E: x in /a.php:3\nStack trace:\n#0 {main}"),
+            ["0 - /a.php:3", "0 {main} -:-"]
+        );
+        // Not escaped: a backslash that starts no escape, or bytes that are no text.
+        for file in [
+            r"\\host\share\a.php",
+            r"C:\xampp\a.php",
+            r"C:\srv\a.php",
+            r"/a\xff.php",
+        ] {
+            assert_eq!(
+                php_rows(&format!("#0 {file}(3): f()")),
+                [format!("0 f {file}:3")]
+            );
+        }
+    }
+
+    /// The later of two sites in a line is PHP's, whichever form it has.
+    #[test]
+    fn php_sites_are_found_after_messages_that_look_like_one() {
+        for (line, site) in [
+            ("failed in /tmp/x:80 in lib/b.php on line 2", "lib/b.php:2"),
+            (
+                "failed in lib/q.php:7 in /srv/b.php on line 2",
+                "/srv/b.php:2",
+            ),
+            (
+                r"failed in /tmp/x in \\host\share\b.php:2",
+                r"\\host\share\b.php:2",
+            ),
+            ("x in /a.php:3 (called at /b.php:9)", "/a.php:3"),
+            (
+                "cannot show [object] (foo) in lib/b.php on line 2",
+                "lib/b.php:2",
+            ),
+            (
+                "got [object] (E(code: 0): m at /a.php:3)\", in lib/b.php on line 2",
+                "lib/b.php:2",
+            ),
+            (
+                r"log x in /a.php:3\nStack trace:\n#0 {main} in lib/b.php on line 2",
+                "lib/b.php:2",
+            ),
+            (
+                r#"log {"t":"[object] (E(code: 0): m at /a.php:3)\n#0 {main}\n"} in lib/b.php on line 2"#,
+                "lib/b.php:2",
+            ),
+            (r#"bad \n", in lib/b.php on line 2, retry"#, "lib/b.php:2"),
+            // Only an absolute path holds spaces.
+            (
+                "failed in /tmp/x:80 in /srv/My App/b.php on line 2",
+                "/srv/My App/b.php:2",
+            ),
+            (
+                "failed in /tmp in /srv/look in here/b.php on line 2",
+                "/srv/look in here/b.php:2",
+            ),
+        ] {
+            assert_eq!(
+                php_rows(&format!("PHP Warning:  {line}")),
+                [format!("0 - {site}")],
+                "{line}"
+            );
+        }
+        let call = "1. log('(see) /tmp/x') src/b.php:3";
+        assert_eq!(php_rows(call), ["0 log src/b.php:3"]);
+        // A Monolog message can start like an error.
+        let steps = "Next steps {\"exception\":\"[object] (E(code: 0): m at /srv/a.php:3)\"}";
+        assert_eq!(php_rows(steps), ["0 - /srv/a.php:3"]);
+        let last = "Warning: b in /srv/b.php on line 2 at /srv/a.php:3)\n[stacktrace]\n#0 {main}";
+        assert_eq!(php_rows(last), ["0 - /srv/a.php:3", "0 {main} -:-"]);
+        let plain = "Warning: b in /srv/b.php on line 2\n[stacktrace]\n#0 {main}";
+        assert_eq!(php_rows(plain), ["0 - /srv/b.php:2", "0 {main} -:-"]);
+        let message = format!("local.ERROR: PHP Warning:  x in step:4 {steps}");
+        assert_eq!(php_rows(&message), ["0 - /srv/a.php:3"]);
+        let stdin =
+            "[object] (E(code: 0): x in step:4 at Standard input code:2)\n[stacktrace]\n#0 {main}";
+        assert_eq!(php_rows(stdin), ["0 {main} -:-"]);
+        let log = "[27-Dec-2026 03:55:03 UTC] PHP Warning:  b in /srv/b.php on line 2";
+        assert_eq!(php_rows(log), ["0 - /srv/b.php:2"]);
+    }
+
+    #[test]
+    fn traces_that_quote_php_keep_their_own_format() {
+        let node = "\n    at handler (/app/server.js:12:5)";
+        for (trace, format) in [
+            (
+                format!("Error: boom in /app/server.js:12\nStack trace:{node}"),
+                "node",
+            ),
+            (
+                format!("Error: boom at /app/server.js:12)\n[stacktrace]{node}"),
+                "node",
+            ),
+            (
+                format!("Error: PHP Warning:  x in /srv/a.php:3{node}"),
+                "node",
+            ),
+            (
+                "Error in /srv/app.c:12\nStack trace:\n#0 0x5581 in main /srv/app.c:12:3".into(),
+                "gdb-asan",
+            ),
+            (format!("  File \"/app/a.py\", line 3{node}"), "python"),
+            // An error on a line of its own still counts, and so does a frame.
+            (format!("#0 /srv/a.php(3): f(){node}"), "php"),
+            (format!("PHP Warning:  x in /srv/a.php:3{node}"), "php"),
+            (
+                format!("Error: PHP Warning:  x in /srv/a.php:3\n#0 {{main}}{node}"),
+                "php",
+            ),
+        ] {
+            assert_eq!(frames_of(&trace).0, format, "{trace}");
+        }
+        assert!(parse_trace("Stopped in /app/a.c:3\nStack trace:\n  main + 0x12\n").is_none());
     }
 
     #[test]
