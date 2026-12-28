@@ -16,6 +16,7 @@ static JS_REF_QUERY: &str = include_str!("queries/javascript_refs.scm");
 // TS `extends_clause` and type patterns cannot compile against the JS grammar.
 static TS_REF_QUERY: &str = include_str!("queries/typescript_refs.scm");
 static GO_REF_QUERY: &str = include_str!("queries/go_refs.scm");
+static BLOOD_REF_QUERY: &str = include_str!("queries/blood_refs.scm");
 
 /// Compiled reference query + cached capture indices, lazily initialized once
 /// per language. `rhs_idx` is `Some` only for JS/TS, whose value-destructure
@@ -70,6 +71,9 @@ static TS_REF: LazyLock<RefQuerySpec> = LazyLock::new(|| {
 });
 static GO_REF: LazyLock<RefQuerySpec> =
     LazyLock::new(|| compile_ref_query(crate::parse::ts_language(Language::Go), GO_REF_QUERY));
+static BLOOD_REF: LazyLock<RefQuerySpec> = LazyLock::new(|| {
+    compile_ref_query(crate::parse::ts_language(Language::Blood), BLOOD_REF_QUERY)
+});
 
 fn ref_query_for(lang: Language) -> &'static RefQuerySpec {
     match lang {
@@ -82,6 +86,7 @@ fn ref_query_for(lang: Language) -> &'static RefQuerySpec {
         Language::JavaScript => &JS_REF,
         Language::TypeScript => &TS_REF,
         Language::Go => &GO_REF,
+        Language::Blood => &BLOOD_REF,
     }
 }
 
@@ -97,6 +102,7 @@ pub(crate) const REF_QUERY_SOURCES: &[(Language, &str)] = &[
     (Language::JavaScript, JS_REF_QUERY),
     (Language::TypeScript, TS_REF_QUERY),
     (Language::Go, GO_REF_QUERY),
+    (Language::Blood, BLOOD_REF_QUERY),
 ];
 
 /// Rust grouped-use prefix: for `use a::b::{X, Y}`, the leaf captured inside the
@@ -308,6 +314,19 @@ fn rust_ref_kind(pattern_index: usize) -> Option<ReferenceKind> {
         9..=12 => Some(ReferenceKind::Import),   // renamed / glob / grouped / braced use
         13 => Some(ReferenceKind::Import),       // external module declaration
         14 => Some(ReferenceKind::Call),         // explicit-generic call
+        _ => None,
+    }
+}
+
+/// The kind each pattern of `blood_refs.scm` mostly yields; `crate::blood`
+/// decides the rows and also adds the types a path is reached through.
+fn blood_ref_kind(pattern_index: usize) -> Option<ReferenceKind> {
+    match pattern_index {
+        0 | 1 => Some(ReferenceKind::Call),
+        2 => Some(ReferenceKind::Instantiation),
+        3 | 6..=10 => Some(ReferenceKind::TypeHint),
+        4 | 5 => Some(ReferenceKind::Inheritance),
+        11 | 12 => Some(ReferenceKind::ValueUse),
         _ => None,
     }
 }
@@ -621,7 +640,8 @@ fn lazy_scope_kinds(language: Language) -> &'static [&'static str] {
         | Language::Cpp
         | Language::Php
         | Language::Java
-        | Language::Go => &[],
+        | Language::Go
+        | Language::Blood => &[],
     }
 }
 
@@ -843,6 +863,7 @@ pub(crate) fn ref_kind_map_for(language: Language) -> fn(usize) -> Option<Refere
         Language::JavaScript => js_ref_kind,
         Language::TypeScript => ts_ref_kind,
         Language::Go => go_ref_kind,
+        Language::Blood => blood_ref_kind,
     }
 }
 
@@ -1649,6 +1670,19 @@ fn tree_references_with_private_cache(
         pattern: usize,
         node: tree_sitter::Node<'a>,
         rhs: Option<tree_sitter::Node<'a>>,
+    }
+    if language == Language::Blood {
+        let mut captures = Vec::new();
+        while let Some(m) = matches.next() {
+            codesage_protocol::work::checkpoint()?;
+            captures.extend(
+                m.captures()
+                    .iter()
+                    .filter(|c| c.index == name_idx)
+                    .map(|c| (m.pattern_index, c.node)),
+            );
+        }
+        return crate::blood::references(captures.into_iter(), source, file_path);
     }
     let mut pending = Vec::new();
     let mut python_names = std::collections::HashSet::new();

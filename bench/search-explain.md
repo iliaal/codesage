@@ -46,7 +46,7 @@ until the corresponding check distinguishes it from the alternatives:
 | --- | --- |
 | Indexing | Verify that the expected file exists and is included by indexing configuration. Compare `status --json` with a symbol lookup. An empty search page alone cannot establish that a file is unindexed. |
 | Stale data | Inspect freshness in `status --json` and MCP staleness annotations. Compare returned content with the working file; reindex before drawing ranking conclusions from stale chunks. |
-| Unsupported language | Check whether the file's language is supported. CodeSage parses PHP, Python, C, C++, Java, Rust, JavaScript, TypeScript, and Go. |
+| Unsupported language | Check whether the file's language is supported. CodeSage parses PHP, Python, C, C++, Java, Rust, JavaScript, TypeScript, Go, and Blood. |
 | Chunking | Inspect the returned `content` and line range. Check whether the needed declaration or owner context falls outside the retrieved chunk. A missing row does not reveal the boundaries of an unreturned chunk. |
 | Ranking | If the expected chunk is returned, identify where its trace loses score relative to competing rows. A larger limit can expose a lower-ranked chunk, but also changes retrieval overfetch, fusion rescaling, and saturation; it is a new experiment. |
 | Query wording | Try the exact indexed symbol name, a code literal in backticks, or a specific path. Compare which retrieval leg and boosts engage. A better result supports a query mismatch; it does not prove the original query had no answer. |

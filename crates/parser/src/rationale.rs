@@ -329,7 +329,7 @@ fn append_leading_comments(anchor: &Node, source: &[u8], entries: &mut Vec<Ratio
     let mut sib = anchor.prev_sibling();
     while let Some(node) = sib {
         match node.kind() {
-            "comment" | "line_comment" | "block_comment" => {
+            "comment" | "line_comment" | "block_comment" | "doc_comment" => {
                 if last_content_row(&node, source) + 1 != next_start_row
                     || !starts_on_empty_line(&node, source)
                 {
@@ -403,7 +403,10 @@ fn declaration_parent<'a>(node: &Node<'a>) -> Option<Node<'a>> {
 }
 
 fn is_comment(node: &Node) -> bool {
-    matches!(node.kind(), "comment" | "line_comment" | "block_comment")
+    matches!(
+        node.kind(),
+        "comment" | "line_comment" | "block_comment" | "doc_comment"
+    )
 }
 
 fn last_content_row(node: &Node, source: &[u8]) -> usize {

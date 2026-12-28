@@ -61,6 +61,7 @@ pub enum Language {
     #[serde(alias = "ts")]
     TypeScript,
     Go,
+    Blood,
 }
 
 str_enum!(Language {
@@ -73,6 +74,7 @@ str_enum!(Language {
     JavaScript => "javascript" | "js",
     TypeScript => "typescript" | "ts",
     Go => "go",
+    Blood => "blood",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
@@ -659,7 +661,7 @@ pub struct Reference {
     /// `.apply`, or a `.bind(...)` that is itself called) is load-time.
     /// Always false for other kinds and for languages whose imports,
     /// includes, or `use` aliases resolve at compile time (C, C++, Rust,
-    /// PHP, Java, Go).
+    /// PHP, Java, Go, Blood).
     #[serde(default, skip_serializing_if = "is_false")]
     pub lazy: bool,
     /// True for a Python import directive inside the body of
@@ -1270,6 +1272,7 @@ fn looks_like_file_target(target: &str) -> bool {
             | "php"
             | "py"
             | "rs"
+            | "blood"
             | "toml"
             | "json"
             | "yaml"

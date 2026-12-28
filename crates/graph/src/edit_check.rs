@@ -172,6 +172,9 @@ pub fn edit_check(
     else {
         return Err(EditCheckRefusal::Param("unsupported source language".into()).into());
     };
+    if language == Language::Blood {
+        return Err(EditCheckRefusal::Param("edit_check does not support Blood".into()).into());
+    }
     if Path::new(file).extension().is_some_and(|ext| ext == "h") {
         return Err(EditCheckRefusal::Param(
             "ambiguous .h dialect: use an unambiguous source file".into(),

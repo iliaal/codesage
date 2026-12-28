@@ -321,6 +321,7 @@ version = "0.67.0"
 dependencies = [
  "anyhow",
  "codesage-protocol",
+ "codesage-tree-sitter-blood",
  "globset",
  "hex",
  "ignore",
@@ -362,6 +363,14 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "codesage-tree-sitter-blood"
+version = "0.67.0"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
 ]
 
 [[package]]

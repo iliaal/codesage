@@ -32,7 +32,10 @@ pub fn parameter_arity(params: Node<'_>, source: &str, language: Language) -> Op
         .any(|node| node.kind() == "...");
     for parameter in children(params) {
         let kind = parameter.kind();
-        if matches!(kind, "comment" | "line_comment" | "block_comment") {
+        if matches!(
+            kind,
+            "comment" | "line_comment" | "block_comment" | "doc_comment"
+        ) {
             continue;
         }
         if kind.contains("attribute") {
@@ -108,6 +111,7 @@ fn is_optional(parameter: Node<'_>) -> bool {
             | "assignment_pattern"
             | "optional_parameter_declaration"
     ) || parameter.child_by_field_name("default_value").is_some()
+        || parameter.child_by_field_name("default").is_some()
         || parameter.child_by_field_name("value").is_some()
 }
 
@@ -125,6 +129,7 @@ fn callable<'a>(node: Node<'a>, source: &str, name: &str) -> Option<Node<'a>> {
     if matches!(
         node.kind(),
         "function_item"
+            | "fn_item"
             | "function_definition"
             | "function_declaration"
             | "method_declaration"
@@ -281,6 +286,7 @@ fn parameter(node: Node<'_>, source: &str, language: Language) -> Parameter {
         type_name,
         default_value: node
             .child_by_field_name("default_value")
+            .or_else(|| node.child_by_field_name("default"))
             .or_else(|| node.child_by_field_name("value"))
             .or_else(|| {
                 (node.kind() == "assignment_pattern")
@@ -297,6 +303,7 @@ fn returns(node: Node<'_>, source: &str, language: Language) -> Option<String> {
     if let Some(result) = node
         .child_by_field_name("return_type")
         .or_else(|| node.child_by_field_name("result"))
+        .or_else(|| node.child_by_field_name("return"))
     {
         return Some(
             text(result, source)
@@ -387,6 +394,7 @@ pub(crate) fn extract_from_str(
                     "comment"
                         | "line_comment"
                         | "block_comment"
+                        | "doc_comment"
                         | "positional_separator"
                         | "keyword_separator"
                 ) || (matches!(language, Language::C | Language::Cpp)
@@ -420,11 +428,15 @@ pub(crate) fn extract_from_str(
     let end = node
         .child_by_field_name("body")
         .map_or(node.end_byte(), |body| body.start_byte());
-    let declaration = source[node.start_byte()..end]
+    let mut declaration = source[node.start_byte()..end]
         .trim()
         .trim_end_matches(';')
-        .trim()
-        .to_owned();
+        .trim();
+    // `fn f() -> u64 = @intrinsic(..)` puts its body after an `=`.
+    if language == Language::Blood {
+        declaration = declaration.trim_end_matches('=').trim();
+    }
+    let declaration = declaration.to_owned();
     Some(CallableSignature {
         declaration,
         arity: if params.kind() == "identifier"

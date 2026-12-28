@@ -71,6 +71,7 @@ pub(crate) fn symbol_is_test(
             ctx.js_top_level_test_call || js_inside_test_call(def_node, source)
         }
         Language::Java => java_is_test(def_node, source),
+        Language::Blood => def_node.kind() == "test_item",
         Language::Php | Language::C | Language::Cpp | Language::Go => false,
     }
 }

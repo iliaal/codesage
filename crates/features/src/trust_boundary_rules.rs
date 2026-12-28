@@ -767,6 +767,7 @@ pub fn rules_for(language: Language) -> &'static [&'static [TrustBoundaryRule]] 
         Language::Java => &[JAVA_RULES],
         Language::Python => &[PYTHON_RULES],
         Language::Go => &[GO_RULES],
+        Language::Blood => &[],
         Language::JavaScript | Language::TypeScript => &[JS_RULES],
     }
 }

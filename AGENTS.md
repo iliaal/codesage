@@ -119,7 +119,7 @@ If CoreML registration fails, the process errors out instead of silently falling
 
 ## Versioning and changelog
 
-This repo follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and [SemVer 2.0.0](https://semver.org/spec/v2.0.0.html). Workspace version lives in `[workspace.package] version` in the root `Cargo.toml`; all seven crates inherit it via `version.workspace = true`.
+This repo follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and [SemVer 2.0.0](https://semver.org/spec/v2.0.0.html). Workspace version lives in `[workspace.package] version` in the root `Cargo.toml`; all eight crates inherit it via `version.workspace = true`.
 
 **Every release-notable product change must update `CHANGELOG.md` in the same commit.** Release-notable means: new CLI flags or subcommands, new or changed MCP tools, behavior changes, breaking changes, new dependencies, schema migrations, hook template changes, config surface changes, and security fixes that affect shipped CodeSage behavior.
 
@@ -152,7 +152,7 @@ Pre-1.0 rule: minor bumps may include breaking changes, patch bumps are backward
 
 `docs/reference.md` holds the detailed behavior contract: per-language extraction rules (C/C++ macro neutralization, lazy imports, visibility, `is_test`, Rust module and cross-crate resolution), every MCP tool and the shared response envelope, the daemon runtime, CLI commands, git history intelligence, and feature mapping with trust boundaries. Read the matching section before changing one of those surfaces, and update it in the same commit as the behavior change. `codesage doctor --docs` checks it along with the rest of `docs/`.
 
-Supported languages: PHP, Python, C, C++, Java, Rust, JavaScript, TypeScript, Go.
+Supported languages: PHP, Python, C, C++, Java, Rust, JavaScript, TypeScript, Go, Blood.
 
 - Parser, extraction, and trust-boundary rule changes bump the relevant component of `STRUCTURAL_INTERPRETATION` in `crates/graph/src/index.rs`.
 - Mapper output changes for unchanged input bump `MAPPER_OUTPUT_VERSION` in `crates/features/src/lib.rs`.
