@@ -152,6 +152,66 @@ fn committing_codesage_gitignore_does_not_flag_drift() {
 }
 
 #[test]
+fn unreadable_index_stamp_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init_hermetic_repo(root);
+    commit(root, &[("src/lib.rs", "pub fn keep() {}\n")], "base");
+    let db = index_at_head(root);
+    assert_eq!(check_drift(root, &db).kind, DriftKind::Fresh);
+    db.execute_raw_for_tests("UPDATE structural_index_state SET last_sha = x'ff'")
+        .unwrap();
+    let report = check_drift(root, &db);
+    assert_eq!(report.kind, DriftKind::Unknown);
+    assert!(report.head_sha.is_some());
+    assert_eq!(report.indexed_files_behind, None);
+}
+
+#[test]
+fn pre_0002_read_only_index_is_never_indexed_while_missing_post_0002_table_is_unknown() {
+    // Migration 0002 is still recorded, so a missing table is damage -> Unknown.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init_hermetic_repo(root);
+    commit(root, &[("src/lib.rs", "pub fn keep() {}\n")], "base");
+    let db = index_at_head(root);
+    db.execute_raw_for_tests("DROP TABLE structural_index_state;")
+        .unwrap();
+    drop(db);
+    let ro = Database::open_read_only(&root.join(".codesage/index.db")).unwrap();
+    assert_eq!(check_drift(root, &ro).kind, DriftKind::Unknown);
+
+    // Without migration 0002 recorded, it is a pre-migration legacy DB -> NeverIndexed.
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let legacy_root = legacy_dir.path();
+    init_hermetic_repo(legacy_root);
+    commit(legacy_root, &[("src/lib.rs", "pub fn keep() {}\n")], "base");
+    let legacy_rw = index_at_head(legacy_root);
+    legacy_rw
+        .execute_raw_for_tests(
+            "DROP TABLE structural_index_state;
+             DELETE FROM schema_migrations WHERE name = '0002_structural_index_state';",
+        )
+        .unwrap();
+    drop(legacy_rw);
+    let legacy = Database::open_read_only(&legacy_root.join(".codesage/index.db")).unwrap();
+    assert_eq!(
+        check_drift(legacy_root, &legacy).kind,
+        DriftKind::NeverIndexed
+    );
+
+    // Outside Git, a corrupt stamp does not turn NotGit into Unknown.
+    let non_git = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(non_git.path().join(".codesage")).unwrap();
+    let ng_db = Database::open(&non_git.path().join(".codesage/index.db")).unwrap();
+    ng_db.set_structural_index_state("abc").unwrap();
+    ng_db
+        .execute_raw_for_tests("UPDATE structural_index_state SET last_sha = x'ff'")
+        .unwrap();
+    assert_eq!(check_drift(non_git.path(), &ng_db).kind, DriftKind::NotGit);
+}
+
+#[test]
 fn a_commit_changing_an_indexed_file_names_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

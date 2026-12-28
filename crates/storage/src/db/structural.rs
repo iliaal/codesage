@@ -375,8 +375,49 @@ impl Database {
     /// structural/semantic layer, not the git history layer. Used by drift
     /// instrumentation (see `codesage doctor`) to detect cases where git hooks
     /// failed to trigger a reindex.
+    ///
+    /// A legacy pre-0002 database opened read-only has no
+    /// `structural_index_state` table and returns `Ok(None)`; a missing table
+    /// after migration 0002 or any unreadable row still returns `Err`.
     pub fn get_structural_index_state(&self) -> Result<Option<(String, i64)>> {
-        get_index_state(&self.conn, "structural_index_state")
+        match get_index_state(&self.conn, "structural_index_state") {
+            Ok(state) => Ok(state),
+            Err(_) if self.is_pre_0002_structural_state_missing() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn is_pre_0002_structural_state_missing(&self) -> bool {
+        let has_state_table: bool = match self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'structural_index_state')",
+            [],
+            |row| row.get(0),
+        ) {
+            Ok(exists) => exists,
+            Err(_) => return false,
+        };
+        if has_state_table {
+            return false;
+        }
+        let has_migrations: bool = match self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations')",
+            [],
+            |row| row.get(0),
+        ) {
+            Ok(exists) => exists,
+            Err(_) => return false,
+        };
+        if !has_migrations {
+            return true;
+        }
+        matches!(
+            self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE name = '0002_structural_index_state')",
+                [],
+                |row| row.get::<_, bool>(0),
+            ),
+            Ok(false)
+        )
     }
 
     /// Stamp the HEAD SHA that the structural index was just built against.

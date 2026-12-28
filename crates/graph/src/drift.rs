@@ -829,11 +829,13 @@ fn check_drift_within(
     metadata_budget: Duration,
     content_budget: Duration,
 ) -> DriftReport {
-    let (stored_sha, stored_at) = match db.get_structural_index_state() {
+    let stamp = db.get_structural_index_state();
+    let stamp_failed = stamp.is_err();
+    let (stored_sha, stored_at) = match stamp {
         Ok(Some((sha, at))) => (Some(sha), Some(at)),
         Ok(None) => (None, None),
         Err(e) => {
-            tracing::debug!(error = %e, "read structural_index_state failed");
+            tracing::warn!(error = %e, "read structural_index_state failed");
             (None, None)
         }
     };
@@ -847,14 +849,17 @@ fn check_drift_within(
 
     let (kind, commits_between) = match (&stored_sha, &head_lookup) {
         (_, HeadLookup::Indeterminate) => (DriftKind::Unknown, None),
-        // An unborn HEAD is still a Git repository.
+        // An unborn HEAD is still a Git repository; outside Git there is no
+        // commit history to compare the stamp against.
         (_, HeadLookup::Missing) => {
             match git_common_dir_lookup_with_deadline(project_root, metadata_deadline) {
+                CommonDirLookup::Found(_) if stamp_failed => (DriftKind::Unknown, None),
                 CommonDirLookup::Found(_) => (DriftKind::NeverIndexed, None),
                 CommonDirLookup::NotGit => (DriftKind::NotGit, None),
                 CommonDirLookup::Indeterminate => (DriftKind::Unknown, None),
             }
         }
+        _ if stamp_failed => (DriftKind::Unknown, None),
         (None, HeadLookup::Found(_)) => (DriftKind::NeverIndexed, None),
         (Some(stored), HeadLookup::Found(head)) if stored == head => (DriftKind::Fresh, None),
         (Some(stored), HeadLookup::Found(head)) => {

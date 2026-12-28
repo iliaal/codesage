@@ -175,6 +175,8 @@ The daemon writes tracing to `mcp-<version>-<key>.log` in the runtime dir; check
 
 ## CLI commands
 
+`codesage status --json` reports `drift.kind` as `unknown` in a Git repository if the structural index stamp cannot be read. In a repository with a commit, an absent stamp (or a pre-migration database without the stamp table) gives `never_indexed`.
+
 When the diff from the indexed commit to HEAD includes a `.gitignore` or `.ignore` file inside the project or an ancestor directory (excluding `.codesage/.gitignore` and `.codesage/.ignore`), `codesage status` marks the affected file count as a lower bound (`drift.indexed_files_behind_bounded`). Even a zero count calls for a refresh because the rules can hide or reveal files outside the diff.
 
 On Unix, `--version` and commands that reach normal dispatch use default `SIGPIPE` handling, so a consumer such as `head` can close stdout without a Rust panic (shells commonly report status 141). `mcp`, `mcp --direct`, and foreground `daemon` retain ignored `SIGPIPE` and their existing transport-error handling.
