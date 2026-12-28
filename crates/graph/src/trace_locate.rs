@@ -724,6 +724,7 @@ fn cpp_frame(sig: &str, has_addr: bool) -> Option<(String, Option<(String, u32)>
     let mut params_seen = false;
     let mut open: Vec<u8> = Vec::new();
     let mut parens = 0usize;
+    let mut brackets = 0usize;
     let mut group = 0;
     let mut i = 0;
     let mut location = None;
@@ -736,7 +737,7 @@ fn cpp_frame(sig: &str, has_addr: bool) -> Option<(String, Option<(String, u32)>
             b'{' => b'}',
             // Inside parentheses `<` may be text, as in gdb's `<optimized out>`,
             // and inside brackets half of Go's `chan<- int` or `<-chan int`.
-            b'<' if parens == 0 && !open.contains(&b']') => b'>',
+            b'<' if parens == 0 && brackets == 0 => b'>',
             _ => 0,
         };
         if close != 0 {
@@ -745,9 +746,11 @@ fn cpp_frame(sig: &str, has_addr: bool) -> Option<(String, Option<(String, u32)>
             }
             open.push(close);
             parens += usize::from(c == b'(');
+            brackets += usize::from(c == b'[');
         } else if open.last() == Some(&c) {
             open.pop();
             parens -= usize::from(c == b')');
+            brackets -= usize::from(c == b']');
             if open.is_empty() {
                 let text = &sig[group..end];
                 let scope = local_scope(&sig[end..]);
