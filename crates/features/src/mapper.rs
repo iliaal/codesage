@@ -69,7 +69,16 @@ pub fn map_features_detailed(
     } else {
         Some(build_exclude_set(exclude_patterns)?)
     };
-    let ctx = MapperContext::with_excludes(root, excludes.as_ref());
+    // Only a complete root walk can answer every mapper's filtered walk.
+    // A cap on all files can hide a match below a mapper's own limit.
+    const MAPPER_WALK_CAP: usize = 50_000;
+    let walk = walk_files_bounded(root, root, MAPPER_WALK_CAP, excludes.as_ref());
+    let all_files = walk.files;
+    let walk_incomplete = walk.truncated || !walk.errors.is_empty();
+    let mut ctx = MapperContext::with_excludes(root, excludes.as_ref());
+    if !walk_incomplete {
+        ctx.root_files = Some(&all_files);
+    }
     let collected = collect_seeds(&ctx)?;
     let mut seeds = collected.seeds;
     let mut incomplete_mappers = collected.incomplete_mappers;
@@ -78,18 +87,12 @@ pub fn map_features_detailed(
     let mut keep_ids: Vec<String> = Vec::with_capacity(seeds.len());
     let mut created = 0usize;
     let mut updated = 0usize;
-    // Bound nearby-test discovery on large repositories.
-    const MAPPER_WALK_CAP: usize = 50_000;
-    let walk = walk_files_bounded(root, root, MAPPER_WALK_CAP, ctx.excludes);
-    let all_files = walk.files;
-    let walk_truncated = walk.truncated;
-    let walk_had_errors = !walk.errors.is_empty();
-    // Seeds never come from this walk, so a truncated walk does not block
+    // Seeds never come from a truncated walk, so truncation does not block
     // stale-feature GC or fail the index: it only limits nearby-test discovery,
     // and `finalize_record_for_persistence` merges each feature's prior tests
     // and trust boundaries.
     // Large trees stay over the cap on every pass, so failing would be permanent.
-    if walk_truncated {
+    if walk.truncated {
         tracing::warn!(
             "repository file walk exceeded {MAPPER_WALK_CAP}-file limit; nearby-test discovery and Java boundary updates skipped"
         );
@@ -99,7 +102,6 @@ pub fn map_features_detailed(
         tracing::warn!("{note}");
         mapper_errors.push(note);
     }
-    let walk_incomplete = walk_truncated || walk_had_errors;
     let test_index = TestFileIndex::build(&all_files);
     let java_boundaries_skipped = walk_incomplete || incomplete_mappers.contains("java");
     let java_boundary_updates = if java_boundaries_skipped {
@@ -240,7 +242,15 @@ pub fn map_features_detailed(
             {
                 continue;
             }
-            db.upsert_feature(&record)?;
+            if exists {
+                // Match the ORDER BY role, path used by load_feature.
+                record.files.sort_unstable_by(|a, b| {
+                    (a.role.as_str(), &a.path).cmp(&(b.role.as_str(), &b.path))
+                });
+            }
+            if existing.as_ref() != Some(&record) {
+                db.upsert_feature(&record)?;
+            }
             if record.source == "php-ext-source-group" {
                 emitted_php_group_exts.insert(php_source_group_extension(&record.entry_path));
             }
@@ -1064,6 +1074,11 @@ mod tests {
             .into_iter()
             .map(|f| f.feature_id)
             .collect();
+        db.execute_raw_for_tests(
+            "CREATE TRIGGER reject_rewrite BEFORE UPDATE ON features
+             BEGIN SELECT RAISE(ABORT, 'unchanged feature rewritten'); END;",
+        )
+        .unwrap();
         let second = map_features(root, &db, &[]).unwrap();
         let ids_after: Vec<String> = db
             .list_features(None, None, None, 1000)
@@ -1075,6 +1090,18 @@ mod tests {
         assert_eq!(first.total_features, second.total_features);
         assert_eq!(second.created, 0);
         assert!(second.updated >= 1);
+
+        db.execute_raw_for_tests(
+            "DROP TRIGGER reject_rewrite;
+             INSERT INTO feature_files (feature_id, path, role)
+             SELECT feature_id, 'obsolete.rs', 'owned' FROM features;",
+        )
+        .unwrap();
+        map_features(root, &db, &[]).unwrap();
+        for id in ids_before {
+            let feature = db.load_feature(&id).unwrap().unwrap();
+            assert!(feature.files.iter().all(|file| file.path != "obsolete.rs"));
+        }
     }
 
     #[test]
@@ -1126,11 +1153,24 @@ mod tests {
             "tail lookup missed route edge: {by_tail:?}"
         );
 
+        // A matching route spelling can still have a stale derived lookup key.
+        db.execute_raw_for_tests(
+            "UPDATE refs SET to_name_tail='stale', macro_mask=1 WHERE kind='route_handler'",
+        )
+        .unwrap();
+        assert!(db.find_references("index", None).unwrap().is_empty());
         map_features(root, &db, &[]).unwrap();
+        let restored = db.find_references("index", None).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].macro_mask, 0);
         let after = db
             .find_references("App\\Http\\Controllers\\UserController\\index", None)
             .unwrap();
         assert_eq!(after.len(), 1, "remap duplicated the route edge: {after:?}");
+
+        write(root, "routes/web.php", "<?php\n");
+        map_features(root, &db, &[]).unwrap();
+        assert!(db.find_references("index", None).unwrap().is_empty());
     }
     #[test]
     fn laravel_route_edges_respect_mapper_exclusions() {
@@ -1158,6 +1198,27 @@ mod tests {
                 .iter()
                 .all(|reference| reference.kind != ReferenceKind::RouteHandler)
         );
+    }
+
+    #[test]
+    fn complete_mapping_walk_is_shared_only_within_one_pass() {
+        use crate::mappers::shared::ROOT_WALKS;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let main = "if __name__ == '__main__':\n    pass\n";
+        write(root, "src/run.py", main);
+        write(root, "hidden/run.py", main);
+        let db = Database::open_in_memory().unwrap();
+        for (excluded, expected) in [("hidden/", "src/run.py"), ("src/", "hidden/run.py")] {
+            ROOT_WALKS.set(0);
+            let result = map_features_detailed(root, &db, &[excluded.into()]).unwrap();
+            assert!(result.mapper_errors.is_empty());
+            let features = db.list_features(None, None, None, 0).unwrap();
+            assert_eq!(features.len(), 1);
+            assert_eq!(features[0].entry_path, expected);
+            assert_eq!(ROOT_WALKS.get(), 1);
+        }
     }
 
     #[test]

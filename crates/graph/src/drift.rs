@@ -632,7 +632,7 @@ pub struct DriftReport {
     /// Up to [`DRIFT_SAMPLE`] affected paths, for notes. Empty when none are
     /// affected or the comparison did not run.
     pub indexed_files_behind_sample: Vec<String>,
-    /// The comparison stopped at its candidate cap or time budget, so
+    /// Discovery rules changed or the comparison could not finish, so
     /// `indexed_files_behind` is a lower bound. `Some(0)` with this set says
     /// nothing was found before the stop, not that nothing differs.
     pub indexed_files_behind_bounded: bool,
@@ -829,11 +829,13 @@ fn check_drift_within(
     metadata_budget: Duration,
     content_budget: Duration,
 ) -> DriftReport {
-    let (stored_sha, stored_at) = match db.get_structural_index_state() {
+    let stamp = db.get_structural_index_state();
+    let stamp_failed = stamp.is_err();
+    let (stored_sha, stored_at) = match stamp {
         Ok(Some((sha, at))) => (Some(sha), Some(at)),
         Ok(None) => (None, None),
         Err(e) => {
-            tracing::debug!(error = %e, "read structural_index_state failed");
+            tracing::warn!(error = %e, "read structural_index_state failed");
             (None, None)
         }
     };
@@ -847,14 +849,17 @@ fn check_drift_within(
 
     let (kind, commits_between) = match (&stored_sha, &head_lookup) {
         (_, HeadLookup::Indeterminate) => (DriftKind::Unknown, None),
-        // An unborn HEAD is still a Git repository.
+        // An unborn HEAD is still a Git repository; outside Git there is no
+        // commit history to compare the stamp against.
         (_, HeadLookup::Missing) => {
             match git_common_dir_lookup_with_deadline(project_root, metadata_deadline) {
+                CommonDirLookup::Found(_) if stamp_failed => (DriftKind::Unknown, None),
                 CommonDirLookup::Found(_) => (DriftKind::NeverIndexed, None),
                 CommonDirLookup::NotGit => (DriftKind::NotGit, None),
                 CommonDirLookup::Indeterminate => (DriftKind::Unknown, None),
             }
         }
+        _ if stamp_failed => (DriftKind::Unknown, None),
         (None, HeadLookup::Found(_)) => (DriftKind::NeverIndexed, None),
         (Some(stored), HeadLookup::Found(head)) if stored == head => (DriftKind::Fresh, None),
         (Some(stored), HeadLookup::Found(head)) => {
@@ -1046,7 +1051,13 @@ fn measure_indexed_files_behind(
         }
         None => return None,
     };
-    let mut behind = FilesBehind::default();
+    // A changed ignore rule inside the project or an ancestor directory can add
+    // or remove files absent from the diff. Ignore `.codesage`'s own rules.
+    let mut behind = FilesBehind {
+        bounded: changed.iter().any(|path| is_discoverable_ignore_file(path))
+            || ancestor_ignore_changed(cwd, stored, head, deadline).unwrap_or(true),
+        ..FilesBehind::default()
+    };
     if changed.is_empty() {
         return Some(behind);
     }
@@ -1162,6 +1173,63 @@ fn symlink_paths(
             })
             .collect(),
     )
+}
+
+/// Whether a project-relative path is a `.gitignore` or `.ignore` rule file
+/// that can affect discovery. `.codesage/.gitignore` is created by `codesage
+/// init` for teammates to commit and governs only `.codesage/`, which discovery
+/// already excludes.
+fn is_discoverable_ignore_file(path: &str) -> bool {
+    if path == ".codesage/.gitignore" || path == ".codesage/.ignore" {
+        return false;
+    }
+    matches!(path.rsplit('/').next(), Some(".gitignore" | ".ignore"))
+}
+
+/// For a project root below the Git repository root, whether `stored..head`
+/// touched a `.gitignore` or `.ignore` file in any strict ancestor directory.
+/// `None` when Git failed or timed out, keeping the unverifiable case bounded.
+fn ancestor_ignore_changed(
+    cwd: &Path,
+    stored: &str,
+    head: &str,
+    deadline: Instant,
+) -> Option<bool> {
+    if cwd.join(".git").exists() {
+        return Some(false);
+    }
+    if !is_object_name(stored) || !is_object_name(head) {
+        return None;
+    }
+    let prefix_bytes = git_output(cwd, &["rev-parse", "--show-prefix"], deadline)?;
+    let prefix = String::from_utf8(prefix_bytes).ok()?;
+    let depth = prefix
+        .trim_end_matches(&['\n', '\r', '/'][..])
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .count();
+    if depth == 0 {
+        return Some(false);
+    }
+    let range = format!("{stored}..{head}");
+    let mut paths = Vec::with_capacity(depth * 2);
+    for up in 1..=depth {
+        let dots = "../".repeat(up);
+        paths.push(format!("{dots}.gitignore"));
+        paths.push(format!("{dots}.ignore"));
+    }
+    let mut args = vec![
+        "--literal-pathspecs",
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        &range,
+        "--",
+    ];
+    args.extend(paths.iter().map(String::as_str));
+    let bytes = git_output(cwd, &args, deadline)?;
+    Some(!bytes.is_empty())
 }
 
 /// Paths changed between two commits, relative to `cwd` and restricted to it,

@@ -3064,7 +3064,10 @@ mod tests {
     /// this crate's own sources.
     #[test]
     fn pattern_field_id_finds_the_field_name_child() {
-        let mut files = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut files = vec![
+            PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("run tests with Cargo"))
+                .join("src"),
+        ];
         let (mut nodes, mut patterns) = (0, 0);
         while let Some(path) = files.pop() {
             if path.is_dir() {

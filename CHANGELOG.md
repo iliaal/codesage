@@ -1,11 +1,23 @@
 ## [Unreleased]
 
+### Changed
+
+- `find_references` reuses Python binding reads within one request. On two Python symbols with 92 and 108 references, median CPU time fell from 176 to 28 ms and from 107 to 34 ms (12 alternating pairs each).
+- `codesage map` skips writes for unchanged features and avoids rechecking parent directories for every file in a walk. On a TypeScript project with 3,023 indexed files, a repeat map fell from 1,435 to 949 ms (34%, median of 15 interleaved runs under build load).
+- `codesage map` and the feature pass in `codesage index` share one complete repository walk across language mappers. Median `codesage map` wall time fell from 1,415 to 1,030 ms on 7,334 PHP project files (27%) and from 1,146 to 774 ms on 3,013 TypeScript project files (32%, six alternating pairs each).
+
 ### Fixed
 
-- `codesage from-trace` reads the line that threw and each exception of a Laravel or Monolog line-format log entry: one stack per exception, the last `[previous exception]` first. It skipped that line and joined the exceptions into one stack.
+- `codesage from-trace` reads the line that threw and each exception of a Laravel or Monolog line-format log entry, with its line breaks kept or written as `\n`: one stack per exception, the last `[previous exception]` first. It skipped that line and joined the exceptions into one stack.
 - `codesage from-trace` finds where a PHP exception was thrown when the line has a log timestamp or Apache fields, comes from printing the exception, or ends a message with line breaks. It left that frame out, and read nothing from an Apache log.
 - `codesage from-trace` keeps PHP and Xdebug frames whose path has a space or a parenthesis, and frames in `eval()`'d code, reported at the `eval()` call. It skipped them.
 - `codesage from-trace` maps a PHP 8.4 closure, `{closure:App\Foo::bar():12}`, to the function that declares it. It cut the name at the first parenthesis and listed functions named `bar` as candidates.
+- A commit that arrives while `codesage index` runs no longer fails the pass or marks symbols of the older commit as fresh. If HEAD moves during the structural pass, the pass runs once more.
+- `codesage impact --limit 0` reports truncation when it hides affected files and still prints the requested summary.
+- `codesage status` reports drift as unknown if it cannot read the structural index stamp.
+- Drift checks recommend reindexing after a committed `.gitignore` or `.ignore` change, which can change the set of indexed files without changing their contents.
+- `find_references` keeps a qualified PHP class query within its namespace when the query changes case.
+- Extensionless Python scripts using `env -S` with inline comments or escaped argument separators are recognized, and escaped separators no longer hide a non-Python command after an assignment. The next `codesage index` reparses unchanged files.
 
 ## [0.67.0] - 2026-12-26
 

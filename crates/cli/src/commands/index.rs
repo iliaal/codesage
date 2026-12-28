@@ -641,16 +641,83 @@ fn run_index_passes(
     full: bool,
     map_features: Option<FeatureMapper>,
     verbose: bool,
-    mut embedder: Option<(Box<dyn TextEmbedder>, SemanticFingerprint)>,
+    embedder: Option<(Box<dyn TextEmbedder>, SemanticFingerprint)>,
 ) -> Result<()> {
-    let stats = if full {
+    run_index_passes_with(
+        root,
+        db,
+        excludes,
+        full,
+        map_features,
+        verbose,
+        embedder,
+        codesage_graph::drift::git_head_sha_for_attestation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_index_passes_with(
+    root: PathBuf,
+    db: Database,
+    excludes: Vec<String>,
+    full: bool,
+    map_features: Option<FeatureMapper>,
+    verbose: bool,
+    mut embedder: Option<(Box<dyn TextEmbedder>, SemanticFingerprint)>,
+    mut read_head: impl FnMut(&Path) -> Result<Option<String>>,
+) -> Result<()> {
+    let mut start_head = read_head(&root);
+    let mut stats = if full {
         full_index(&root, &db, &excludes, verbose)?
     } else {
         incremental_index(&root, &db, &excludes, verbose)?
     };
+    let mut after_structural_head = read_head(&root);
+    // An ordinary commit during structural indexing should not fail the pass or
+    // leave mixed rows unattested; run one incremental catch-up pass before
+    // attesting the structural index.
+    if matches!((&start_head, &after_structural_head), (Ok(start), Ok(end)) if start != end) {
+        start_head = after_structural_head;
+        let retry = incremental_index(&root, &db, &excludes, verbose)?;
+        stats.files_indexed += retry.files_indexed;
+        stats.files_skipped = retry.files_skipped;
+        stats.files_failed = retry.files_failed;
+        stats.failed_paths = retry.failed_paths;
+        stats.files_degraded += retry.files_degraded;
+        for (lang, count) in retry.files_degraded_by_language {
+            *stats.files_degraded_by_language.entry(lang).or_insert(0) += count;
+        }
+        stats.files_removed += retry.files_removed;
+        stats.symbols_found += retry.symbols_found;
+        stats.references_found += retry.references_found;
+        after_structural_head = read_head(&root);
+    }
+
     let mut incomplete = Vec::new();
     if stats.files_failed > 0 {
         incomplete.push(format!("structural: {} failed files", stats.files_failed));
+    }
+
+    // Attest the structural pass against the HEAD that stayed stable across it.
+    // Partial structural writes are durable but do not attest the whole tree;
+    // later commits during mapping or semantic indexing do not invalidate a
+    // completed structural pass and are surfaced as normal drift instead.
+    match (start_head, after_structural_head) {
+        (Ok(start), Ok(end)) if start != end => {
+            // A checkout can return to the previously stamped commit while
+            // structural writes came from a different tree.
+            db.clear_structural_index_state()?;
+            incomplete.push("Git HEAD changed during structural indexing".into());
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::warn!(error = %e, "Git HEAD indeterminate; structural state not attested");
+        }
+        (_, Ok(Some(sha))) if stats.files_failed == 0 => {
+            if let Err(e) = db.set_structural_index_state(&sha) {
+                tracing::warn!(error = %e, "failed to stamp structural_index_state");
+            }
+        }
+        _ => {}
     }
 
     if verbose {
@@ -840,22 +907,6 @@ fn run_index_passes(
                     "  failed to read (retried next pass): {}",
                     codesage_graph::summarize_paths(&sem_stats.failed_paths, 10)
                 );
-            }
-        }
-    }
-
-    // Partial structural writes are durable but do not attest the whole tree.
-    // Semantic or mapper failures do not invalidate a complete structural pass.
-    if stats.files_failed == 0 {
-        match codesage_graph::drift::git_head_sha_for_attestation(&root) {
-            Ok(Some(sha)) => {
-                if let Err(e) = db.set_structural_index_state(&sha) {
-                    tracing::warn!(error = %e, "failed to stamp structural_index_state");
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, "Git HEAD indeterminate; structural state not attested")
             }
         }
     }

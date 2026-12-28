@@ -95,6 +95,38 @@ fn fingerprint() -> SemanticFingerprint {
 
 struct TestEmbedder {
     fail_read: Option<PathBuf>,
+    commit_edit: Option<(PathBuf, &'static str, &'static str)>,
+}
+
+impl TestEmbedder {
+    fn fail_on(path: Option<PathBuf>) -> Self {
+        Self {
+            fail_read: path,
+            commit_edit: None,
+        }
+    }
+}
+
+fn commit_file(root: &Path, rel: &str, body: &str, message: &str) -> Result<String> {
+    std::fs::write(root.join(rel), body)?;
+    for args in [vec!["add", rel], vec!["commit", "-qm", message]] {
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(root)
+            .status()?;
+        ensure!(status.success(), "fixture commit failed");
+    }
+    codesage_graph::drift::git_head_sha(root).context("missing HEAD after fixture commit")
 }
 
 impl TextEmbedder for TestEmbedder {
@@ -104,6 +136,9 @@ impl TextEmbedder for TestEmbedder {
         if let Some(path) = self.fail_read.take() {
             std::fs::remove_file(&path)?;
             std::fs::create_dir(&path)?;
+        }
+        if let Some((root, rel, body)) = self.commit_edit.take() {
+            commit_file(&root, rel, body, "Commit during semantic pass")?;
         }
         Ok(())
     }
@@ -118,6 +153,151 @@ impl TextEmbedder for TestEmbedder {
             })
             .collect())
     }
+}
+
+#[test]
+fn a_commit_during_mapping_stamps_the_indexed_head_and_reports_drift() {
+    fn commit_during_map(
+        root: &Path,
+        db: &Database,
+        excludes: &[String],
+    ) -> Result<codesage_features::FeatureMapOutcome> {
+        commit_file(root, "src/lib.rs", "pub fn newer() {}\n", "Change function")?;
+        codesage_features::map_features_detailed(root, db, excludes)
+    }
+
+    let fixture = Fixture::new();
+    fixture.run(false, Some(commit_during_map), None).unwrap();
+    let db = fixture.db();
+    assert_eq!(
+        db.symbols_for_file("src/lib.rs").unwrap()[0].name,
+        "healthy"
+    );
+    let head = codesage_graph::drift::git_head_sha(fixture.root()).unwrap();
+    assert_ne!(head, fixture.head);
+    // Structural indexing finished against `fixture.head`, so that commit is
+    // stamped (never `head`) and drift reports the new commit as behind.
+    assert_eq!(
+        db.get_structural_index_state().unwrap().unwrap().0,
+        fixture.head
+    );
+    let drift = codesage_graph::drift::check_drift(fixture.root(), &db);
+    assert_eq!(drift.kind, codesage_graph::drift::DriftKind::BehindHead);
+    assert_eq!(drift.indexed_files_behind, Some(1));
+    assert!(drift.recommends_reindex());
+
+    fixture.run(false, None, None).unwrap();
+    assert_eq!(db.symbols_for_file("src/lib.rs").unwrap()[0].name, "newer");
+    assert_eq!(db.get_structural_index_state().unwrap().unwrap().0, head);
+    assert_eq!(
+        codesage_graph::drift::check_drift(fixture.root(), &db).kind,
+        codesage_graph::drift::DriftKind::Fresh
+    );
+}
+
+#[test]
+fn a_commit_during_semantic_indexing_keeps_the_indexed_head_and_succeeds() {
+    let fixture = Fixture::new();
+    let embedder = TestEmbedder {
+        fail_read: None,
+        commit_edit: Some((
+            fixture.root().to_path_buf(),
+            "src/lib.rs",
+            "pub fn during_semantic() {}\n",
+        )),
+    };
+    fixture.run(false, None, Some(embedder)).unwrap();
+    let db = fixture.db();
+    assert_eq!(
+        db.symbols_for_file("src/lib.rs").unwrap()[0].name,
+        "healthy"
+    );
+    let head = codesage_graph::drift::git_head_sha(fixture.root()).unwrap();
+    assert_ne!(head, fixture.head);
+    assert_eq!(
+        db.get_structural_index_state().unwrap().unwrap().0,
+        fixture.head
+    );
+    let drift = codesage_graph::drift::check_drift(fixture.root(), &db);
+    assert_eq!(drift.kind, codesage_graph::drift::DriftKind::BehindHead);
+    assert!(drift.recommends_reindex());
+}
+
+#[test]
+fn a_head_move_during_structural_indexing_retries_once_and_clears_if_still_moving() {
+    // 1. A single commit during structural indexing triggers one catch-up pass
+    // and attests the new HEAD cleanly.
+    let fixture = Fixture::new();
+    let mut calls = 0usize;
+    let first_head = fixture.head.clone();
+    run_index_passes_with(
+        fixture.root().to_path_buf(),
+        fixture.db(),
+        vec![],
+        false,
+        None,
+        false,
+        None,
+        |root| {
+            calls += 1;
+            match calls {
+                1 => Ok(Some(first_head.clone())),
+                2 => {
+                    let next = commit_file(
+                        root,
+                        "src/lib.rs",
+                        "pub fn caught_up() {}\n",
+                        "Commit during structural",
+                    )?;
+                    Ok(Some(next))
+                }
+                _ => codesage_graph::drift::git_head_sha_for_attestation(root),
+            }
+        },
+    )
+    .unwrap();
+    let db = fixture.db();
+    let head = codesage_graph::drift::git_head_sha(fixture.root()).unwrap();
+    assert_eq!(
+        db.symbols_for_file("src/lib.rs").unwrap()[0].name,
+        "caught_up"
+    );
+    assert_eq!(db.get_structural_index_state().unwrap().unwrap().0, head);
+
+    // 2. If HEAD keeps moving across the catch-up pass too, clear the stamp and
+    // ask the caller to retry so mixed rows cannot be marked fresh.
+    let mut churn = 0usize;
+    let result = run_index_passes_with(
+        fixture.root().to_path_buf(),
+        fixture.db(),
+        vec![],
+        false,
+        None,
+        false,
+        None,
+        |root| {
+            churn += 1;
+            match churn {
+                1 => Ok(Some(head.clone())),
+                2 => {
+                    let next = commit_file(root, "src/lib.rs", "pub fn move1() {}\n", "move1")?;
+                    Ok(Some(next))
+                }
+                _ => {
+                    let next = commit_file(root, "src/lib.rs", "pub fn move2() {}\n", "move2")?;
+                    Ok(Some(next))
+                }
+            }
+        },
+    );
+    assert_eq!(crate::exit_code_for(&result), 1);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("Git HEAD changed during structural indexing")
+    );
+    assert!(db.get_structural_index_state().unwrap().is_none());
 }
 
 #[test]
@@ -141,7 +321,7 @@ fn partial_structural_pass_retains_writes_without_advancing_state_and_retries() 
     let result = fixture.run(
         false,
         Some(codesage_features::map_features_detailed),
-        Some(TestEmbedder { fail_read: None }),
+        Some(TestEmbedder::fail_on(None)),
     );
     assert_eq!(crate::exit_code_for(&result), 1);
     assert!(
@@ -191,9 +371,7 @@ fn partial_semantic_pass_returns_failure_and_retries_identical_bytes() {
     let result = fixture.run(
         true,
         Some(codesage_features::map_features_detailed),
-        Some(TestEmbedder {
-            fail_read: Some(fixture.root().join("retry.rs")),
-        }),
+        Some(TestEmbedder::fail_on(Some(fixture.root().join("retry.rs")))),
     );
     assert_eq!(crate::exit_code_for(&result), 1);
     assert!(
@@ -219,7 +397,7 @@ fn partial_semantic_pass_returns_failure_and_retries_identical_bytes() {
         .run(
             false,
             Some(codesage_features::map_features_detailed),
-            Some(TestEmbedder { fail_read: None }),
+            Some(TestEmbedder::fail_on(None)),
         )
         .unwrap();
     let db = fixture.db();
@@ -273,7 +451,7 @@ fn partial_mapper_pass_retains_independent_work_and_retries_without_source_chang
     let result = fixture.run(
         true,
         Some(partial_mapper),
-        Some(TestEmbedder { fail_read: None }),
+        Some(TestEmbedder::fail_on(None)),
     );
     assert_eq!(crate::exit_code_for(&result), 1);
     assert!(
@@ -309,7 +487,7 @@ fn partial_mapper_pass_retains_independent_work_and_retries_without_source_chang
     let result = fixture.run(
         false,
         Some(partial_mapper),
-        Some(TestEmbedder { fail_read: None }),
+        Some(TestEmbedder::fail_on(None)),
     );
     assert_eq!(crate::exit_code_for(&result), 0);
     result.unwrap();
