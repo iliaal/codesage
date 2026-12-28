@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.68.0] - 2026-12-28
+
 ### Added
 
 - Blood (`.blood`) is indexed: definitions, `test` blocks, calls, constructions and type references. A bare name binds across files to the only definition of it in the same namespace and package.
@@ -1929,5 +1931,7 @@ Initial public release.
 
 [0.66.0]: https://github.com/iliaal/codesage/releases/tag/v0.66.0
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.67.0...HEAD
 [0.67.0]: https://github.com/iliaal/codesage/releases/tag/v0.67.0
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.68.0...HEAD
+[0.68.0]: https://github.com/iliaal/codesage/releases/tag/v0.68.0
