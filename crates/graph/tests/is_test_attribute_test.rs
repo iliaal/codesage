@@ -515,3 +515,121 @@ describe("suite", () => { fixture(); });
         assert_eq!(row.is_test, expected, "{row:?}");
     }
 }
+
+#[test]
+fn inner_cfg_items_do_not_leak_test_callers_into_product_risk() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        r#"
+pub fn product() {}
+pub fn product_caller() { product(); }
+mod support {
+    #![cfg(test)]
+    use crate::product;
+    pub fn helper() { product(); }
+    mod nested {
+        pub fn deep_helper() { crate::product(); }
+    }
+}
+struct Receiver;
+impl Receiver {
+    #![cfg(test)]
+    fn test_method() { product(); }
+}
+fn gated_function() {
+    #![cfg(test)]
+    product();
+}
+mod optional {
+    #![cfg(any(test, feature = "helpers"))]
+    pub fn optional_caller() { crate::product(); }
+}
+"#,
+    )
+    .unwrap();
+    let db = Database::open_in_memory().unwrap();
+    full_index(root, &db, &[], false).unwrap();
+    let test_names = [
+        "support",
+        "helper",
+        "nested",
+        "deep_helper",
+        "test_method",
+        "gated_function",
+    ];
+    let stored = db.symbols_for_file("src/lib.rs").unwrap();
+    let marked = |name: &str| {
+        stored
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing {name}: {stored:?}"))
+            .is_test
+    };
+    for name in test_names {
+        assert!(marked(name), "{name}");
+    }
+    for name in [
+        "product",
+        "product_caller",
+        "Receiver",
+        "optional",
+        "optional_caller",
+    ] {
+        assert!(!marked(name), "{name}");
+    }
+    assert!(symbol(&db, "helper")[0].is_test);
+    assert!(!db.all_file_test_flags().unwrap()[0].1);
+    let refs = codesage_graph::find_references(
+        &db,
+        &FindReferencesRequest {
+            symbol_name: "product".into(),
+            kind: None,
+        },
+    )
+    .unwrap()
+    .results;
+    for (from, expected) in [
+        ("product_caller", false),
+        ("helper", true),
+        ("deep_helper", true),
+        ("Receiver::test_method", true),
+        ("gated_function", true),
+        ("optional_caller", false),
+    ] {
+        let row = refs
+            .iter()
+            .find(|r| r.from_symbol.as_deref() == Some(from))
+            .unwrap_or_else(|| panic!("no reference from {from}: {refs:?}"));
+        assert_eq!(row.is_test, expected, "{row:?}");
+    }
+    db.upsert_git_file("src/lib.rs", 10.0, 2, 10, Some(1_700_000_000))
+        .unwrap();
+    let risk = assess_risk(&db, "src/lib.rs").unwrap();
+    for name in test_names {
+        assert!(
+            risk.top_symbols.iter().all(|s| s.name != name),
+            "{name}: {:?}",
+            risk.top_symbols
+        );
+    }
+    let imports = list_dependencies(&db, "src/lib.rs")
+        .unwrap()
+        .raw_imports
+        .unwrap();
+    assert!(
+        imports.test_imports.iter().any(|i| i == "crate::product"),
+        "{imports:?}"
+    );
+    assert!(
+        !imports.imports.iter().any(|i| i == "crate::product"),
+        "{imports:?}"
+    );
+}

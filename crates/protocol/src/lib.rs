@@ -171,8 +171,8 @@ pub struct Symbol {
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub signature: Option<CallableSignature>,
     /// True when the definition is test code: its file is test-like, or the
-    /// parser marked it (Rust `#[cfg(test)]` module contents and `#[test]`-
-    /// family functions, Python `test_*` / `Test*` / `pytest` decorations,
+    /// parser marked it (Rust test-only outer or item-body inner cfg gates
+    /// and `#[test]`-family functions, Python `test_*` / `Test*` / `pytest` decorations,
     /// JavaScript/TypeScript `describe` / `it` / `test` bodies, Java `@Test`
     /// / `@ParameterizedTest` methods). Omitted from JSON when false.
     #[serde(default, skip_serializing_if = "is_false")]
