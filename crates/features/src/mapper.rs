@@ -69,7 +69,16 @@ pub fn map_features_detailed(
     } else {
         Some(build_exclude_set(exclude_patterns)?)
     };
-    let ctx = MapperContext::with_excludes(root, excludes.as_ref());
+    // Only a complete root walk can answer every mapper's filtered walk.
+    // A cap on all files can hide a match below a mapper's own limit.
+    const MAPPER_WALK_CAP: usize = 50_000;
+    let walk = walk_files_bounded(root, root, MAPPER_WALK_CAP, excludes.as_ref());
+    let all_files = walk.files;
+    let walk_incomplete = walk.truncated || !walk.errors.is_empty();
+    let mut ctx = MapperContext::with_excludes(root, excludes.as_ref());
+    if !walk_incomplete {
+        ctx.root_files = Some(&all_files);
+    }
     let collected = collect_seeds(&ctx)?;
     let mut seeds = collected.seeds;
     let mut incomplete_mappers = collected.incomplete_mappers;
@@ -78,18 +87,12 @@ pub fn map_features_detailed(
     let mut keep_ids: Vec<String> = Vec::with_capacity(seeds.len());
     let mut created = 0usize;
     let mut updated = 0usize;
-    // Bound nearby-test discovery on large repositories.
-    const MAPPER_WALK_CAP: usize = 50_000;
-    let walk = walk_files_bounded(root, root, MAPPER_WALK_CAP, ctx.excludes);
-    let all_files = walk.files;
-    let walk_truncated = walk.truncated;
-    let walk_had_errors = !walk.errors.is_empty();
-    // Seeds never come from this walk, so a truncated walk does not block
+    // Seeds never come from a truncated walk, so truncation does not block
     // stale-feature GC or fail the index: it only limits nearby-test discovery,
     // and `finalize_record_for_persistence` merges each feature's prior tests
     // and trust boundaries.
     // Large trees stay over the cap on every pass, so failing would be permanent.
-    if walk_truncated {
+    if walk.truncated {
         tracing::warn!(
             "repository file walk exceeded {MAPPER_WALK_CAP}-file limit; nearby-test discovery and Java boundary updates skipped"
         );
@@ -99,7 +102,6 @@ pub fn map_features_detailed(
         tracing::warn!("{note}");
         mapper_errors.push(note);
     }
-    let walk_incomplete = walk_truncated || walk_had_errors;
     let test_index = TestFileIndex::build(&all_files);
     let java_boundaries_skipped = walk_incomplete || incomplete_mappers.contains("java");
     let java_boundary_updates = if java_boundaries_skipped {
@@ -1196,6 +1198,27 @@ mod tests {
                 .iter()
                 .all(|reference| reference.kind != ReferenceKind::RouteHandler)
         );
+    }
+
+    #[test]
+    fn complete_mapping_walk_is_shared_only_within_one_pass() {
+        use crate::mappers::shared::ROOT_WALKS;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let main = "if __name__ == '__main__':\n    pass\n";
+        write(root, "src/run.py", main);
+        write(root, "hidden/run.py", main);
+        let db = Database::open_in_memory().unwrap();
+        for (excluded, expected) in [("hidden/", "src/run.py"), ("src/", "hidden/run.py")] {
+            ROOT_WALKS.set(0);
+            let result = map_features_detailed(root, &db, &[excluded.into()]).unwrap();
+            assert!(result.mapper_errors.is_empty());
+            let features = db.list_features(None, None, None, 0).unwrap();
+            assert_eq!(features.len(), 1);
+            assert_eq!(features[0].entry_path, expected);
+            assert_eq!(ROOT_WALKS.get(), 1);
+        }
     }
 
     #[test]

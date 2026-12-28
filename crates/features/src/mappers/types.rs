@@ -15,9 +15,9 @@ use globset::GlobSet;
 
 use crate::java_roles::JavaTypeContext;
 use crate::mappers::shared::{
-    BoundedRead, DirSelfCheck, ParentDirSnapshot, SubtreeStart, list_dir_children_outcome,
-    list_dir_subdirs_snapshot, path_excluded, read_file_bounded_checked, rel_path,
-    resolve_subtree_start, validate_eligible_dir_self, verify_dir_path_within_root,
+    BoundedRead, DirSelfCheck, ParentDirSnapshot, SubtreeStart, WalkOutcome,
+    list_dir_children_outcome, list_dir_subdirs_snapshot, path_excluded, read_file_bounded_checked,
+    rel_path, resolve_subtree_start, validate_eligible_dir_self, verify_dir_path_within_root,
     walk_files_bounded_matching,
 };
 
@@ -39,6 +39,7 @@ impl std::error::Error for LimitReached {}
 pub struct MapperContext<'a> {
     pub root: &'a Path,
     pub excludes: Option<&'a GlobSet>,
+    pub(crate) root_files: Option<&'a [String]>,
     walk_issues: Mutex<Vec<String>>,
     reached_limits: Mutex<Vec<String>>,
     dir_snapshots: Mutex<HashMap<String, Arc<ParentDirSnapshot>>>,
@@ -59,6 +60,7 @@ impl<'a> MapperContext<'a> {
         Self {
             root,
             excludes,
+            root_files: None,
             walk_issues: Mutex::new(Vec::new()),
             reached_limits: Mutex::new(Vec::new()),
             dir_snapshots: Mutex::new(HashMap::new()),
@@ -153,7 +155,14 @@ impl<'a> MapperContext<'a> {
     /// Test the supplied repo-relative file path against the configured
     /// excludes. Returns `false` when no excludes are set.
     pub fn excluded(&self, rel: &str) -> bool {
-        self.excludes.is_some_and(|g| path_excluded(g, rel, false))
+        // The sorted walk already matched each file and its parents against
+        // these globs. Manifest paths and stored paths can still be absent.
+        self.excludes.is_some_and(|g| {
+            !self
+                .root_files
+                .is_some_and(|files| files.binary_search_by(|p| p.as_str().cmp(rel)).is_ok())
+                && path_excluded(g, rel, false)
+        })
     }
 
     /// Test a repo-relative directory path against the configured excludes,
@@ -171,6 +180,25 @@ impl<'a> MapperContext<'a> {
         !self.excluded(rel)
     }
 
+    pub(crate) fn walk(
+        &self,
+        start: &Path,
+        max_files: usize,
+        pred: impl Fn(&str) -> bool,
+    ) -> WalkOutcome {
+        if start == self.root
+            && let Some(paths) = self.root_files
+        {
+            let mut matches = paths.iter().filter(|p| pred(p));
+            return WalkOutcome {
+                files: matches.by_ref().take(max_files).cloned().collect(),
+                truncated: matches.next().is_some(),
+                errors: Vec::new(),
+            };
+        }
+        walk_files_bounded_matching(self.root, start, max_files, self.excludes, pred)
+    }
+
     /// Bounded walk honoring `self.excludes` and applying `max_files` only to
     /// files matching `pred`. A reached limit and all traversal and ignore-file
     /// errors are recorded on the context, so the orchestrator keeps stored
@@ -181,7 +209,7 @@ impl<'a> MapperContext<'a> {
         max_files: usize,
         pred: impl Fn(&str) -> bool,
     ) -> Vec<String> {
-        let outcome = walk_files_bounded_matching(self.root, start, max_files, self.excludes, pred);
+        let outcome = self.walk(start, max_files, pred);
         if outcome.truncated {
             self.record_truncation(start, max_files);
         }

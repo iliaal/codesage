@@ -4,6 +4,7 @@
 
 - `find_references` reuses Python binding reads within one request. On two Python symbols with 92 and 108 references, median CPU time fell from 176 to 28 ms and from 107 to 34 ms (12 alternating pairs each).
 - `codesage map` skips writes for unchanged features and avoids rechecking parent directories for every file in a walk. On a TypeScript project with 3,023 indexed files, a repeat map fell from 1,435 to 949 ms (34%, median of 15 interleaved runs under build load).
+- `codesage map` and the feature pass in `codesage index` share one complete repository walk across language mappers. Median `codesage map` wall time fell from 1,415 to 1,030 ms on 7,334 PHP project files (27%) and from 1,146 to 774 ms on 3,013 TypeScript project files (32%, six alternating pairs each).
 
 ### Fixed
 

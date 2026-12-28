@@ -642,6 +642,11 @@ pub fn walk_files_bounded(
     walk_files_bounded_matching(root, start, max_files, excludes, |_| true)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ROOT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Bounded walk that applies `max_files` only to repo-relative files matching
 /// `pred`, while still validating ignore files and recording all traversal errors.
 pub fn walk_files_bounded_matching(
@@ -651,6 +656,10 @@ pub fn walk_files_bounded_matching(
     excludes: Option<&GlobSet>,
     pred: impl Fn(&str) -> bool,
 ) -> WalkOutcome {
+    #[cfg(test)]
+    if start == root {
+        ROOT_WALKS.set(ROOT_WALKS.get() + 1);
+    }
     let start_rel = match resolve_subtree_start(root, start, excludes) {
         SubtreeStart::Eligible(rel) => rel,
         SubtreeStart::Ineligible => return WalkOutcome::default(),
