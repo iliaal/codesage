@@ -427,6 +427,13 @@ impl Database {
         set_index_state(&self.conn, "structural_index_state", sha)
     }
 
+    /// Discard the stamp when HEAD kept moving during structural indexing.
+    pub fn clear_structural_index_state(&self) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM structural_index_state WHERE id = 1", [])?;
+        Ok(())
+    }
+
     /// Return the canonical exclusion fingerprint used by the last git-history
     /// pass. `None` means no state or a legacy row without provenance.
     pub fn git_index_exclusion_fingerprint(&self) -> Result<Option<String>> {

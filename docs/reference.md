@@ -175,6 +175,8 @@ The daemon writes tracing to `mcp-<version>-<key>.log` in the runtime dir; check
 
 ## CLI commands
 
+`codesage index` compares Git HEAD before and immediately after the structural pass. When the two match and no structural files failed, it stamps that commit before feature mapping and semantic indexing run, so commits arriving during mapping or embedding cannot stamp old structural rows as fresh and instead surface as normal drift without failing the pass. If HEAD changes during structural indexing itself, `codesage index` runs one incremental catch-up pass; only if HEAD changes again during the catch-up pass does it clear the structural stamp and exit with a retry message. The comparison cannot detect a checkout that returns to the starting commit between readings.
+
 `impact --limit N` reports how many affected files it shows when the list is truncated. With `--summary-only`, the summary covers all affected files found before applying the limit, even at `--limit 0`.
 
 `codesage status --json` reports `drift.kind` as `unknown` in a Git repository if the structural index stamp cannot be read. In a repository with a commit, an absent stamp (or a pre-migration database without the stamp table) gives `never_indexed`.
