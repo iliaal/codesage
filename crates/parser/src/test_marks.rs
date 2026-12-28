@@ -27,6 +27,8 @@ pub(crate) struct FileTestContext {
     /// A JavaScript/TypeScript program with a top-level `describe(` / `it(` /
     /// `test(` call is a test file; every symbol in it is test code.
     pub(crate) js_top_level_test_call: bool,
+    /// Test-shaped names with a directly declared local callable.
+    js_local_test_callees: [bool; JS_TEST_CALLEES.len()],
     /// A Rust file headed by the inner attribute `#![cfg(test)]` compiles
     /// only in a test build, so every item in it is test code.
     pub(crate) rust_inner_cfg_test: bool,
@@ -35,13 +37,22 @@ pub(crate) struct FileTestContext {
 impl FileTestContext {
     pub(crate) fn scan(root: &Node, source: &[u8], language: Language) -> Self {
         match language {
-            Language::JavaScript | Language::TypeScript => Self {
-                js_top_level_test_call: js_program_has_top_level_test_call(root, source),
-                rust_inner_cfg_test: false,
-            },
+            Language::JavaScript | Language::TypeScript => {
+                let (declared_callees, js_local_test_callees) =
+                    js_program_local_test_callees(root, source);
+                Self {
+                    js_top_level_test_call: js_program_has_top_level_test_call(
+                        root,
+                        source,
+                        &declared_callees,
+                    ),
+                    js_local_test_callees,
+                    ..Self::default()
+                }
+            }
             Language::Rust => Self {
-                js_top_level_test_call: false,
                 rust_inner_cfg_test: rust_file_has_inner_cfg_test(root, source),
+                ..Self::default()
             },
             _ => Self::default(),
         }
@@ -68,7 +79,8 @@ pub(crate) fn symbol_is_test(
         Language::Rust => ctx.rust_inner_cfg_test || rust_is_test(def_node, source),
         Language::Python => python_is_test(def_node, source),
         Language::JavaScript | Language::TypeScript => {
-            ctx.js_top_level_test_call || js_inside_test_call(def_node, source)
+            ctx.js_top_level_test_call
+                || js_inside_test_call(def_node, source, &ctx.js_local_test_callees)
         }
         Language::Java => java_is_test(def_node, source),
         Language::Blood => def_node.kind() == "test_item",
@@ -306,66 +318,103 @@ fn js_callee_root<'a>(function: &Node<'a>) -> Option<Node<'a>> {
     }
 }
 
-fn js_call_is_test(call: &Node, source: &[u8]) -> bool {
-    call.child_by_field_name("function")
-        .and_then(|f| js_callee_root(&f))
-        .is_some_and(|id| JS_TEST_CALLEES.contains(&node_text(&id, source).as_str()))
+fn js_test_callee_index(name: &Node, source: &[u8]) -> Option<usize> {
+    let text = name.utf8_text(source).ok()?;
+    JS_TEST_CALLEES.iter().position(|&callee| callee == text)
 }
 
-/// Whether the program's top level declares its own `describe`, `it`, or
-/// `test` (a function declaration, or a `const` / `let` / `var` declarator
-/// with that plain name, exported or not). A framework import binds through
-/// `import_statement` or a destructuring pattern and does not count.
-fn js_program_binds_test_callee(root: &Node, source: &[u8]) -> bool {
+fn js_call_is_test(
+    call: &Node,
+    source: &[u8],
+    local_callees: &[bool; JS_TEST_CALLEES.len()],
+) -> bool {
+    call.child_by_field_name("function")
+        .and_then(|f| js_callee_root(&f))
+        .and_then(|id| js_test_callee_index(&id, source))
+        .is_some_and(|index| !local_callees[index])
+}
+
+/// Record each plain test-shaped name declared by the program itself.
+/// A framework import binds through `import_statement` or a destructuring
+/// pattern and does not count. A local `test` must not hide `describe`.
+/// Separately record direct callable definitions: an opaque initializer
+/// (such as `require("node:test")`) must not erase existing callback marks.
+fn js_program_local_test_callees(
+    root: &Node,
+    source: &[u8],
+) -> ([bool; JS_TEST_CALLEES.len()], [bool; JS_TEST_CALLEES.len()]) {
+    let mut declared = [false; JS_TEST_CALLEES.len()];
+    let mut callable = [false; JS_TEST_CALLEES.len()];
     let mut cursor = root.walk();
-    root.children(&mut cursor).any(|statement| {
+    for statement in root.children(&mut cursor) {
         let declaration = if statement.kind() == "export_statement" {
-            match statement.child_by_field_name("declaration") {
-                Some(declaration) => declaration,
-                None => return false,
-            }
+            let Some(declaration) = statement.child_by_field_name("declaration") else {
+                continue;
+            };
+            declaration
         } else {
             statement
         };
         match declaration.kind() {
-            "function_declaration" => declaration
-                .child_by_field_name("name")
-                .is_some_and(|name| JS_TEST_CALLEES.contains(&node_text(&name, source).as_str())),
+            "function_declaration" => {
+                if let Some(index) = declaration
+                    .child_by_field_name("name")
+                    .and_then(|name| js_test_callee_index(&name, source))
+                {
+                    declared[index] = true;
+                    callable[index] = true;
+                }
+            }
             "lexical_declaration" | "variable_declaration" => {
                 let mut inner = declaration.walk();
-                declaration.children(&mut inner).any(|declarator| {
-                    declarator.kind() == "variable_declarator"
-                        && declarator.child_by_field_name("name").is_some_and(|name| {
-                            name.kind() == "identifier"
-                                && JS_TEST_CALLEES.contains(&node_text(&name, source).as_str())
-                        })
-                })
+                for declarator in declaration.children(&mut inner) {
+                    if declarator.kind() == "variable_declarator"
+                        && let Some(name) = declarator.child_by_field_name("name")
+                        && name.kind() == "identifier"
+                        && let Some(index) = js_test_callee_index(&name, source)
+                    {
+                        declared[index] = true;
+                        if declarator
+                            .child_by_field_name("value")
+                            .is_some_and(|value| {
+                                matches!(value.kind(), "arrow_function" | "function_expression")
+                            })
+                        {
+                            callable[index] = true;
+                        }
+                    }
+                }
             }
-            _ => false,
+            _ => {}
         }
-    })
+    }
+    (declared, callable)
 }
 
 /// A top-level `describe(` / `it(` / `test(` call marks the program as a
-/// test file unless the program itself declares that callee: a product
-/// module with its own `function test(...)` is calling its own code.
-fn js_program_has_top_level_test_call(root: &Node, source: &[u8]) -> bool {
-    if js_program_binds_test_callee(root, source) {
-        return false;
-    }
+/// test file unless the program itself declares that particular callee.
+fn js_program_has_top_level_test_call(
+    root: &Node,
+    source: &[u8],
+    local_callees: &[bool; JS_TEST_CALLEES.len()],
+) -> bool {
     let mut cursor = root.walk();
     root.children(&mut cursor).any(|statement| {
         statement.kind() == "expression_statement"
             && statement.child(0).is_some_and(|expr| {
-                expr.kind() == "call_expression" && js_call_is_test(&expr, source)
+                expr.kind() == "call_expression" && js_call_is_test(&expr, source, local_callees)
             })
     })
 }
 
-fn js_inside_test_call(def_node: &Node, source: &[u8]) -> bool {
+fn js_inside_test_call(
+    def_node: &Node,
+    source: &[u8],
+    local_callees: &[bool; JS_TEST_CALLEES.len()],
+) -> bool {
     let mut current = def_node.parent();
     while let Some(node) = current {
-        if node.kind() == "call_expression" && js_call_is_test(&node, source) {
+        if node.kind() == "call_expression" && js_call_is_test(&node, source, local_callees) {
             return true;
         }
         current = node.parent();
