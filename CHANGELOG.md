@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- `codesage dependencies`, `describe` and `impact --forward` filter reverse references to import, import-binding and include kinds before joining their files, with unchanged output. On ripgrep `crates/core/flags/defs.rs`, median `dependencies` time fell from 143.09 to 94.23 ms (-34.1% time, 11 interleaved runs).
+
 ## [0.68.0] - 2026-12-28
 
 ### Added
