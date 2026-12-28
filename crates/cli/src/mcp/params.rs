@@ -707,7 +707,7 @@ pub struct SearchParams {
     #[serde(default, deserialize_with = "deser_optional_usize")]
     pub offset: Option<usize>,
     #[schemars(
-        description = "Filter by language: php, python, c, cpp, java, rust, javascript, typescript, go"
+        description = "Filter by language: php, python, c, cpp, java, rust, javascript, typescript, go, blood"
     )]
     pub language: Option<Language>,
     #[schemars(description = "Filter by file path glob patterns")]
@@ -738,7 +738,7 @@ pub struct FeaturesParams {
     )]
     pub kind: Option<FeatureKind>,
     #[schemars(
-        description = "Filter by language: php, python, c, cpp, java, rust, javascript, typescript, go"
+        description = "Filter by language: php, python, c, cpp, java, rust, javascript, typescript, go, blood"
     )]
     pub language: Option<Language>,
     #[schemars(description = "Filter by tag substring (e.g. \"framework:laravel\", \"library\")")]
@@ -1128,6 +1128,7 @@ mod tests {
             "javascript",
             "typescript",
             "go",
+            "blood",
         ] {
             let p: FeaturesParams = serde_json::from_value(json!({
                 "project": "/p",

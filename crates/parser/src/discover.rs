@@ -671,6 +671,7 @@ pub const TEST_LIKE_EXCLUDE_PATTERNS: &[&str] = &[
     "**/*_test.py",
     "**/*_test.rs",
     "**/*_test.go",
+    "**/*_tests.blood",
     // C/C++ tests often live beside production source.
     "**/*_test.cc",
     "**/*_test.cpp",

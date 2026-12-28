@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- Blood (`.blood`) is indexed: definitions, `test` blocks, calls, constructions and type references. A bare name binds across files to the only definition of it in the same namespace and package.
+
 ### Changed
 
 - `find_references` reuses Python binding reads within one request. On two Python symbols with 92 and 108 references, median CPU time fell from 176 to 28 ms and from 107 to 34 ms (12 alternating pairs each).

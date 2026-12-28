@@ -489,7 +489,7 @@ enum Commands {
         /// Filter by feature kind (cli-command, route, library, test-suite, etc.)
         #[arg(long)]
         kind: Option<String>,
-        /// Filter by language (rust, php, c, cpp, python, javascript, typescript, go)
+        /// Filter by language (rust, php, c, cpp, python, javascript, typescript, go, blood)
         #[arg(long)]
         lang: Option<String>,
         /// Filter by tag substring (e.g. "framework:laravel", "library")

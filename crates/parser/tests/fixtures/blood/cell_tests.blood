@@ -1,0 +1,17 @@
+namespace std.cell_tests;
+
+priv struct Padded {
+    tag: u8,
+}
+
+priv fn swap_generic<T: std.Copy>(c: std.cell.Cell<T>, move next: T) -> T {
+    c.replace(move next)
+}
+
+test "Cell scalars: new, get, set" {
+    let c = std.cell.Cell.new<u64>(5u64)
+    let p = Padded { tag: 1u8 }
+    provide { std.sys.Host } {
+        assert swap_generic(c, 7u64) == 5u64 && p.tag == 1u8
+    }
+}

@@ -14,6 +14,7 @@ pub(crate) fn ts_language(language: Language) -> tree_sitter::Language {
         Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
         Language::TypeScript => tree_sitter_typescript::LANGUAGE_TSX.into(),
         Language::Go => tree_sitter_go::LANGUAGE.into(),
+        Language::Blood => codesage_tree_sitter_blood::LANGUAGE.into(),
     }
 }
 

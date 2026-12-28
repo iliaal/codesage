@@ -84,6 +84,14 @@ fn callable_signatures_cover_all_supported_languages() {
             "string[]",
             vec!["key", "limit"],
         ),
+        (
+            Language::Blood,
+            "api.blood",
+            "pub fn std.fetch(key: str, limit: u64 = 2) -> Option<str> { return .None }",
+            "fetch",
+            "Option<str>",
+            vec!["key", "limit"],
+        ),
     ] {
         let signature = signature(source, language, path, name);
         assert_eq!(
@@ -109,7 +117,7 @@ fn callable_signatures_cover_all_supported_languages() {
             Language::C | Language::Go => (2, Some(2)),
             Language::Cpp => (0, Some(1)),
             Language::Php => (1, None),
-            Language::Python | Language::TypeScript => (1, Some(2)),
+            Language::Python | Language::TypeScript | Language::Blood => (1, Some(2)),
             Language::Rust | Language::Java => (1, Some(1)),
             Language::JavaScript => unreachable!(),
         };

@@ -130,6 +130,10 @@ fn test_sibling_paths(
         ]);
     }
 
+    if file_path.ends_with(".blood") {
+        candidates.push(format!("{dir}/{stem}_tests.blood"));
+    }
+
     let mut found = Vec::new();
     for c in &candidates {
         let normalized = c.trim_start_matches('/').to_string();

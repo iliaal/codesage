@@ -453,6 +453,7 @@ fn test_conventions_for(languages: &[LanguageStat]) -> Vec<String> {
             }
             Language::Python => "Python: `test_foo.py` / `foo_test.py` (sibling or under `tests/`)",
             Language::Go => "Go: `foo_test.go` sibling",
+            Language::Blood => "Blood: `foo_tests.blood` sibling with `test \"name\"` blocks",
             Language::Rust => {
                 "Rust: integration tests under `<crate>/tests/*.rs`; inline `#[cfg(test)] mod tests`"
             }

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/protocol",
+    "crates/tree-sitter-blood",
     "crates/parser",
     "crates/storage",
     "crates/embed",
@@ -19,6 +20,7 @@ repository = "https://github.com/iliaal/codesage"
 [workspace.dependencies]
 codesage-protocol = { path = "crates/protocol" }
 codesage-parser = { path = "crates/parser" }
+codesage-tree-sitter-blood = { path = "crates/tree-sitter-blood" }
 codesage-storage = { path = "crates/storage" }
 codesage-embed = { path = "crates/embed" }
 codesage-graph = { path = "crates/graph" }
