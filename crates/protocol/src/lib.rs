@@ -2971,7 +2971,8 @@ pub struct TraceFrame {
     /// `faulthandler` dump, `Current thread` comes before the other threads.
     /// ASan: the access stack, then `freed by`, then `previously allocated by`.
     /// Go: the `[running]` goroutine, then the rest as printed. Rust: one stack
-    /// per `thread '…' panicked at` header. PHP `Next` chains: as printed.
+    /// per `thread '…' panicked at` header. PHP `Next` chains: as printed; a
+    /// Monolog or Laravel log entry: its last `[previous exception]` first.
     /// `FromTraceReport.root_cause_first` says whether stack 0 is a cause or
     /// merely first.
     pub stack: u32,
@@ -3001,7 +3002,8 @@ pub struct TraceFrame {
     /// name disagrees with the spanning symbol (a closure, lambda, or trait
     /// impl the parser did not record), a same-file definition of the printed
     /// name wins; for PHP call-site frames it is the callee's definition,
-    /// possibly in another file.
+    /// possibly in another file, or the function that declares the closure for
+    /// a PHP 8.4 `{closure:Ns\Class::method():12}`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub symbol: Option<TraceSymbol>,
     /// On `ambiguous`: the indexed file paths that share the frame's path
@@ -3031,7 +3033,7 @@ pub struct FromTraceReport {
     /// Stacks found in the input (1 for a plain trace; more for Java
     /// `Caused by`, Python chained tracebacks and `faulthandler` threads, ASan
     /// freed/allocated stacks, Go goroutine dumps, Rust multi-thread panics,
-    /// PHP `Next` chains).
+    /// PHP `Next` and `[previous exception]` chains and log entries).
     pub stacks: usize,
     /// True when the format's semantics make stack 0 the root cause (a Java
     /// cause chain; a Go dump whose `[running]` goroutine was found). False
