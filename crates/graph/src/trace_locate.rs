@@ -576,8 +576,9 @@ fn cpp_frame(sig: &str, has_addr: bool) -> Option<(String, Option<(String, u32)>
             b'(' => b')',
             b'[' => b']',
             b'{' => b'}',
-            // Inside parentheses `<` may be text, as in gdb's `<optimized out>`.
-            b'<' if parens == 0 => b'>',
+            // Inside parentheses `<` may be text, as in gdb's `<optimized out>`,
+            // and inside brackets half of Go's `chan<- int` or `<-chan int`.
+            b'<' if parens == 0 && !open.contains(&b']') => b'>',
             _ => 0,
         };
         if close != 0 {
@@ -2203,6 +2204,19 @@ SUMMARY: AddressSanitizer: heap-use-after-free /home/u/proj/src/parse.c:123:12 i
             ),
             (r#"0x1 in f (s="\\") at a.c:5"#, "f a.c:5"),
             ("0x1 in f (t=12:30, u=1) at a.c:5", "f a.c:5"),
+            // Templates and comparisons inside brackets.
+            (
+                "0x1 in f(int) [with T = P<A<int>, B[3]>; U = void (*)(A<T>)] /a.cpp:5",
+                "f /a.cpp:5",
+            ),
+            (
+                "0x1 in P<int [(1<2)], A<int [3]> >::go (this=0x0) at a.cpp:5",
+                "P::go a.cpp:5",
+            ),
+            (
+                "0x1 in <[A<T>; 3] as Iterator>::next /a.rs:5",
+                "<[A<T>; 3] as Iterator>::next /a.rs:5",
+            ),
             // No debug info: the module is no source file.
             (
                 "0x1 in A::f(int) const (/my app (v2)/a.so+0x1f) (BuildId: ab)",
@@ -2267,6 +2281,19 @@ SUMMARY: AddressSanitizer: heap-use-after-free /home/u/proj/src/parse.c:123:12 i
             (
                 "0x1 in main.Map[go.shape.struct { main.a string; main.b string }] (k=...) at /srv/main.go:21",
                 "main.Map[...] /srv/main.go:21",
+            ),
+            // The arrow of a channel type is no bracket.
+            (
+                "0x1 in main.Box[go.shape.chan<- int].Get (b=...) at /srv/main.go:8",
+                "main.Box[...].Get /srv/main.go:8",
+            ),
+            (
+                "0x1 in main.Map[go.shape.<-chan int,go.shape.struct { main.a <-chan int }] (k=...) at /srv/main.go:21",
+                "main.Map[...] /srv/main.go:21",
+            ),
+            (
+                "0x1 in main.(*Box[go.shape.<-chan int]).Put (b=0x1) at /srv/main.go:9",
+                "main.(*Box[...]).Put /srv/main.go:9",
             ),
             // A sanitizer prints no arguments.
             (
