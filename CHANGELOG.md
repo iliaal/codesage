@@ -2,7 +2,7 @@
 
 ### Added
 
-- Blood (`.blood`) is indexed: definitions, `test` blocks, calls, constructions and type references.
+- Blood (`.blood`) is indexed: definitions, `test` blocks, calls, constructions and type references. A bare name binds across files to the only definition of it in the same namespace and package.
 
 ### Changed
 

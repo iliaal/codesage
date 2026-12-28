@@ -140,6 +140,7 @@ pub(crate) struct WalkCache {
     rust_modules: Option<Arc<crate::rust_modules::RustModules>>,
     header_includes: HeaderIncludes,
     go_calls: crate::go_modules::GoCalls,
+    blood_names: crate::blood_names::BloodNames,
     constructors: crate::construction::Constructors,
     /// Raw candidate rows per spelling, read once for all definitions that
     /// share it; charged to its own budget of `MAX_REFERENCE_BYTES` and
@@ -496,6 +497,13 @@ impl WalkCache {
             }
             return Ok(resolved);
         }
+        if let Some(only) = self.blood_names.target(db, row)? {
+            let mut resolved = vec![only];
+            if let Some(target) = target {
+                resolved.retain(|candidate| symbol_identity_key(candidate) == *target);
+            }
+            return Ok(resolved);
+        }
         let mut resolved = match self.python_reference(db, row)? {
             Some(resolved) => resolved,
             None => {
@@ -693,6 +701,10 @@ impl WalkCache {
                 self.go_calls.resolve(db, row)?,
                 crate::go_modules::GoResolution::Unrelated
             )
+            || self
+                .blood_names
+                .target(db, row)?
+                .is_some_and(|only| symbol_identity_key(&only) == symbol_identity_key(sym))
         {
             return Ok(true);
         }
@@ -1909,6 +1921,7 @@ pub(crate) fn needs_reference_resolution(row: &Reference) -> bool {
     codesage_protocol::python::is_python_path(&row.from_file)
         || codesage_parser::detect::is_extensionless(std::path::Path::new(&row.from_file))
         || crate::go_modules::scoped_reference(row)
+        || crate::blood_names::scoped_reference(row)
         || crate::bundle::is_js_private_reference(row)
         || matches!(
             row.kind,

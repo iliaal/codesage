@@ -455,6 +455,7 @@ fn attach_handles(
     let mut resolved_pairs = HashSet::new();
     let mut go_calls = crate::go_modules::GoCalls::with_deadline(deadline);
     let mut header_includes = HeaderIncludes::with_deadline(deadline);
+    let mut blood_names = crate::blood_names::BloodNames::default();
     let mut js_private = crate::bundle::JsPrivateMethodCache::default();
     for (index, row) in rows.iter_mut().enumerate() {
         codesage_protocol::work::checkpoint()?;
@@ -620,6 +621,13 @@ fn attach_handles(
                 resolved_pairs.insert(pair);
                 continue;
             }
+        }
+        // Not cached by spelling: one file can hold several namespaces.
+        if let Some(only) = blood_names.target(db, row)? {
+            row.to = caches.unique_handle(&only)?;
+            resolved_targets[index] = Some(symbol_identity(&only));
+            resolved_pairs.insert(pair);
+            continue;
         }
         let key = (row.from_file.clone(), row.to_name.clone(), row.kind);
         if let Some(cached) = resolved.get(&key) {

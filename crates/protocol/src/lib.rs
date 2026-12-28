@@ -632,6 +632,11 @@ str_enum!(ReferenceKind {
     ImportBinding => "import_binding",
 });
 
+/// The `Reference::macro_mask` value of a Blood reference whose bare spelling
+/// does not name a namespace item: a method called on a value, or a name the
+/// enclosing function binds as a local.
+pub const BLOOD_NOT_NAMESPACE_NAME: u16 = 1;
+
 /// Wire format is the manual `Serialize` impl below: it adds `from`, the
 /// handle computed from `from_file` + `from_symbol`, next to the stored
 /// fields; the custom `Deserialize` restores `from_line` and handle omission
@@ -693,6 +698,8 @@ pub struct Reference {
     /// zero for a reference written outside such arguments. Bit order is
     /// `codesage_parser::references::rust_std_expression_macro_names`. Stored
     /// in `refs.macro_mask`, never sent.
+    ///
+    /// A Blood reference uses the column for [`BLOOD_NOT_NAMESPACE_NAME`].
     #[serde(skip)]
     pub macro_mask: u16,
 }

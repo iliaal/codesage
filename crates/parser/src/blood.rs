@@ -3,7 +3,11 @@
 //! carry one (`fn Cell.get`, `pub type std.sys.Width`). Types start uppercase,
 //! namespaces and values lowercase, constants are all caps.
 
-use codesage_protocol::{Reference, ReferenceKind, SymbolKind, Visibility};
+use std::collections::{HashMap, HashSet};
+
+use codesage_protocol::{
+    BLOOD_NOT_NAMESPACE_NAME, Reference, ReferenceKind, SymbolKind, Visibility,
+};
 use tree_sitter::Node;
 
 use crate::parse::node_text_lossy;
@@ -225,6 +229,41 @@ fn in_pattern(node: Node<'_>) -> bool {
     false
 }
 
+/// Every name a parameter or pattern inside `function` binds. Only lowercase
+/// names are taken from patterns, where capitals spell types and variants.
+fn local_names(function: Node<'_>, source: &[u8]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let mut pending = vec![(function, false)];
+    while let Some((node, in_binding)) = pending.pop() {
+        if in_binding && matches!(node.kind(), "identifier" | "raw_identifier") {
+            let name = node_text_lossy(&node, source);
+            if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                names.insert(name);
+            }
+        }
+        if matches!(
+            node.kind(),
+            "parameter" | "closure_parameter" | "block_params" | "loop_state" | "let_member"
+        ) {
+            for name in node.children_by_field_name("name", &mut node.walk()) {
+                names.insert(node_text_lossy(&name, source));
+            }
+        }
+        let tests_variant =
+            node.kind() == "binary_expr" && node.child(1).is_some_and(|op| op.kind() == "is");
+        let mut cursor = node.walk();
+        let mut more = cursor.goto_first_child();
+        while more {
+            let field = cursor.field_name();
+            let binds =
+                in_binding || field == Some("pattern") || (tests_variant && field == Some("right"));
+            pending.push((cursor.node(), binds));
+            more = cursor.goto_next_sibling();
+        }
+    }
+    names
+}
+
 fn is_type_parameter(node: Node<'_>, name: &str, source: &[u8]) -> bool {
     let declares = |parameter: Node<'_>| {
         parameter
@@ -277,6 +316,8 @@ struct Rows<'a> {
     file_path: &'a str,
     columns: crate::position::Utf8Columns<'a>,
     refs: Vec<Reference>,
+    /// Local names of each function already walked, by node id.
+    locals: HashMap<usize, HashSet<String>>,
 }
 
 impl Rows<'_> {
@@ -327,6 +368,37 @@ impl Rows<'_> {
         true
     }
 
+    /// Whether the function around `node` binds `name`. Scopes inside the
+    /// function are not told apart, so a name bound anywhere in it counts.
+    fn is_local(&mut self, node: Node<'_>, name: &str) -> bool {
+        let mut function = None;
+        let mut current = node.parent();
+        while let Some(scope) = current {
+            if matches!(scope.kind(), "fn_item" | "test_item" | "layer_item") {
+                function = Some(scope);
+                if scope.kind() != "fn_item" {
+                    break;
+                }
+            }
+            current = scope.parent();
+        }
+        let Some(function) = function else {
+            return false;
+        };
+        let source = self.source;
+        self.locals
+            .entry(function.id())
+            .or_insert_with(|| local_names(function, source))
+            .contains(name)
+    }
+
+    /// Mark the row just pushed as not naming a namespace item.
+    fn not_namespace_name(&mut self) {
+        if let Some(row) = self.refs.last_mut() {
+            row.macro_mask = BLOOD_NOT_NAMESPACE_NAME;
+        }
+    }
+
     fn call(&mut self, function: Node<'_>) {
         let Some(segments) = path_of(function) else {
             // A method on a call result or an index has no path to keep.
@@ -335,11 +407,17 @@ impl Rows<'_> {
                 && is_name(&property)
             {
                 self.push(ReferenceKind::Call, &[property]);
+                self.not_namespace_name();
             }
             return;
         };
         if !in_pattern(function) {
             self.push(ReferenceKind::Call, &segments);
+            if let [only] = segments.as_slice()
+                && self.is_local(function, &node_text_lossy(only, self.source))
+            {
+                self.not_namespace_name();
+            }
         }
         self.push_scope(&segments);
     }
@@ -443,6 +521,7 @@ pub(crate) fn references<'tree>(
         file_path,
         columns: crate::position::Utf8Columns::new(source),
         refs: Vec::new(),
+        locals: HashMap::new(),
     };
     for (pattern, node) in captures {
         codesage_protocol::work::checkpoint()?;
