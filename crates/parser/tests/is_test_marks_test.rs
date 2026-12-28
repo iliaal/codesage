@@ -547,3 +547,96 @@ fn file_level_verdict_matches_the_whole_file_marks() {
         );
     }
 }
+
+#[test]
+fn a_local_test_name_does_not_hide_other_framework_callees() {
+    for (language, path) in [
+        (Language::JavaScript, "src/check.js"),
+        (Language::TypeScript, "src/check.ts"),
+    ] {
+        for local in ["describe", "it", "test"] {
+            for framework in ["describe", "it", "test"] {
+                if local == framework {
+                    continue;
+                }
+                for declaration in [
+                    format!("function {local}(name, callback) {{ callback(name); }}"),
+                    format!("export const {local} = (name, callback) => callback(name);"),
+                    format!("export let {local} = null;"),
+                    format!("var {local} = null;"),
+                ] {
+                    let source = format!(
+                        "import {{ {framework} }} from 'vitest';\n{declaration}\nfunction fixture() {{}}\n{framework}.skip('suite', () => {{ function helper() {{}} }});"
+                    );
+                    let syms = symbols(&source, language, path);
+                    let tree = parse_file(source.as_bytes(), language).unwrap();
+                    assert!(
+                        file_is_test_by_syntax(&tree, source.as_bytes(), language),
+                        "{source}"
+                    );
+                    assert!(is_test(&syms, "fixture"), "{source}");
+                    assert!(is_test(&syms, "helper"), "{source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn local_test_callbacks_are_product_but_other_nested_framework_callbacks_are_tests() {
+    for (language, path) in [
+        (Language::JavaScript, "src/runner.js"),
+        (Language::TypeScript, "src/runner.ts"),
+    ] {
+        for local in ["describe", "it", "test"] {
+            for framework in ["describe", "it", "test"] {
+                if local == framework {
+                    continue;
+                }
+                let source = format!(
+                    "import {{ {framework} }} from 'vitest';\nfunction {local}(label, fn) {{ fn(label); }}\n{local}('startup', () => {{ function productCallback() {{}} }});\nfunction register() {{\n{local}.each([1])('local', () => {{ function localNested() {{}} }});\n{framework}.each([1])('suite', () => {{ function testHelper() {{}} }});\n}}"
+                );
+                let tree = parse_file(source.as_bytes(), language).unwrap();
+                assert!(
+                    !file_is_test_by_syntax(&tree, source.as_bytes(), language),
+                    "{source}"
+                );
+                let syms = symbols(&source, language, path);
+                assert!(!is_test(&syms, "productCallback"), "{source}");
+                assert!(!is_test(&syms, "localNested"), "{source}");
+                assert!(is_test(&syms, "testHelper"), "{source}");
+                assert!(!is_test(&syms, "register"), "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn locally_defined_callable_variables_but_not_opaque_initializers_suppress_callback_marks() {
+    for (language, path) in [
+        (Language::JavaScript, "src/runner.js"),
+        (Language::TypeScript, "src/runner.ts"),
+    ] {
+        for (initializer, expected) in [
+            ("(label, cb) => cb(label)", false),
+            ("function(label, cb) { cb(label); }", false),
+            ("require('node:test')", true),
+            ("framework.test", true),
+            ("null", true),
+        ] {
+            let source = format!(
+                "const test = {initializer};\ntest('suite', () => {{ function callback() {{}} }});"
+            );
+            let tree = parse_file(source.as_bytes(), language).unwrap();
+            assert!(
+                !file_is_test_by_syntax(&tree, source.as_bytes(), language),
+                "{source}"
+            );
+            assert_eq!(
+                is_test(&symbols(&source, language, path), "callback"),
+                expected,
+                "{source}"
+            );
+        }
+    }
+}

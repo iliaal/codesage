@@ -451,3 +451,67 @@ fn a_top_level_describe_marks_the_file_even_when_the_path_does_not() {
     assert_eq!(flags.get("src/product.check.ts"), Some(&true), "{flags:?}");
     assert_eq!(flags.get("src/product.ts"), Some(&false), "{flags:?}");
 }
+
+#[test]
+fn local_js_test_names_do_not_contaminate_stored_test_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("library.ts"), "export function target() {}\n").unwrap();
+    std::fs::write(
+        root.join("runner.ts"),
+        r#"
+import { target } from "./library";
+import { describe } from "vitest";
+function test(label, callback) { callback(label); }
+test("startup", () => {
+    function productCallback() { target(); }
+    productCallback();
+});
+function register() {
+    describe("suite", () => {
+        function nestedTest() { target(); }
+        nestedTest();
+    });
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("suite.ts"),
+        r#"
+import { describe } from "vitest";
+function test(label, callback) { callback(label); }
+function fixture() {}
+describe("suite", () => { fixture(); });
+"#,
+    )
+    .unwrap();
+    let db = Database::open_in_memory().unwrap();
+    full_index(root, &db, &[], false).unwrap();
+    let flags = db.all_file_test_flags().unwrap();
+    let by_path: std::collections::HashMap<&str, bool> = flags
+        .iter()
+        .map(|(path, is_test, _)| (path.as_str(), *is_test))
+        .collect();
+    assert!(!by_path["runner.ts"]);
+    assert!(by_path["suite.ts"]);
+    assert!(!symbol(&db, "productCallback")[0].is_test);
+    assert!(symbol(&db, "nestedTest")[0].is_test);
+    assert!(symbol(&db, "fixture")[0].is_test);
+    let refs = codesage_graph::find_references(
+        &db,
+        &FindReferencesRequest {
+            symbol_name: "target".to_string(),
+            kind: None,
+        },
+    )
+    .unwrap()
+    .results;
+    for (name, expected) in [("productCallback", false), ("nestedTest", true)] {
+        let row = refs
+            .iter()
+            .find(|r| r.from_symbol.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no reference from {name}: {refs:?}"));
+        assert_eq!(row.is_test, expected, "{row:?}");
+    }
+}
