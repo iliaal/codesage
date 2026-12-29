@@ -10,6 +10,8 @@
 - `codesage dependencies`, file `impact`, `tests-for` and import cycles follow a JavaScript/TypeScript `.` or `..` import (`import { x } from '..'`), and `../` that reaches the project root, to the directory's `index` file. In Hono 56 of 980 import edges were missing.
 - A JavaScript/TypeScript import with a trailing slash, such as `./` or `../sub/`, resolves to the directory's `index` file only, not to a file with the directory's name.
 - A `tsconfig` or `jsconfig` `paths` alias for the project root, such as `"~": ["."]`, resolves to the root `index` file. It stayed unresolved.
+- The file watcher no longer re-checks a large project in a loop after it loses change events. On a tree with 159,000 directories, CPU time fell from 412 to 47 seconds for the same 8 minutes of writes. Saved files are still indexed one by one while a re-check waits, at most 5 minutes after the previous one.
+- The watcher's event-loss warning names the project, the cause, and the seconds until the repair.
 
 ## [0.68.0] - 2026-12-28
 

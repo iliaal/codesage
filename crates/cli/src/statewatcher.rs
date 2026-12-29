@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,6 +40,9 @@ const PENDING_PATH_LIMIT: usize = 4096;
 const PENDING_PATH_BYTES: usize = 4 * 1024 * 1024;
 /// Coalesce backlog replay: events queued during a bulk pass must not trigger another pass per batch.
 const BULK_COOLDOWN: Duration = Duration::from_secs(3);
+/// Longest wait before repairing event loss that follows a repair. Repairing walks every watched
+/// directory, so back-to-back repairs under a steady event source keep a core busy.
+const MAX_LOSS_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_IDLE_SECS: u64 = 1800;
 /// Bound hard removal failures so queued paths cannot prevent idle exit forever.
 /// Lock contention does not count toward this limit.
@@ -143,6 +146,38 @@ enum WorkOutcome {
     Skipped,
     /// Hard error (I/O, DB). Per-file obligations use bounded retries before parking.
     Failed,
+}
+
+/// Spaces out repairs of event loss when each repair is followed by another loss.
+#[derive(Default)]
+struct LossBackoff {
+    streak: u32,
+    repaired_at: Option<Instant>,
+}
+
+impl LossBackoff {
+    fn repaired(&mut self, now: Instant) {
+        self.repaired_at = Some(now);
+    }
+
+    /// The wait before the next repair; zero for a loss that does not follow a recent repair.
+    fn next_delay(&mut self, now: Instant) -> Duration {
+        let quiet = self
+            .repaired_at
+            .is_some_and(|at| now.duration_since(at) >= MAX_LOSS_BACKOFF);
+        if quiet {
+            self.streak = 0;
+        }
+        let delay = if self.streak == 0 {
+            Duration::ZERO
+        } else {
+            BULK_COOLDOWN
+                .saturating_mul(2u32.saturating_pow(self.streak))
+                .min(MAX_LOSS_BACKOFF)
+        };
+        self.streak = self.streak.saturating_add(1);
+        delay
+    }
 }
 
 struct StatusGuard(PathBuf);
@@ -257,6 +292,7 @@ fn run_statewatcher_with_admission(
     let mut js_config_inputs = js_path_config_inputs(&config.db_path);
     let mut deferred_since: Option<Instant> = None;
     let mut refresh = FilterRefresh::default();
+    let mut loss_backoff = LossBackoff::default();
 
     tracing::info!(
         root = %config.project_root.display(),
@@ -291,19 +327,33 @@ fn run_statewatcher_with_admission(
             work_retries.clear();
             parked.clear();
             batch_event_times.clear();
-            admission.lost.store(true, Ordering::Release);
+            admission.lost.mark(LossCause::PendingWork);
         }
-        if admission.lost.swap(false, Ordering::AcqRel) {
-            refresh.request(Instant::now());
-            refresh.retry_at = Some(
-                refresh
-                    .retry_at
-                    .unwrap_or_else(Instant::now)
-                    .max(bulk_cooldown_until.unwrap_or_else(Instant::now)),
-            );
-            tracing::warn!(
-                "filesystem notification loss; retaining full reconciliation obligation"
-            );
+        if let Some(causes) = admission.lost.take() {
+            let now = Instant::now();
+            let already_waiting = refresh.reload;
+            let delay = if already_waiting {
+                Duration::ZERO
+            } else {
+                loss_backoff.next_delay(now)
+            };
+            refresh.request(now);
+            // Per-file indexing must go on while the repair waits.
+            refresh.reconciling = false;
+            let retry_at = refresh
+                .retry_at
+                .unwrap_or(now)
+                .max(bulk_cooldown_until.unwrap_or(now))
+                .max(now + delay);
+            refresh.retry_at = Some(retry_at);
+            if !already_waiting {
+                tracing::warn!(
+                    root = %config.project_root.display(),
+                    causes,
+                    repair_in_secs = retry_at.saturating_duration_since(now).as_secs(),
+                    "filesystem notification loss; retaining full reconciliation obligation"
+                );
+            }
         }
         let received_event = match rx.recv_timeout(POLL_INTERVAL) {
             Ok(event) => {
@@ -600,7 +650,7 @@ fn run_statewatcher_with_admission(
                     || !removed_prefixes.is_empty()
                     || !work_retries.is_empty()
                     || !parked.is_empty()
-                    || admission.lost.load(Ordering::Acquire),
+                    || admission.lost.pending(),
                 refresh.parked(),
                 startup_reconciled,
             ),
@@ -646,7 +696,10 @@ fn run_statewatcher_with_admission(
             );
             let outcome = if refresh.reconciling {
                 match raw_outcome {
-                    WorkOutcome::Done => refresh = FilterRefresh::default(),
+                    WorkOutcome::Done => {
+                        refresh = FilterRefresh::default();
+                        loss_backoff.repaired(Instant::now());
+                    }
                     WorkOutcome::Skipped => refresh.retry_at = Some(Instant::now() + debounce),
                     WorkOutcome::Failed => refresh.failed(Instant::now(), debounce),
                 }
@@ -733,7 +786,7 @@ fn run_statewatcher_with_admission(
             || !parked.is_empty()
             || bulk_retry_at.is_some()
             || refresh.pending()
-            || admission.lost.load(Ordering::Acquire)
+            || admission.lost.pending()
         {
             last_activity = Instant::now();
         } else if is_idle(last_activity, config.idle_timeout) {
@@ -1986,10 +2039,49 @@ fn run_bulk_incremental_authorized(
     WorkOutcome::Done
 }
 
+#[derive(Clone, Copy)]
+enum LossCause {
+    KernelQueue = 1,
+    WatchError = 2,
+    EventQueue = 4,
+    OversizedEvent = 8,
+    PendingWork = 16,
+}
+
+/// The causes of event loss since the last `take`, as `LossCause` bits.
+#[derive(Default)]
+struct LossFlags(AtomicU8);
+
+impl LossFlags {
+    fn mark(&self, cause: LossCause) {
+        self.0.fetch_or(cause as u8, Ordering::AcqRel);
+    }
+
+    fn pending(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+
+    fn take(&self) -> Option<String> {
+        let bits = self.0.swap(0, Ordering::AcqRel);
+        let causes: Vec<&str> = [
+            (LossCause::KernelQueue, "kernel queue overflow"),
+            (LossCause::WatchError, "watch error"),
+            (LossCause::EventQueue, "event queue full"),
+            (LossCause::OversizedEvent, "oversized event"),
+            (LossCause::PendingWork, "pending work over budget"),
+        ]
+        .into_iter()
+        .filter(|(cause, _)| bits & *cause as u8 != 0)
+        .map(|(_, name)| name)
+        .collect();
+        (!causes.is_empty()).then(|| causes.join(", "))
+    }
+}
+
 #[derive(Clone)]
 struct EventAdmission {
     tx: mpsc::SyncSender<Event>,
-    lost: Arc<AtomicBool>,
+    lost: Arc<LossFlags>,
     unwatchable: Arc<Mutex<UnwatchablePaths>>,
 }
 
@@ -2007,7 +2099,7 @@ impl EventAdmission {
         (
             Self {
                 tx,
-                lost: Arc::new(AtomicBool::new(false)),
+                lost: Arc::default(),
                 unwatchable: Arc::default(),
             },
             rx,
@@ -2060,11 +2152,11 @@ impl EventAdmission {
 
     fn admit(&self, result: Result<Event, notify::Error>) {
         let Ok(event) = result else {
-            self.lost.store(true, Ordering::Release);
+            self.lost.mark(LossCause::WatchError);
             return;
         };
         if event.need_rescan() {
-            self.lost.store(true, Ordering::Release);
+            self.lost.mark(LossCause::KernelQueue);
             return;
         }
         if !matches!(
@@ -2081,7 +2173,7 @@ impl EventAdmission {
             for path in &event.paths {
                 if known.paths.remove(path) {
                     known.bytes = known.bytes.saturating_sub(path.as_os_str().len());
-                    self.lost.store(true, Ordering::Release);
+                    self.lost.mark(LossCause::WatchError);
                 }
             }
         }
@@ -2093,7 +2185,7 @@ impl EventAdmission {
                 .sum::<usize>()
                 > EVENT_PATH_BYTES
         {
-            self.lost.store(true, Ordering::Release);
+            self.lost.mark(LossCause::OversizedEvent);
             return;
         }
         // Backend allocation capacities and optional diagnostic strings are not admission budgets.
@@ -2106,7 +2198,7 @@ impl EventAdmission {
         if bounded.paths.iter().map(PathBuf::capacity).sum::<usize>() > EVENT_PATH_BYTES
             || self.tx.try_send(bounded).is_err()
         {
-            self.lost.store(true, Ordering::Release);
+            self.lost.mark(LossCause::EventQueue);
         }
     }
 }
@@ -2124,7 +2216,7 @@ fn pending_work_exceeds_budget(lengths: impl Iterator<Item = usize>) -> bool {
 
 fn event_watcher(admission: EventAdmission, project_root: &Path) -> Result<RecommendedWatcher> {
     let root = project_root.to_path_buf();
-    notify::recommended_watcher(move |mut res: Result<Event, notify::Error>| {
+    let handler = move |mut res: Result<Event, notify::Error>| {
         match &mut res {
             Ok(event) if !event.need_rescan() => {
                 event.paths.retain(|path| relevant_watch_path(&root, path));
@@ -2136,8 +2228,11 @@ fn event_watcher(admission: EventAdmission, project_root: &Path) -> Result<Recom
             _ => {}
         }
         admission.admit(res);
-    })
-    .context("creating filesystem watcher")
+    };
+    // notify's default also reports opens. Reading the tree, as registering a replacement
+    // watcher does, would then overflow this watcher's kernel queue and call for another repair.
+    let config = notify::Config::default().with_event_kinds(notify::EventKindMask::CORE);
+    RecommendedWatcher::new(handler, config).context("creating filesystem watcher")
 }
 
 fn relevant_watch_path(root: &Path, path: &Path) -> bool {
@@ -2819,7 +2914,7 @@ mod tests {
         for _ in 0..EVENT_QUEUE_CAPACITY + 1 {
             admission.admit(Ok(Event::new(EventKind::Modify(ModifyKind::Any))));
         }
-        assert!(admission.lost.load(Ordering::Acquire));
+        assert!(admission.lost.pending());
     }
 
     #[test]
@@ -2834,15 +2929,15 @@ mod tests {
         });
         await_watcher_condition(|| thread.is_finished());
         thread.join().unwrap();
-        assert!(admission.lost.load(Ordering::Acquire));
+        assert!(admission.lost.pending());
         assert_eq!(rx.try_iter().count(), EVENT_QUEUE_CAPACITY);
-        admission.lost.store(false, Ordering::Release);
+        admission.lost.take();
         for _ in 0..1000 {
             admission.admit(Ok(Event::new(EventKind::Access(
                 notify::event::AccessKind::Any,
             ))));
         }
-        assert!(!admission.lost.load(Ordering::Acquire));
+        assert!(!admission.lost.pending());
         assert!(rx.try_recv().is_err());
         for _ in 0..EVENT_QUEUE_CAPACITY + 1 {
             let mut event = Event::new(EventKind::Modify(ModifyKind::Any));
@@ -2868,26 +2963,78 @@ mod tests {
             events.len(),
             allocated_path_bytes
         );
-        assert!(admission.lost.load(Ordering::Acquire));
+        assert!(admission.lost.pending());
         for paths in [
             vec![PathBuf::from("x"); EVENT_PATH_LIMIT + 1],
             vec![PathBuf::from("x".repeat(EVENT_PATH_BYTES + 1))],
         ] {
-            admission.lost.store(false, Ordering::Release);
+            admission.lost.take();
             let mut event = Event::new(EventKind::Modify(ModifyKind::Any));
             event.paths = paths;
             admission.admit(Ok(event));
-            assert!(admission.lost.load(Ordering::Acquire));
+            assert!(admission.lost.pending());
             assert!(rx.try_recv().is_err());
         }
-        admission.lost.store(false, Ordering::Release);
+        admission.lost.take();
         admission.admit(Err(notify::Error::generic("backend lost coverage")));
-        assert!(admission.lost.load(Ordering::Acquire));
-        admission.lost.store(false, Ordering::Release);
+        assert!(admission.lost.pending());
+        admission.lost.take();
         admission.admit(Ok(
             Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)
         ));
-        assert!(admission.lost.load(Ordering::Acquire));
+        assert!(admission.lost.pending());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reading_watched_files_does_not_overflow_the_kernel_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical_root(tmp.path());
+        for name in ["a.rs", "b.rs"] {
+            std::fs::write(root.join(name), "fn f() {}\n").unwrap();
+        }
+        let capacity: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let (admission, rx) = EventAdmission::channel(EVENT_QUEUE_CAPACITY);
+        let mut watcher = event_watcher(admission.clone(), &root).unwrap();
+        watcher.watch(&root, RecursiveMode::NonRecursive).unwrap();
+
+        // The event thread blocks on this lock at the write, so the kernel has to queue the opens.
+        let stalled = admission.unwatchable.lock().unwrap();
+        std::fs::write(root.join("a.rs"), "fn g() {}\n").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        // The kernel merges equal neighbours, so alternate between two files.
+        for _ in 0..=capacity / 2 {
+            std::fs::File::open(root.join("a.rs")).unwrap();
+            std::fs::File::open(root.join("b.rs")).unwrap();
+        }
+        std::fs::write(root.join("last.rs"), "fn last() {}\n").unwrap();
+        drop(stalled);
+
+        await_watcher_condition(|| {
+            admission.lost.pending()
+                || rx
+                    .try_iter()
+                    .any(|event| event.paths.iter().any(|path| path.ends_with("last.rs")))
+        });
+        assert_eq!(admission.lost.take(), None);
+    }
+
+    #[test]
+    fn loss_after_each_repair_waits_longer_until_a_quiet_period() {
+        let mut backoff = LossBackoff::default();
+        let mut now = Instant::now();
+        let mut delays = Vec::new();
+        for _ in 0..9 {
+            delays.push(backoff.next_delay(now).as_secs());
+            now += Duration::from_secs(60);
+            backoff.repaired(now);
+        }
+        assert_eq!(delays, [0, 6, 12, 24, 48, 96, 192, 300, 300]);
+        assert_eq!(backoff.next_delay(now + MAX_LOSS_BACKOFF), Duration::ZERO);
     }
 
     #[test]
@@ -2927,7 +3074,7 @@ mod tests {
             }
             admission.admit(Ok(event));
         }
-        assert!(!admission.lost.load(Ordering::Acquire));
+        assert!(!admission.lost.pending());
         let shutdown = config.shutdown.clone();
         let watcher = RunningWatcher {
             shutdown,
@@ -3828,12 +3975,12 @@ mod tests {
             assert!(!admission.is_repeated_descendant_failure(root, error));
         }
 
-        assert!(!admission.lost.load(Ordering::Acquire));
+        assert!(!admission.lost.pending());
         admission.admit(Ok(Event::new(EventKind::Modify(ModifyKind::Metadata(
             notify::event::MetadataKind::Any,
         )))
         .add_path(PathBuf::from("/project/src/data/locked"))));
-        assert!(admission.lost.load(Ordering::Acquire));
+        assert!(admission.lost.pending());
         assert!(!admission.is_repeated_descendant_failure(root, &descendant));
         assert!(admission.is_repeated_descendant_failure(root, &descendant));
 
