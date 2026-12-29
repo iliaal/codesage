@@ -180,6 +180,98 @@ fn rust_cfg_test_requires_a_predicate_not_text_in_a_literal() {
     assert!(mismatches.is_empty(), "{mismatches:?}");
 }
 
+#[test]
+fn rust_inner_item_cfg_test_marks_only_its_scope() {
+    let cases = [
+        ("test", true),
+        ("all(test,)", true),
+        ("all(unix, all(/* gate */ test, feature = \"x\"))", true),
+        ("all(feature = \"a,test,b\")", false),
+        ("any(test, feature = \"x\")", false),
+        ("not(test)", false),
+        ("feature = \"test\"", false),
+    ];
+    let mut mismatches = Vec::new();
+    for (predicate, expected) in cases {
+        let source = format!(
+            r#"
+pub fn before() {{}}
+mod gated {{
+    //! documentation
+    #![allow(dead_code)]
+    #![cfg({predicate})]
+    pub fn module_helper() {{}}
+    mod nested {{ fn deep_helper() {{}} }}
+}}
+struct Receiver;
+impl Receiver {{
+    /* comment */
+    #![cfg({predicate})]
+    pub fn method() {{}}
+}}
+trait GatedTrait {{
+    #![cfg({predicate})]
+    fn signature(&self);
+    fn default_method(&self) {{}}
+}}
+fn gated_function() {{
+    #![cfg({predicate})]
+    fn function_helper() {{}}
+}}
+unsafe extern "C" {{
+    #![cfg({predicate})]
+    fn external();
+}}
+#[cfg({predicate})]
+unsafe extern "C" {{ fn outer_external(); }}
+mod product_module {{ fn product_helper() {{}} }}
+fn after() {{}}
+"#
+        );
+        let syms = symbols(&source, Language::Rust, "src/lib.rs");
+        let tree = parse_file(source.as_bytes(), Language::Rust).unwrap();
+        assert!(
+            !tree.root_node().has_error(),
+            "{predicate}: {}",
+            tree.root_node().to_sexp()
+        );
+        assert!(!file_is_test_by_syntax(
+            &tree,
+            source.as_bytes(),
+            Language::Rust
+        ));
+        for name in [
+            "gated",
+            "module_helper",
+            "nested",
+            "deep_helper",
+            "method",
+            "GatedTrait",
+            "signature",
+            "default_method",
+            "gated_function",
+            "function_helper",
+            "external",
+            "outer_external",
+        ] {
+            let actual = is_test(&syms, name);
+            if actual != expected {
+                mismatches.push((predicate, name, expected, actual));
+            }
+        }
+        for name in [
+            "before",
+            "Receiver",
+            "product_module",
+            "product_helper",
+            "after",
+        ] {
+            assert!(!is_test(&syms, name), "{predicate}: {name}");
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
 const PYTHON_SOURCE: &str = r#"
 import pytest
 

@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Rust items with a test-only inner cfg attribute in their module, function, impl, trait or extern block, and items in a test-gated extern block, are marked as test code. The next index reparses unchanged files.
+
 ## [0.68.0] - 2026-12-28
 
 ### Added
