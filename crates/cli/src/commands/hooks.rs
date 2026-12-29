@@ -2016,13 +2016,14 @@ mod tests {
 
         let log = root.join(".codesage/hooks.log");
         let state = root.join(".codesage/hook-state");
+        let lock = root.join(".codesage/hook-index.lock");
         for run in 1..=2 {
             assert!(run_with_shim().success(), "hook must still exit 0");
             let content = {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 loop {
                     let content = std::fs::read_to_string(&log).unwrap_or_default();
-                    if content.matches("] git-index exit=0").count() == run {
+                    if content.matches("] git-index exit=0").count() == run && !lock.exists() {
                         break content;
                     }
                     assert!(
