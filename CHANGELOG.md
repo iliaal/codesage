@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.68.1] - 2026-12-29
+
 ### Changed
 
 - `codesage dependencies`, `describe` and `impact --forward` filter reverse references to import, import-binding and include kinds before joining their files, with unchanged output. On ripgrep `crates/core/flags/defs.rs`, median `dependencies` time fell from 143.09 to 94.23 ms (-34.1% time, 11 interleaved runs).
@@ -1946,5 +1948,7 @@ Initial public release.
 
 [0.67.0]: https://github.com/iliaal/codesage/releases/tag/v0.67.0
 
-[Unreleased]: https://github.com/iliaal/codesage/compare/v0.68.0...HEAD
 [0.68.0]: https://github.com/iliaal/codesage/releases/tag/v0.68.0
+
+[Unreleased]: https://github.com/iliaal/codesage/compare/v0.68.1...HEAD
+[0.68.1]: https://github.com/iliaal/codesage/releases/tag/v0.68.1
