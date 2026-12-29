@@ -137,6 +137,11 @@ fn file_import_references_sql() -> String {
 
 /// Files that import `?1`: direct path imports, then refs naming one of its
 /// symbols. Used by `list_file_dependencies`; a plan test pins its shape.
+/// Each symbol match keeps only the kinds named in the outer kind condition
+/// (`import`, `import_binding`, `include`) before those rows are joined
+/// back to refs and files. The outer query admits `import_binding` only from
+/// Python files and then excludes Python files, so only `import` and
+/// `include` rows reach the result.
 const IMPORTED_BY_SQL: &str = "SELECT DISTINCT f.path
              FROM refs r JOIN files f ON r.from_file_id = f.id
              WHERE r.to_name = ?1
@@ -152,6 +157,7 @@ const IMPORTED_BY_SQL: &str = "SELECT DISTINCT f.path
                JOIN refs r ON r.to_name = s.qualified_name
                WHERE f_to.path = ?1
                  AND NOT (s.kind = 'method' AND f_to.language = 'c')
+                 AND r.kind IN ('import', 'import_binding', 'include')
                UNION ALL
                SELECT r.id
                FROM files f_to
@@ -163,6 +169,7 @@ const IMPORTED_BY_SQL: &str = "SELECT DISTINCT f.path
                  AND instr(r.to_name, '\\') > 0
                  AND instr(s.qualified_name, '\\') = 0
                  AND s.kind IN ('class', 'interface', 'trait', 'enum')
+                 AND r.kind IN ('import', 'import_binding', 'include')
                UNION ALL
                SELECT r.id
                FROM files f_to
@@ -182,6 +189,7 @@ const IMPORTED_BY_SQL: &str = "SELECT DISTINCT f.path
                        AND EXISTS (SELECT 1 FROM files f2 WHERE f2.id = s2.file_id AND f2.language = 'c')
                      )
                  )
+                 AND r.kind IN ('import', 'import_binding', 'include')
              ) m
              JOIN refs r ON r.id = m.ref_id
              JOIN files f_from ON r.from_file_id = f_from.id
@@ -2887,6 +2895,117 @@ mod tests {
             assert!(
                 !plan.iter().any(|step| step.starts_with("SCAN r")),
                 "{name}: {plan:?}"
+            );
+        }
+    }
+
+    /// Each symbol-match arm returns the importing files for `import` and
+    /// `include`, the only kinds that reach the result (a PHP
+    /// `import_binding` ref is dropped by the outer query), and drops other
+    /// kinds before joining their files.
+    #[test]
+    fn imported_by_filters_reference_kinds_in_each_symbol_match() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // (symbol name, qualified name, reference spelling, duplicate the short name elsewhere)
+        let arms = [
+            ("common", "ns::common", "ns::common", true),
+            ("Common", "Common", r"\COMMON", false),
+            ("common", "ns::common", "common", false),
+        ];
+        let kinds = [
+            "import",
+            "include",
+            "import_binding",
+            "call",
+            "macro_call",
+            "function_value",
+            "value_use",
+            "instantiation",
+            "inheritance",
+            "trait_use",
+            "type_hint",
+            "route_handler",
+            "unknown_kind",
+        ];
+        for (arm, (name, qualified, spelling, duplicate)) in arms.into_iter().enumerate() {
+            let mut db = Database::open_in_memory().unwrap();
+            db.conn
+                .execute_batch(
+                    "INSERT INTO files (id, path, language, content_hash) VALUES
+                     (1, 'target.php', 'php', 'h'), (2, 'other.php', 'php', 'h');",
+                )
+                .unwrap();
+            let add_symbol = |file: i64, qualified: &str| {
+                db.conn
+                    .execute(
+                        "INSERT INTO symbols (file_id, name, qualified_name, kind, line_start, line_end, col_start, col_end)
+                         VALUES (?1, ?2, ?3, 'class', 1, 1, 0, 1)",
+                        rusqlite::params![file, name, qualified],
+                    )
+                    .unwrap();
+            };
+            add_symbol(1, qualified);
+            if duplicate {
+                add_symbol(2, "other::common");
+            }
+            for (i, kind) in kinds.iter().enumerate() {
+                let id = i as i64 + 10;
+                db.conn
+                    .execute(
+                        "INSERT INTO files (id, path, language, content_hash) VALUES (?1, ?2, 'php', 'h')",
+                        rusqlite::params![id, format!("use_{kind}.php")],
+                    )
+                    .unwrap();
+                db.conn
+                    .execute(
+                        "INSERT INTO refs (from_file_id, to_name, kind, line, col) VALUES (?1, ?2, ?3, 1, 0)",
+                        rusqlite::params![id, spelling, kind],
+                    )
+                    .unwrap();
+            }
+            let run = |db: &mut Database| {
+                let ticks = Arc::new(AtomicUsize::new(0));
+                let counter = Arc::clone(&ticks);
+                db.conn
+                    .progress_handler(
+                        1,
+                        Some(move || {
+                            counter.fetch_add(1, Ordering::Relaxed);
+                            false
+                        }),
+                    )
+                    .unwrap();
+                let rows: Vec<String> = db
+                    .conn
+                    .prepare(super::IMPORTED_BY_SQL)
+                    .unwrap()
+                    .query_map(["target.php"], |row| row.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                db.conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+                (rows, ticks.load(Ordering::Relaxed))
+            };
+            let (before, small) = run(&mut db);
+            assert_eq!(before, ["use_import.php", "use_include.php"], "arm {arm}");
+            db.conn
+                .execute(
+                    "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < 1001)
+                     INSERT INTO refs (from_file_id, to_name, kind, line, col)
+                     SELECT 2, ?1, 'call', i, 0 FROM n",
+                    [spelling],
+                )
+                .unwrap();
+            let (after, large) = run(&mut db);
+            assert_eq!(before, after, "arm {arm}");
+            // Reading and discarding a non-import row costs fewer VM steps than
+            // also joining it back to refs and files.
+            let per_row = (large - small) as f64 / 1000.0;
+            assert!(
+                per_row < 10.0,
+                "arm {arm}: {small} -> {large} VM steps after adding 1000 calls"
             );
         }
     }
