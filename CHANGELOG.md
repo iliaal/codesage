@@ -4,6 +4,10 @@
 
 - `codesage dependencies`, `describe` and `impact --forward` filter reverse references to import, import-binding and include kinds before joining their files, with unchanged output. On ripgrep `crates/core/flags/defs.rs`, median `dependencies` time fell from 143.09 to 94.23 ms (-34.1% time, 11 interleaved runs).
 
+### Fixed
+
+- Rust items with a test-only inner cfg attribute in their module, function, impl, trait or extern block, and items in a test-gated extern block, are marked as test code. The next index reparses unchanged files.
+
 ## [0.68.0] - 2026-12-28
 
 ### Added

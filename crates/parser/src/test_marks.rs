@@ -206,13 +206,35 @@ fn rust_file_has_inner_cfg_test(root: &Node, source: &[u8]) -> bool {
     })
 }
 
+/// Inner attributes in an item body gate the item itself, just as an
+/// outer attribute does. Look only at leading attributes and comments, not
+/// at attributes in a nested item or at the rest of a large function body.
+fn rust_item_has_inner_cfg_test(item: &Node, source: &[u8]) -> bool {
+    let Some(body) = item.child_by_field_name("body") else {
+        return false;
+    };
+    let mut cursor = body.walk();
+    body.named_children(&mut cursor)
+        .take_while(|child| {
+            child.is_extra()
+                || matches!(
+                    child.kind(),
+                    "inner_attribute_item" | "line_comment" | "block_comment"
+                )
+        })
+        .any(|child| {
+            child.kind() == "inner_attribute_item" && rust_attribute_is_cfg_test(&child, source)
+        })
+}
+
 fn rust_attribute_is_test_marker(body: &str) -> bool {
     let path = body.split('(').next().unwrap_or(body);
     RUST_TEST_ATTRIBUTES.contains(&path)
 }
 
-/// The item itself or any enclosing item carries `#[cfg(test)]`, or the item
-/// or an enclosing function carries a test-marker attribute.
+/// The item itself or any enclosing item carries a test-only outer or inner
+/// cfg gate, or the item or an enclosing function carries a test-marker
+/// attribute.
 fn rust_is_test(def_node: &Node, source: &[u8]) -> bool {
     let mut current = Some(*def_node);
     while let Some(node) = current {
@@ -220,6 +242,7 @@ fn rust_is_test(def_node: &Node, source: &[u8]) -> bool {
             "mod_item"
             | "function_item"
             | "impl_item"
+            | "foreign_mod_item"
             | "struct_item"
             | "enum_item"
             | "trait_item"
@@ -228,6 +251,13 @@ fn rust_is_test(def_node: &Node, source: &[u8]) -> bool {
             | "type_item"
             | "macro_definition"
             | "function_signature_item" => {
+                if matches!(
+                    node.kind(),
+                    "mod_item" | "function_item" | "impl_item" | "trait_item" | "foreign_mod_item"
+                ) && rust_item_has_inner_cfg_test(&node, source)
+                {
+                    return true;
+                }
                 for attribute in rust_outer_attributes(&node) {
                     if rust_attribute_is_cfg_test(&attribute, source) {
                         return true;
