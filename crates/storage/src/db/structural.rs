@@ -137,8 +137,11 @@ fn file_import_references_sql() -> String {
 
 /// Files that import `?1`: direct path imports, then refs naming one of its
 /// symbols. Used by `list_file_dependencies`; a plan test pins its shape.
-/// Each symbol match keeps only the kinds the outer query admits, before
-/// those rows are joined back to refs and files.
+/// Each symbol match keeps only the kinds named in the outer kind condition
+/// (`import`, `import_binding`, `include`) before those rows are joined
+/// back to refs and files. The outer query admits `import_binding` only from
+/// Python files and then excludes Python files, so only `import` and
+/// `include` rows reach the result.
 const IMPORTED_BY_SQL: &str = "SELECT DISTINCT f.path
              FROM refs r JOIN files f ON r.from_file_id = f.id
              WHERE r.to_name = ?1
@@ -2896,8 +2899,10 @@ mod tests {
         }
     }
 
-    /// Each symbol-match arm returns the importing files for every kind the
-    /// outer query admits, and drops other kinds before joining their files.
+    /// Each symbol-match arm returns the importing files for `import` and
+    /// `include`, the only kinds that reach the result (a PHP
+    /// `import_binding` ref is dropped by the outer query), and drops other
+    /// kinds before joining their files.
     #[test]
     fn imported_by_filters_reference_kinds_in_each_symbol_match() {
         use std::sync::Arc;
