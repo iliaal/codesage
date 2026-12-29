@@ -872,7 +872,7 @@ impl FileImports {
                         FileImportShape::NoFile
                     }
                 } else if crate::bundle::is_js_importer(&row.from_file)
-                    && (spec.starts_with("./") || spec.starts_with("../"))
+                    && crate::bundle::is_relative_specifier(spec)
                 {
                     match crate::bundle::js_relative_join(spec, &row.from_file) {
                         Some(joined) => {

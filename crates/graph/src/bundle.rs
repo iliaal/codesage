@@ -1964,7 +1964,7 @@ pub(crate) fn is_package_import(kind: ReferenceKind, from_file: &str, to_name: &
     matches!(
         importer_dialect(from_file),
         ImporterDialect::JavaScript | ImporterDialect::TypeScript
-    ) && !(to_name.starts_with("./") || to_name.starts_with("../") || to_name.starts_with('/'))
+    ) && !(is_relative_specifier(to_name) || to_name.starts_with('/'))
 }
 
 // Fetch outgoing imports without computing list_file_dependencies' reverse edges.
@@ -2207,7 +2207,7 @@ pub(crate) fn import_ref_targets_file(
             .iter()
             .any(|candidate| candidate == target_file);
     }
-    if import_ref.starts_with("./") || import_ref.starts_with("../") {
+    if is_relative_specifier(import_ref) {
         return import_path_targets_file(import_ref, importer_file, target_file);
     }
     if import_ref.contains("::") {
@@ -2307,13 +2307,12 @@ fn quoted_include_candidates(import_ref: &str, importer_file: &str) -> Vec<Strin
 /// Every other importer (Rust, Go, Python, ...) yields nothing. May repeat a path.
 pub(crate) fn path_import_candidates(import_ref: &str, importer_file: &str) -> Vec<String> {
     let dialect = importer_dialect(importer_file);
-    let relative = import_ref.starts_with("./") || import_ref.starts_with("../");
+    let relative = is_relative_specifier(import_ref);
     match dialect {
         ImporterDialect::JavaScript | ImporterDialect::TypeScript | ImporterDialect::CFamily
             if relative =>
         {
-            let base = importer_file.rsplit_once('/').map_or("", |(dir, _)| dir);
-            lexical_join(base, import_ref)
+            join_relative_specifier(import_ref, importer_file)
                 .map(|resolved| relative_file_candidates(&resolved, dialect))
                 .unwrap_or_default()
         }
@@ -2508,8 +2507,7 @@ pub(crate) fn import_ref_may_target_file(import_ref: &str, importer_file: &str) 
     importer_file.ends_with(".rs")
         || codesage_protocol::python::is_python_path(importer_file)
         || importer_dialect(importer_file) == ImporterDialect::CFamily
-        || import_ref.starts_with("./")
-        || import_ref.starts_with("../")
+        || is_relative_specifier(import_ref)
         || import_ref.contains("::")
 }
 
@@ -2663,7 +2661,33 @@ fn rust_glob_module_candidates(module: &str, importer_file: &str) -> Vec<String>
 }
 
 fn is_path_specifier(s: &str) -> bool {
-    s.starts_with("./") || s.starts_with("../") || s.contains('/')
+    is_relative_specifier(s) || s.contains('/')
+}
+
+/// `./x`, `../x`, or a JavaScript/TypeScript `.` or `..`, which name the
+/// importer's own directory and its parent.
+pub(crate) fn is_relative_specifier(spec: &str) -> bool {
+    matches!(spec, "." | "..") || spec.starts_with("./") || spec.starts_with("../")
+}
+
+/// Joins a relative specifier onto its importer's directory. A specifier
+/// whose last part is empty, `.`, or `..` names a directory, and its joined
+/// path keeps a trailing `/` (the project root is `""`): JavaScript and
+/// TypeScript resolvers load that directory's index file for it, never a
+/// file that shares the directory's name.
+fn join_relative_specifier(spec: &str, importer_file: &str) -> Option<String> {
+    let base = importer_file.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut joined = lexical_join(base, spec)?;
+    if !joined.is_empty() && matches!(spec.rsplit('/').next(), Some("" | "." | "..")) {
+        joined.push('/');
+    }
+    Some(joined)
+}
+
+/// Whether a joined path can only be a directory: one that keeps the trailing
+/// `/` of [`join_relative_specifier`], or the project root.
+fn names_directory(joined: &str) -> bool {
+    joined.is_empty() || joined.ends_with('/')
 }
 
 /// Extensions a bare relative JavaScript/TypeScript specifier (`./foo`) may
@@ -2701,7 +2725,7 @@ fn import_path_targets_file(spec: &str, caller_file: &str, sym_file: &str) -> bo
 enum PathTarget {
     /// Rust `./x` from a module file: the module path under its subtree.
     RustModule(Option<String>),
-    /// `./x` or `../x`, joined onto the importer's directory.
+    /// `./x`, `../x`, `.`, or `..`, joined onto the importer's directory.
     Relative(Option<ResolvedRelative>, ImporterDialect),
     /// A bare JavaScript/TypeScript specifier names a package.
     Package,
@@ -2731,10 +2755,12 @@ impl PathTarget {
                     .and_then(|base| lexical_join(base.trim_end_matches('/'), spec)),
             );
         }
-        if spec.starts_with("./") || spec.starts_with("../") {
-            let base = caller_file.rsplit_once('/').map_or("", |(dir, _)| dir);
+        if is_relative_specifier(spec) {
             let dialect = importer_dialect(caller_file);
-            return Self::Relative(lexical_join(base, spec).map(ResolvedRelative::new), dialect);
+            return Self::Relative(
+                join_relative_specifier(spec, caller_file).map(ResolvedRelative::new),
+                dialect,
+            );
         }
         // A bare JavaScript/TypeScript specifier names a package, matching
         // `import_ref_targets_file`; aliases arrive already rewritten.
@@ -2812,7 +2838,7 @@ fn any_relative_candidate(
         ImporterDialect::JavaScript => &JS_EXTENSION_ORDER,
         ImporterDialect::CFamily | ImporterDialect::Other => return exists(resolved),
     };
-    if complete_extension_dot(resolved).is_some() {
+    if names_directory(resolved) || complete_extension_dot(resolved).is_some() {
         for candidate in relative_file_candidates(resolved, dialect) {
             if exists(&candidate)? {
                 return Ok(true);
@@ -2902,7 +2928,10 @@ impl<'db> JsAliases<'db> {
     }
 }
 
-/// `./target` or `../../target` from directory `from_dir` to project path `to`.
+/// `./target` or `../../target` from directory `from_dir` to project path
+/// `to`. `from_dir` itself or a directory above it is spelled by name
+/// (`../src` from `src`), since `./` and `../` name only a directory and `to`
+/// may also be a file beside it (`src.ts`).
 fn relative_specifier(from_dir: &str, to: &str) -> String {
     let from: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
     let to_parts: Vec<&str> = to.split('/').filter(|s| !s.is_empty()).collect();
@@ -2910,7 +2939,8 @@ fn relative_specifier(from_dir: &str, to: &str) -> String {
         .iter()
         .zip(&to_parts)
         .take_while(|(a, b)| a == b)
-        .count();
+        .count()
+        .min(to_parts.len().saturating_sub(1));
     let ups = from.len() - common;
     let rest = to_parts[common..].join("/");
     if ups == 0 {
@@ -2921,12 +2951,10 @@ fn relative_specifier(from_dir: &str, to: &str) -> String {
 }
 
 /// The project path a JavaScript/TypeScript relative specifier joins to from
-/// its importer, before extension and directory-index probing.
+/// its importer, before extension and directory-index probing. One that names
+/// a directory keeps a trailing `/`; see [`join_relative_specifier`].
 pub(crate) fn js_relative_join(spec: &str, importer_file: &str) -> Option<String> {
-    lexical_join(
-        importer_file.rsplit_once('/').map_or("", |(dir, _)| dir),
-        spec,
-    )
+    join_relative_specifier(spec, importer_file)
 }
 
 /// Whether a relative specifier joined to `joined` in `importer_file` loads
@@ -2937,9 +2965,9 @@ pub(crate) fn js_joined_path_loads(joined: &str, importer_file: &str, target: &s
 
 /// Every joined path whose probing can reach `target`: the target itself,
 /// the target without each module extension it ends with, its directory
-/// when it is an `index` file, and the emitted JavaScript names a
-/// TypeScript source stands for. A superset; [`js_joined_path_loads`]
-/// decides each.
+/// (as `dir` and `dir/`) when it is an `index` file, and the emitted
+/// JavaScript names a TypeScript source stands for. A superset;
+/// [`js_joined_path_loads`] decides each.
 pub(crate) fn js_joined_paths_loading(target: &str) -> Vec<String> {
     let mut out = vec![target.to_string()];
     let (dir, name) = target.rsplit_once('/').unwrap_or(("", target));
@@ -2961,6 +2989,7 @@ pub(crate) fn js_joined_paths_loading(target: &str) -> Vec<String> {
         }
         if name.strip_prefix("index.") == Some(ext) {
             out.push(dir.to_string());
+            out.push(format!("{dir}/"));
         }
     }
     out.sort();
@@ -3029,6 +3058,11 @@ fn relative_file_matches_at(
     let Some(rest) = sym_file.strip_prefix(resolved) else {
         return false;
     };
+    if names_directory(resolved) {
+        return rest
+            .strip_prefix("index.")
+            .is_some_and(|ext| order.contains(&ext));
+    }
     let ext = match (rest.strip_prefix("/index."), rest.strip_prefix('.')) {
         (Some(ext), _) => ext,
         (None, Some(ext)) => ext,
@@ -3045,14 +3079,21 @@ fn relative_file_matches_at(
 /// complete module extension is never appended to (`foo.js` must not claim
 /// `foo.js.ts`); anything else, including no extension or a non-module one
 /// (`./vite.config`, `./logo.svg`), gains each JS/TS extension and then the
-/// directory-index form. Directory dots are not extensions (`dir.v1/foo`
-/// must not claim `dir.ts`).
+/// directory-index form. A joined path that names a directory (`src/`, or
+/// `""` for the project root) has only that form. Directory dots are not
+/// extensions (`dir.v1/foo` must not claim `dir.ts`).
 fn relative_file_candidates(resolved: &str, dialect: ImporterDialect) -> Vec<String> {
     let order = match dialect {
         ImporterDialect::TypeScript => &TS_EXTENSION_ORDER,
         ImporterDialect::JavaScript => &JS_EXTENSION_ORDER,
         ImporterDialect::CFamily | ImporterDialect::Other => return vec![resolved.to_string()],
     };
+    if names_directory(resolved) {
+        return order
+            .iter()
+            .map(|ext| format!("{resolved}index.{ext}"))
+            .collect();
+    }
     if let Some(dot) = complete_extension_dot(resolved) {
         let stem = &resolved[..dot];
         let sources = emitted_extension_sources(&resolved[dot + 1..])
@@ -3158,6 +3199,9 @@ pub(crate) mod import_path_tests {
             "src/a.css",
             "src/logo.png",
             "a",
+            "src/",
+            "src/lib.js/",
+            "",
         ];
         let importers = ["main.ts", "main.js", "main.c", "main.py"];
         // Near misses fixed here, so a candidate list that drops a file
@@ -3175,6 +3219,9 @@ pub(crate) mod import_path_tests {
             "src/a.css.ts",
             "src/a.css.js",
             "src/logo.png.ts",
+            "src.ts",
+            "src/index/index.ts",
+            "src/index",
         ]
         .map(String::from)
         .to_vec();
@@ -3306,6 +3353,11 @@ pub(crate) mod import_path_tests {
             ("./b.js", "a.js"),
             ("./dir.v1/foo", "lib/a.ts"),
             ("../../escape.js", "lib/a.js"),
+            (".", "lib/b/c.ts"),
+            ("./", "lib/b/c.js"),
+            ("..", "lib/b/d/e.ts"),
+            ("../..", "lib/b/d/f/g.ts"),
+            ("..", "a.js"),
             ("lodash/fp", "lib/a.js"),
             ("x.h", "src/main.c"),
             ("sub/y.h", "src/main.c"),
@@ -3338,6 +3390,60 @@ pub(crate) mod import_path_tests {
             path_import_candidates("x.h", "src/main.c"),
             vec!["src/x.h", "x.h", "src/include/x.h", "include/x.h"]
         );
+    }
+
+    #[test]
+    fn a_directory_specifier_names_only_that_directorys_index() {
+        for (spec, importer, dir) in [
+            (".", "src/a.ts", "src/"),
+            ("./", "src/a.js", "src/"),
+            ("./.", "src/a.ts", "src/"),
+            ("..", "src/b/a.ts", "src/"),
+            ("../", "src/b/a.ts", "src/"),
+            ("../..", "src/b/c/a.js", "src/"),
+            ("../../", "src/b/c/a.ts", "src/"),
+            ("./b/", "src/a.ts", "src/b/"),
+            ("./b/..", "src/a.ts", "src/"),
+            (".", "a.ts", ""),
+            ("./", "a.js", ""),
+            ("..", "src/a.ts", ""),
+            ("../", "src/a.js", ""),
+        ] {
+            let candidates = path_import_candidates(spec, importer);
+            assert_eq!(candidates.len(), 9, "{spec} from {importer}");
+            for candidate in &candidates {
+                assert!(
+                    candidate.starts_with(&format!("{dir}index.")),
+                    "{spec} from {importer}: {candidate}"
+                );
+            }
+            assert!(import_ref_may_target_file(spec, importer), "{spec}");
+            assert!(!is_package_import(ReferenceKind::Import, importer, spec));
+        }
+        // Without the trailing slash, a file beside the directory comes first.
+        assert_eq!(path_import_candidates("./b", "src/a.ts")[1], "src/b.ts");
+        for escaping in ["..", "../"] {
+            assert!(path_import_candidates(escaping, "a.ts").is_empty());
+        }
+        for package in ["...", ".a", "..a"] {
+            assert!(path_import_candidates(package, "src/a.ts").is_empty());
+        }
+    }
+
+    #[test]
+    fn a_mapped_path_joins_back_to_itself() {
+        for to in ["src", "src/a", "src/a/b", "lib", "a", ""] {
+            for from in ["", "src", "src/a", "src/a/b", "lib/x"] {
+                let importer = if from.is_empty() {
+                    "f.ts".to_string()
+                } else {
+                    format!("{from}/f.ts")
+                };
+                let spec = relative_specifier(from, to);
+                assert!(is_relative_specifier(&spec), "{spec}");
+                assert_eq!(js_relative_join(&spec, &importer).as_deref(), Some(to));
+            }
+        }
     }
 
     #[test]
@@ -3972,6 +4078,16 @@ pub(crate) mod import_path_tests {
                 expected,
                 "../lib/util from src/client.ts -> {file}"
             );
+        }
+        for (spec, target) in [(".", "src/index.ts"), ("..", "index.ts")] {
+            let import_ref = ImportRef::new(spec, importer);
+            for file in ["src/index.ts", "index.ts", "src.ts", "src/client.ts"] {
+                assert_eq!(
+                    import_ref_targets_symbol(&import_ref, importer, "helper", &sym(file)),
+                    file == target,
+                    "{spec} from src/client.ts -> {file}"
+                );
+            }
         }
     }
 }

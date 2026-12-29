@@ -7,6 +7,9 @@
 ### Fixed
 
 - Rust items with a test-only inner cfg attribute in their module, function, impl, trait or extern block, and items in a test-gated extern block, are marked as test code. The next index reparses unchanged files.
+- `codesage dependencies`, file `impact`, `tests-for` and import cycles follow a JavaScript/TypeScript `.` or `..` import (`import { x } from '..'`), and `../` that reaches the project root, to the directory's `index` file. In Hono 56 of 980 import edges were missing.
+- A JavaScript/TypeScript import with a trailing slash, such as `./` or `../sub/`, resolves to the directory's `index` file only, not to a file with the directory's name.
+- A `tsconfig` or `jsconfig` `paths` alias for the project root, such as `"~": ["."]`, resolves to the root `index` file. It stayed unresolved.
 
 ## [0.68.0] - 2026-12-28
 
