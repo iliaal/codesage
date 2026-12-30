@@ -7,7 +7,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use codesage_graph::{
-    ReachabilityOptions, build_review_rehearsal, full_index, recommend_tests_with_reachability,
+    DescribeOptions, ReachabilityOptions, build_review_rehearsal, describe, full_index,
+    recommend_tests_with_reachability,
 };
 use codesage_protocol::{
     FeatureConfidence, FeatureFileRef, FeatureFileRole, FeatureKind, FeatureRecord, FileInfo,
@@ -314,6 +315,267 @@ fn nested_crate_reads_its_own_manifest_and_module_path() {
             ("crates/graph/src/util.rs", "util::util_tests", 3),
         ]
     );
+}
+
+#[test]
+fn rust_indexed_cfg_marks_recommend_inline_modules_without_name_conventions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Cargo.toml", "[package]\nname = \"inner-gates\"\n");
+    write(
+        root,
+        "src/lib.rs",
+        r#"pub fn work() {}
+
+mod checks {
+    #![cfg(test)]
+    #[test]
+    fn works() { super::work(); }
+}
+
+mod platform {
+    #![cfg(all(test, unix))]
+    #[test]
+    fn scoped() {}
+}
+
+mod product {
+    mod inner_only {
+        #![cfg(test)]
+        #[test]
+        fn nested() {}
+    }
+}
+
+mod one_line { #![cfg(test)] #[test] fn compact() {} }
+
+mod suite { #![cfg(test)] mod child { #[test] fn compact_nested() {} } }
+
+#[cfg(all(test, unix))]
+mod outer_gated {
+    #[test]
+    fn combined() {}
+}
+
+mod comment_gate {
+    #![cfg(all(/* a comment */ test, unix))]
+    #[test]
+    fn gated() {}
+}
+
+mod either {
+    #![cfg(any(test, unix))]
+    #[test]
+    fn not_test_only() {}
+}
+
+mod negated {
+    #![cfg(not(test))]
+    fn production() {}
+}
+
+mod no_functions {
+    #![cfg(test)]
+    const UNUSED: u32 = 1;
+}
+
+mod feature_string {
+    #![cfg(feature = "test")]
+    #[test]
+    fn not_a_test_gate() {}
+}
+
+#[cfg(all(test, unix))]
+mod external;
+
+fn local() {
+    mod local_only {
+        #![cfg(test)]
+        #[test]
+        fn not_a_module_target() {}
+    }
+}
+"#,
+    );
+    write(root, "src/external.rs", "pub fn helper() {}\n");
+    let db = indexed(root);
+    let r = recs(root, &db, &["src/lib.rs"]);
+    let modules: Vec<_> = r
+        .inline_test_modules
+        .iter()
+        .map(|m| (m.module.as_str(), m.test_count))
+        .collect();
+    assert_eq!(
+        modules,
+        vec![
+            ("checks", 1),
+            ("platform", 1),
+            ("product::inner_only", 1),
+            ("one_line", 0),
+            ("suite", 0),
+            ("outer_gated", 1),
+            ("comment_gate", 1)
+        ]
+    );
+    for name in [
+        "checks",
+        "platform",
+        "product::inner_only",
+        "one_line",
+        "suite",
+        "outer_gated",
+        "comment_gate",
+    ] {
+        let cmd = find(&r, &format!("cargo test -p inner-gates {name}::"));
+        assert_eq!(cmd.source, "inline");
+    }
+    for name in [
+        "either",
+        "negated",
+        "feature_string",
+        "no_functions",
+        "external",
+        "local_only",
+        "child",
+    ] {
+        assert!(
+            !commands(&r)
+                .iter()
+                .any(|cmd| cmd.contains(&format!("{name}::")))
+        );
+    }
+}
+
+#[test]
+fn supplemental_rust_targets_do_not_displace_established_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Cargo.toml", "[package]\nname = \"ordering\"\n");
+    write(root, "src/lib.rs", "mod bytes_mut;\nmod parser;\n");
+    write(
+        root,
+        "src/bytes_mut.rs",
+        r#"#[cfg(test)]
+mod tests {
+    #[test]
+    fn one() {}
+    #[test]
+    fn two() {}
+}
+
+#[cfg(all(test, loom))]
+mod fuzz {
+    #[test]
+    fn gated() {}
+}
+"#,
+    );
+    write(
+        root,
+        "src/parser.rs",
+        r#"mod product {
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn nested() {}
+    }
+}
+mod product2 { mod nested { mod checks { #![cfg(test)] #[test] fn one() {} } } }
+"#,
+    );
+    let db = indexed(root);
+    let r = recs(root, &db, &["src/bytes_mut.rs", "src/parser.rs"]);
+    assert_eq!(
+        commands(&r),
+        vec![
+            "cargo test -p ordering bytes_mut::tests::",
+            "cargo test -p ordering parser::product::tests::",
+            "cargo test -p ordering bytes_mut::fuzz::",
+            "cargo test -p ordering parser::product2::nested::checks::",
+        ]
+    );
+    let card = describe(
+        root,
+        &db,
+        "file:src/bytes_mut.rs",
+        &DescribeOptions {
+            sections: Some(vec!["tests".into()]),
+            ..DescribeOptions::default()
+        },
+    )
+    .unwrap()
+    .card
+    .unwrap();
+    assert_eq!(
+        card.sections["tests"].data["command"],
+        "cargo test -p ordering bytes_mut::tests::"
+    );
+    let rehearsal = build_review_rehearsal(root, &db, &["src/bytes_mut.rs".into()]).unwrap();
+    assert!(rehearsal.summary_notes.iter().any(|n| n.starts_with(
+        "Test commands: cargo test -p ordering bytes_mut::tests::; cargo test -p ordering bytes_mut::fuzz::"
+    )), "{:?}", rehearsal.summary_notes);
+}
+
+#[test]
+fn supplemental_targets_follow_existing_feature_and_convention_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Cargo.toml", "[package]\nname = \"supplemental\"\n");
+    write(
+        root,
+        "src/lib.rs",
+        r#"mod extra {
+    #![cfg(all(test, unix))]
+    #[test]
+    fn gated() {}
+}
+"#,
+    );
+    write(root, "tests/integration.rs", "#[test]\nfn existing() {}\n");
+    let db = indexed(root);
+    db.upsert_feature(&feature_with_command(
+        "src/lib.rs",
+        "cargo test --package supplemental",
+    ))
+    .unwrap();
+    let r = recs(root, &db, &["src/lib.rs"]);
+    assert_eq!(
+        commands(&r),
+        vec![
+            "cargo test --package supplemental",
+            "cargo test -p supplemental --test integration",
+            "cargo test -p supplemental extra::",
+        ]
+    );
+}
+
+#[test]
+fn indexed_outer_module_inherits_the_priority_of_its_legacy_nested_tests() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Cargo.toml", "[package]\nname = \"enclosing\"\n");
+    write(
+        root,
+        "src/lib.rs",
+        r#"mod suite { #![cfg(test)] mod tests { #[test] fn inner() {} } }
+"#,
+    );
+    let db = indexed(root);
+    db.upsert_feature(&feature_with_command(
+        "src/lib.rs",
+        "cargo test --package enclosing",
+    ))
+    .unwrap();
+    let r = recs(root, &db, &["src/lib.rs"]);
+    assert_eq!(
+        commands(&r),
+        vec![
+            "cargo test -p enclosing suite::",
+            "cargo test --package enclosing"
+        ]
+    );
+    assert_eq!(r.inline_test_modules.len(), 1);
+    assert_eq!(r.inline_test_modules[0].module, "suite");
 }
 
 #[test]
