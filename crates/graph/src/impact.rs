@@ -835,8 +835,9 @@ impl FileImports {
                 codesage_parser::detect::detect_language(std::path::Path::new(&row.from_file)),
                 Some(codesage_protocol::Language::C | codesage_protocol::Language::Cpp)
             );
-            let specs = aliases.effective(row.kind, &row.to_name, &row.from_file)?;
-            let spec = specs.iter().next().unwrap_or(&row.to_name);
+            let specs = aliases.of_row(row)?;
+            let first = specs.iter().next();
+            let spec = first.as_deref().unwrap_or(&row.to_name);
             shapes.push(
                 if crate::python_bindings::is_python_file(db, &row.from_file)? {
                     FileImportShape::Python
@@ -876,7 +877,7 @@ impl FileImports {
                 {
                     let mut shape = FileImportShape::NoFile;
                     for spec in specs.iter() {
-                        if let Some(joined) = crate::bundle::js_relative_join(spec, &row.from_file)
+                        if let Some(joined) = crate::bundle::js_relative_join(&spec, &row.from_file)
                         {
                             js_targets.entry(joined).or_default().push(index);
                             shape = FileImportShape::JsPath;

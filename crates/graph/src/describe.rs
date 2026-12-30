@@ -937,13 +937,13 @@ impl Builder<'_> {
                         .into_iter()
                         .map(|s| s.file_path),
                 );
-                let specs = js_paths.effective(ReferenceKind::Import, name, path)?;
-                if specs.iter().nth(1).is_some() {
-                    targets.extend(specs.candidates(path).into_iter().flatten());
-                } else {
-                    targets.extend(specs.iter().flat_map(|spec| {
-                        crate::bundle::resolved_path_import_candidates(spec, path, &indexed)
-                    }));
+                for spec in js_paths
+                    .effective(ReferenceKind::Import, name, path, None)?
+                    .iter()
+                {
+                    targets.extend(crate::bundle::resolved_path_import_candidates(
+                        &spec, path, &indexed,
+                    ));
                 }
             }
             targets.extend(modules.candidates(path, name).unwrap_or_default());

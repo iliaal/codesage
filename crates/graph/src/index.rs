@@ -436,7 +436,7 @@ fn refresh_js_import_mappings(db: &Database) -> Result<()> {
             rows.extend(
                 mapped
                     .into_iter()
-                    .map(|mapped| (importer.clone(), spec.clone(), mapped)),
+                    .map(|mapping| (importer.clone(), spec.clone(), mapping)),
             );
         }
         rows.sort();

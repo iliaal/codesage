@@ -1166,11 +1166,11 @@ pub fn list_dependencies_batch(db: &Database, file_paths: &[&str]) -> Result<Vec
     let aliases = crate::bundle::JsAliases::load(db)?;
     let mut pairs = Vec::with_capacity(all_refs.len());
     for row in &all_refs {
-        let specs = aliases.effective(row.kind, &row.to_name, &row.from_file)?;
         pairs.extend(
-            specs
+            aliases
+                .of_row(row)?
                 .iter()
-                .map(|spec| (row.from_file.clone(), spec.to_string())),
+                .map(|spec| (row.from_file.clone(), spec.into_owned())),
         );
     }
     let modules = crate::rust_modules::RustModules::from_imports(db, &pairs)?;

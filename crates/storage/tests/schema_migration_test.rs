@@ -1,5 +1,6 @@
 //! Legacy databases need to_name_tail added before its index, with existing refs backfilled.
 
+use codesage_protocol::js_paths::{JsImportMapping, JsLoad};
 use codesage_storage::schema::{BREAKING_MIGRATION_PREFIX, init_db, name_tail};
 use rusqlite::Connection;
 
@@ -331,14 +332,28 @@ fn a_pre_0038_index_keeps_its_import_mappings_and_takes_a_second_target() {
     )
     .unwrap();
     drop(conn);
-    drop(codesage_storage::Database::open(&path).unwrap());
+    let mapping = |db: &codesage_storage::Database| {
+        let mappings = db.js_import_mappings().unwrap();
+        mappings.get("main.ts", "#lib").unwrap().to_vec()
+    };
+    let kept = [JsImportMapping {
+        specifier: "./lib.d.ts".to_string(),
+        file_for: None,
+    }];
+    let old = codesage_storage::Database::open_read_only(&path).unwrap();
+    assert_eq!(mapping(&old), kept);
+    drop(old);
+    assert_eq!(
+        mapping(&codesage_storage::Database::open(&path).unwrap()),
+        kept
+    );
     let conn = Connection::open(&path).unwrap();
     let stale: i64 = conn
         .query_row("SELECT stale FROM js_alias_state", [], |row| row.get(0))
         .unwrap();
     assert_eq!(stale, 1, "the next pass must add the second target");
     conn.execute(
-        "INSERT INTO js_import_mappings VALUES ('main.ts', '#lib', './lib.js')",
+        "INSERT INTO js_import_mappings VALUES ('main.ts', '#lib', './lib.js', 1)",
         [],
     )
     .unwrap();
@@ -364,7 +379,10 @@ fn a_pre_0036_index_opened_read_only_reads_references_without_masks() {
          DELETE FROM schema_migrations WHERE name = '0036_refs_macro_mask';
          INSERT INTO files (id, path, language, content_hash) VALUES (1, 'src/lib.rs', 'rust', 'h');
          INSERT INTO refs (from_file_id, to_name, to_name_tail, kind, line, col)
-         VALUES (1, 'helper', 'helper', 'call', 3, 4);",
+         VALUES (1, 'helper', 'helper', 'call', 3, 4);
+         INSERT INTO files (id, path, language, content_hash) VALUES (2, 'a.js', 'javascript', 'h');
+         INSERT INTO refs (from_file_id, to_name, to_name_tail, kind, line, col)
+         VALUES (2, './b', './b', 'import', 1, 0);",
     )
     .unwrap();
     drop(conn);
@@ -376,6 +394,12 @@ fn a_pre_0036_index_opened_read_only_reads_references_without_masks() {
     assert_eq!(rows[0].macro_mask, 0);
     assert_eq!(db.find_references("helper", None).unwrap().len(), 1);
     assert!(db.files_with_macro_mask(u16::MAX).unwrap().is_empty());
+    let imports = db.path_import_refs().unwrap();
+    assert_eq!(imports.len(), 1);
+    assert_eq!(
+        (imports[0].from.as_str(), imports[0].load),
+        ("a.js", JsLoad::Import)
+    );
     let counts = db
         .reference_counts_for_names_excluding(
             &["helper".to_string()],

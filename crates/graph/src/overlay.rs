@@ -513,6 +513,8 @@ mod tests {
             ("lib.d.ts", "export declare const lib: number;\n"),
             ("lib.cjs", "exports.lib = 1;\n"),
             ("lib.mjs", "export const lib = 1;\n"),
+            ("lib.cts", "export const lib = 2;\n"),
+            ("lib.mts", "export const lib = 2;\n"),
         ] {
             std::fs::write(root.path().join(path), source).unwrap();
         }
@@ -541,6 +543,19 @@ mod tests {
                 "{source}: {imports:?}"
             );
         }
+
+        // Both ways in one file, each edge with its own laziness.
+        let source =
+            "import { lib } from '#lib';\nexport const f = () => require('#lib').lib + lib;\n";
+        std::fs::write(root.path().join("main.js"), source).unwrap();
+        let db = Database::open_read_only(&path).unwrap();
+        let _snapshot = db.read_snapshot().unwrap();
+        let report = cache.apply(root.path(), &db, Some(1));
+        assert_eq!(report.state, OverlayState::Overlay, "{report:?}");
+        let pairs = crate::file_import_pairs(&db).unwrap();
+        let pair = |to: &str| [("main.js".to_string(), to.to_string())];
+        assert_eq!(pairs.eager, pair("lib.mjs"));
+        assert_eq!(pairs.lazy_only, pair("lib.cjs"));
     }
 
     #[test]

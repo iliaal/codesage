@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 use codesage_protocol::handle::mark_overloads;
-use codesage_protocol::js_paths::JsImportLoads;
+use codesage_protocol::js_paths::{JsImportLoads, JsLoad};
 use codesage_protocol::php::{PhpName, PhpNameKind};
 use codesage_protocol::python::{PythonBindingTarget, PythonBindings};
 use codesage_protocol::{
@@ -109,12 +109,12 @@ fn python_file_import_refs_sql() -> String {
 
 fn path_import_refs_sql() -> String {
     format!(
-        "SELECT f.path, r.to_name, MIN(r.lazy)
+        "SELECT f.path, r.to_name, MIN(r.lazy), COALESCE(r.macro_mask, 0) AS load
          FROM refs r JOIN files f ON r.from_file_id = f.id
          WHERE r.kind IN {IMPORT_EDGE_KINDS_SQL}
            AND ((r.kind = 'import' AND f.language IN ('javascript', 'typescript', 'go'))
                 OR (r.kind = 'include' AND f.language IN ('c', 'cpp')))
-         GROUP BY f.path, r.to_name"
+         GROUP BY f.path, r.to_name, load"
     )
 }
 
@@ -242,6 +242,18 @@ impl PythonPackageProbes {
 pub struct ImportPairs {
     pub eager: Vec<(String, String)>,
     pub lazy_only: Vec<(String, String)>,
+}
+
+/// Directives of one file that load one module specifier or include one path
+/// the same way; see [`Database::path_import_refs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathImport {
+    pub from: String,
+    pub spec: String,
+    /// `Import` in every language but JavaScript and TypeScript.
+    pub load: JsLoad,
+    /// Every one of the directives is lazy.
+    pub lazy_only: bool,
 }
 
 use super::{
@@ -2086,20 +2098,24 @@ impl Database {
         Ok(rows)
     }
 
-    /// `(from_path, specifier, lazy_only)` for JavaScript/TypeScript and Go
-    /// imports and C/C++ includes, grouped per importer and specifier.
+    /// Every JavaScript/TypeScript and Go import and C/C++ include, grouped per
+    /// importer, specifier, and the statement that loads it.
     /// These name files or packages, so the refs x symbols join in
     /// [`Self::enumerate_file_import_pairs`] never sees them; the graph crate
-    /// resolves them against the indexed file set. `lazy_only` is true when
-    /// every directive spelling that specifier in that file is lazy.
-    pub fn path_import_refs(&self) -> Result<Vec<(String, String, bool)>> {
-        let mut stmt = self.conn.prepare(&path_import_refs_sql())?;
+    /// resolves them against the indexed file set.
+    pub fn path_import_refs(&self) -> Result<Vec<PathImport>> {
+        let mut sql = path_import_refs_sql();
+        if !self.has_ref_macro_mask()? {
+            sql = sql.replacen("COALESCE(r.macro_mask, 0)", "0", 1);
+        }
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)? != 0,
-            ))
+            Ok(PathImport {
+                from: row.get(0)?,
+                spec: row.get(1)?,
+                lazy_only: row.get::<_, i64>(2)? != 0,
+                load: JsLoad::of_mask(row.get(3)?),
+            })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }

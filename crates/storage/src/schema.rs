@@ -936,18 +936,21 @@ fn migrate_0037_python_import_sites(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-/// A `package.json` target pair maps one specifier to two files, its type
-/// declarations and its runtime code, so `mapped` joins the key. The stale
-/// flag has the next index pass fill in the second file.
+/// A `package.json` maps one specifier to several files, by how it is loaded
+/// and to type declarations beside code, so `mapped` joins the key. `loads` is
+/// 1 for a file an `import` leads to, 2 for `require`, 3 for both, and 0 for a
+/// specifier that `paths` or `baseUrl` maps, which still takes extension
+/// probing. The stale flag has the next index pass fill in the rest.
 fn migrate_0038_js_import_targets(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE js_import_mappings_0038 (
              importer TEXT NOT NULL,
              spec TEXT NOT NULL,
              mapped TEXT NOT NULL,
+             loads INTEGER NOT NULL,
              PRIMARY KEY (importer, spec, mapped)
          ) WITHOUT ROWID;
-         INSERT INTO js_import_mappings_0038 SELECT importer, spec, mapped FROM js_import_mappings;
+         INSERT INTO js_import_mappings_0038 SELECT importer, spec, mapped, 0 FROM js_import_mappings;
          DROP TABLE js_import_mappings;
          ALTER TABLE js_import_mappings_0038 RENAME TO js_import_mappings;
          INSERT INTO js_alias_state (id, stale) VALUES (1, 1)

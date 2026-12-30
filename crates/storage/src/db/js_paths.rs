@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use codesage_protocol::js_paths::{JsImportMappings, JsPathConfig, JsPathConfigs};
+use codesage_protocol::js_paths::{
+    JsImportLoads, JsImportMapping, JsImportMappings, JsPathConfig, JsPathConfigs,
+};
 use rusqlite::params;
 
 use super::Database;
@@ -139,9 +141,12 @@ impl Database {
     }
 
     /// Replace the stored import mappings, sorted `(importer, specifier,
-    /// mapped)` rows, when they differ, and clear the stale flag; see
+    /// mapping)` rows, when they differ, and clear the stale flag; see
     /// [`Self::replace_js_path_configs`].
-    pub fn replace_js_import_mappings(&self, rows: &[(String, String, String)]) -> Result<()> {
+    pub fn replace_js_import_mappings(
+        &self,
+        rows: &[(String, String, JsImportMapping)],
+    ) -> Result<()> {
         if self.stored_js_import_mappings()? == rows {
             if self.js_aliases_stale()? {
                 self.set_js_aliases_stale(false)?;
@@ -152,10 +157,13 @@ impl Database {
         let result = self.execute_batch(|db| {
             db.conn.execute("DELETE FROM js_import_mappings", [])?;
             let mut stmt = db.conn.prepare_cached(
-                "INSERT OR REPLACE INTO js_import_mappings (importer, spec, mapped) VALUES (?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO js_import_mappings (importer, spec, mapped, loads) VALUES (?1, ?2, ?3, ?4)",
             )?;
-            for (importer, spec, mapped) in rows {
-                stmt.execute(params![importer, spec, mapped])?;
+            for (importer, spec, mapping) in rows {
+                let loads = mapping.file_for.map_or(0, |loads| {
+                    i64::from(loads.imported) + 2 * i64::from(loads.required)
+                });
+                stmt.execute(params![importer, spec, mapping.specifier, loads])?;
             }
             db.set_js_aliases_stale(false)
         });
@@ -163,19 +171,30 @@ impl Database {
         result
     }
 
-    fn stored_js_import_mappings(&self) -> Result<Vec<(String, String, String)>> {
-        let exists: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'js_import_mappings')",
+    fn stored_js_import_mappings(&self) -> Result<Vec<(String, String, JsImportMapping)>> {
+        let (exists, has_loads): (bool, bool) = self.conn.query_row(
+            "SELECT COUNT(*) > 0, COALESCE(MAX(name = 'loads'), 0) FROM pragma_table_info('js_import_mappings')",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if !exists {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT importer, spec, mapped FROM js_import_mappings ORDER BY importer, spec, mapped",
-        )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let loads = if has_loads { "loads" } else { "0" };
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT importer, spec, mapped, {loads} FROM js_import_mappings ORDER BY importer, spec, mapped"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            let loads: i64 = row.get(3)?;
+            let mapping = JsImportMapping {
+                specifier: row.get(2)?,
+                file_for: (loads != 0).then_some(JsImportLoads {
+                    imported: loads & 1 != 0,
+                    required: loads & 2 != 0,
+                }),
+            };
+            Ok((row.get(0)?, row.get(1)?, mapping))
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -247,19 +266,26 @@ mod tests {
     #[test]
     fn import_mappings_round_trip_and_load_once_per_generation() {
         let db = Database::open_in_memory().unwrap();
-        let rows = ["./b.d.ts", "./b.js"].map(|mapped| {
-            (
-                "src/a.ts".to_string(),
-                "@/b".to_string(),
-                mapped.to_string(),
-            )
+        let loads = |imported, required| Some(JsImportLoads { imported, required });
+        let mappings = [
+            ("./b.d.ts", loads(true, true)),
+            ("./b.js", loads(true, false)),
+            ("./c.cjs", loads(false, true)),
+            ("./d", None),
+        ]
+        .map(|(specifier, file_for)| JsImportMapping {
+            specifier: specifier.to_string(),
+            file_for,
         });
+        let rows = mappings
+            .clone()
+            .map(|mapping| ("src/a.ts".to_string(), "@/b".to_string(), mapping));
         db.replace_js_import_mappings(&rows).unwrap();
         let before = db.js_import_mapping_loads();
         for _ in 0..10 {
             assert_eq!(
                 db.js_import_mappings().unwrap().get("src/a.ts", "@/b"),
-                Some(&["./b.d.ts".to_string(), "./b.js".to_string()][..])
+                Some(&mappings[..])
             );
         }
         assert_eq!(db.js_import_mapping_loads() - before, 1);

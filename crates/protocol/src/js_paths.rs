@@ -119,32 +119,61 @@ pub enum PackageTarget {
     Conditions(Vec<(String, PackageTarget)>),
 }
 
-/// How a module is loaded, which decides whether the `import` or the
-/// `require` condition of its package applies.
+/// The statement that loads a module, which decides whether the `import` or
+/// the `require` condition of its package applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsLoad {
     Import,
     Require,
 }
 
+impl JsLoad {
+    /// Of a module specifier's row, by its `Reference::macro_mask`.
+    pub fn of_mask(mask: u16) -> Self {
+        if mask == crate::JS_REQUIRED {
+            Self::Require
+        } else {
+            Self::Import
+        }
+    }
+
+    /// What runs for this statement in `importer`: TypeScript emits `require`
+    /// for every `import` in a `.cts` file.
+    fn emitted(self, importer: &str) -> Self {
+        if importer.ends_with(".cts") {
+            Self::Require
+        } else {
+            self
+        }
+    }
+}
+
 /// The ways one file loads one module specifier.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct JsImportLoads {
     pub imported: bool,
     pub required: bool,
 }
 
 impl JsImportLoads {
-    /// The loads `importer` performs. TypeScript emits `require` for every
-    /// `import` in a `.cts` file.
-    pub fn loads(self, importer: &str) -> impl Iterator<Item = JsLoad> {
-        let commonjs = importer.ends_with(".cts");
-        [
-            (self.imported && !commonjs, JsLoad::Import),
-            (self.required || self.imported && commonjs, JsLoad::Require),
-        ]
-        .into_iter()
-        .filter_map(|(used, load)| used.then_some(load))
+    pub fn add(&mut self, load: JsLoad) {
+        match load {
+            JsLoad::Import => self.imported = true,
+            JsLoad::Require => self.required = true,
+        }
+    }
+
+    pub fn contains(self, load: JsLoad) -> bool {
+        match load {
+            JsLoad::Import => self.imported,
+            JsLoad::Require => self.required,
+        }
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = JsLoad> {
+        [JsLoad::Import, JsLoad::Require]
+            .into_iter()
+            .filter(move |&load| self.contains(load))
     }
 }
 
@@ -153,31 +182,41 @@ impl JsImportLoads {
 enum Walk {
     /// Node would go on to the next target if this one had no match.
     On,
-    /// Node stops here, with no module or with another package.
+    /// Node loads nothing here, but an array goes on to its next target.
     Refused,
-    Package,
+    /// Node stops here for good, at another package or at a directory.
+    Ended,
 }
 
 impl PackageTarget {
-    /// Appends the paths Node may load under the conditions `active` accepts:
+    /// Appends the files Node may load under the conditions `active` accepts:
     /// its own choice first, then the ones after it, for when the choice isn't
-    /// indexed. A `null` or a package that Node reaches first ends the walk.
-    fn walk(&self, active: &dyn Fn(&str) -> bool, out: &mut Vec<String>) -> Walk {
+    /// indexed. A `null`, a package or a directory that Node reaches first ends
+    /// the walk. `place` gives a target's file, `None` for a directory.
+    fn walk(
+        &self,
+        active: &dyn Fn(&str) -> bool,
+        place: &dyn Fn(&str) -> Option<String>,
+        out: &mut Vec<String>,
+    ) -> Walk {
         match self {
-            Self::Path(path) => {
-                out.push(path.clone());
-                Walk::On
-            }
+            Self::Path(path) => match place(path) {
+                Some(file) => {
+                    out.push(file);
+                    Walk::On
+                }
+                None => Walk::Ended,
+            },
             Self::Refused => Walk::Refused,
-            Self::Package => Walk::Package,
+            Self::Package => Walk::Ended,
             Self::Any(targets) => {
                 let before = out.len();
                 let mut refused = targets.is_empty();
                 for target in targets {
-                    match target.walk(active, out) {
-                        Walk::Package if out.len() == before => return Walk::Package,
+                    match target.walk(active, place, out) {
+                        Walk::Ended if out.len() == before => return Walk::Ended,
                         Walk::Refused => refused = true,
-                        Walk::Package | Walk::On => {}
+                        Walk::Ended | Walk::On => {}
                     }
                 }
                 if refused && out.len() == before {
@@ -189,26 +228,33 @@ impl PackageTarget {
             Self::Conditions(conditions) => conditions
                 .iter()
                 .filter(|(condition, _)| condition == "default" || active(condition))
-                .map(|(_, target)| target.walk(active, out))
+                .map(|(_, target)| target.walk(active, place, out))
                 .find(|walk| *walk != Walk::On)
                 .unwrap_or(Walk::On),
         }
     }
 
-    /// Appends every path under the conditions `active` accepts.
-    fn paths(&self, active: &dyn Fn(&str) -> bool, out: &mut Vec<String>) {
+    /// Appends every file under the conditions `active` accepts.
+    fn paths(
+        &self,
+        active: &dyn Fn(&str) -> bool,
+        place: &dyn Fn(&str) -> Option<String>,
+        out: &mut Vec<String>,
+    ) {
         match self {
-            Self::Path(path) => out.push(path.clone()),
+            Self::Path(path) => out.extend(place(path)),
             Self::Refused | Self::Package => {}
-            Self::Any(targets) => targets.iter().for_each(|target| target.paths(active, out)),
+            Self::Any(targets) => targets
+                .iter()
+                .for_each(|target| target.paths(active, place, out)),
             Self::Conditions(conditions) => conditions
                 .iter()
                 .filter(|(condition, _)| active(condition))
-                .for_each(|(_, target)| target.paths(active, out)),
+                .for_each(|(_, target)| target.paths(active, place, out)),
         }
     }
 
-    fn resolve(&self, load: JsLoad) -> PackagePaths {
+    fn resolve(&self, load: JsLoad, place: &dyn Fn(&str) -> Option<String>) -> PackagePaths {
         let (own, other) = match load {
             JsLoad::Import => ("import", "require"),
             JsLoad::Require => ("require", "import"),
@@ -219,10 +265,11 @@ impl PackageTarget {
         let mut paths = PackagePaths::default();
         self.walk(
             &|condition| condition == "types" || runtime(condition),
+            place,
             &mut paths.types,
         );
-        if self.walk(&runtime, &mut paths.runtime) == Walk::On || !paths.runtime.is_empty() {
-            self.paths(&|condition| condition != other, &mut paths.fallback);
+        if self.walk(&runtime, place, &mut paths.runtime) == Walk::On || !paths.runtime.is_empty() {
+            self.paths(&|condition| condition != other, place, &mut paths.fallback);
         }
         paths
     }
@@ -239,14 +286,10 @@ pub struct PackagePaths {
     /// Targets under any condition but the other load's, such as `browser` or
     /// a project's own `source`.
     pub fallback: Vec<String>,
-}
-
-impl PackagePaths {
-    fn map(&mut self, path: impl Fn(&str) -> Option<String>) {
-        for list in [&mut self.types, &mut self.runtime, &mut self.fallback] {
-            *list = list.iter().filter_map(|entry| path(entry)).collect();
-        }
-    }
+    /// Whether a path may name a directory by its index file, as in a package
+    /// without `exports`. Node loads no directory through `exports` or
+    /// `imports`.
+    pub directories: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -634,6 +677,7 @@ impl JsPathConfigs {
     /// `exports` of the workspace package it names. They take the same probing
     /// as [`Self::module_paths`], which come first.
     pub fn package_paths(&self, specifier: &str, importer: &str, load: JsLoad) -> PackagePaths {
+        let load = load.emitted(importer);
         if self.maps_nothing || !is_bare_specifier(specifier) {
             PackagePaths::default()
         } else if specifier.starts_with('#') {
@@ -740,20 +784,16 @@ fn package_targets(
     dir: &str,
     load: JsLoad,
 ) -> PackagePaths {
-    // Node loads no directory through either field.
     match set.matching(key, 1) {
         Some((_, Some(star))) if refused_path(star) => PackagePaths::default(),
-        Some((target, star)) => {
-            let mut paths = target.resolve(load);
-            paths.map(|path| match star {
-                Some(star) => {
-                    let path = path.replace('*', star);
-                    (!path.ends_with('/')).then(|| lexical_join(dir, &path))?
-                }
-                None => lexical_join(dir, path),
-            });
-            paths
-        }
+        // A directory, which Node loads through neither field.
+        Some((target, star)) => target.resolve(load, &|path| {
+            let path = match star {
+                Some(star) => path.replace('*', star),
+                None => path.to_string(),
+            };
+            (!path.ends_with('/')).then(|| lexical_join(dir, &path))?
+        }),
         None => PackagePaths::default(),
     }
 }
@@ -761,15 +801,18 @@ fn package_targets(
 /// Whether Node refuses `path`, after the `./` of a target or as the text `*`
 /// stands for, because it could leave the package or enter another.
 pub fn refused_path(path: &str) -> bool {
-    path.split('/')
-        .any(|part| matches!(part, "." | ".." | "node_modules"))
+    path.split(['/', '\\'])
+        .any(|part| matches!(part, "." | "..") || part.eq_ignore_ascii_case("node_modules"))
 }
 
 /// The paths of a package without `exports`: its entry files, then its
 /// directory index, for the package itself, and any other file by its path.
 fn open_package_paths(package: &JsPathConfig, subpath: &str) -> PackagePaths {
     let dir = package.dir();
-    let mut paths = PackagePaths::default();
+    let mut paths = PackagePaths {
+        directories: true,
+        ..PackagePaths::default()
+    };
     if matches!(subpath, "" | "/") {
         paths.runtime = package.entries.clone();
         paths.runtime.push(String::new());
@@ -779,14 +822,19 @@ fn open_package_paths(package: &JsPathConfig, subpath: &str) -> PackagePaths {
         paths.runtime.push(subpath.to_string());
         paths.types.push(subpath.to_string());
     }
-    paths.map(|path| {
-        let mut joined = lexical_join(dir, path)?;
-        // A trailing `/` keeps a directory from naming the file beside it.
-        if !joined.is_empty() && matches!(path.rsplit('/').next(), Some("" | "." | "..")) {
-            joined.push('/');
-        }
-        Some(joined)
-    });
+    for list in [&mut paths.types, &mut paths.runtime] {
+        *list = list
+            .iter()
+            .filter_map(|path| {
+                let mut joined = lexical_join(dir, path)?;
+                // A trailing `/` keeps a directory from naming the file beside it.
+                if !joined.is_empty() && matches!(path.rsplit('/').next(), Some("" | "." | "..")) {
+                    joined.push('/');
+                }
+                Some(joined)
+            })
+            .collect();
+    }
     paths
 }
 
@@ -826,19 +874,29 @@ fn workspace_members(configs: &[JsPathConfig]) -> HashMap<String, HashMap<String
     out
 }
 
+/// What a bare import specifier maps to: an importer-relative one (`./x`,
+/// `../lib/y`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct JsImportMapping {
+    pub specifier: String,
+    /// `None` for one that `paths` or `baseUrl` maps, which takes the probing
+    /// of any relative specifier. One that a `package.json` maps names one
+    /// file as it stands, for these loads.
+    pub file_for: Option<JsImportLoads>,
+}
+
 /// Bare import specifiers mapped through the configs at index time, by
-/// importer: each to the importer-relative specifiers (`./x`, `../lib/y`)
-/// that name the indexed files it loads. One of a `package.json` may load two,
-/// type declarations and the code they describe.
+/// importer. One of a `package.json` may load several files: type
+/// declarations, the code they describe, and others for `require`.
 #[derive(Debug, Default)]
 pub struct JsImportMappings {
-    by_importer: HashMap<String, HashMap<String, Vec<String>>>,
+    by_importer: HashMap<String, HashMap<String, Vec<JsImportMapping>>>,
     len: usize,
 }
 
 impl JsImportMappings {
-    /// From `(importer, specifier, relative specifier)` rows.
-    pub fn new(rows: impl IntoIterator<Item = (String, String, String)>) -> Self {
+    /// From `(importer, specifier, mapping)` rows.
+    pub fn new(rows: impl IntoIterator<Item = (String, String, JsImportMapping)>) -> Self {
         let mut mappings = Self::default();
         for (importer, specifier, mapped) in rows {
             mappings
@@ -853,7 +911,7 @@ impl JsImportMappings {
         mappings
     }
 
-    pub fn get(&self, importer: &str, specifier: &str) -> Option<&[String]> {
+    pub fn get(&self, importer: &str, specifier: &str) -> Option<&[JsImportMapping]> {
         self.by_importer
             .get(importer)?
             .get(specifier)
@@ -864,7 +922,7 @@ impl JsImportMappings {
         self.len == 0
     }
 
-    /// Mapped specifiers, counting one that loads two files twice.
+    /// Mappings, counting a specifier once for each file it loads.
     pub fn len(&self) -> usize {
         self.len
     }

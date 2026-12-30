@@ -142,6 +142,8 @@ fn an_unindexed_target_falls_back_to_the_next_one() {
             "#list-null": { "browser": "./src/browser.js", "node": ["./dist/a.js", null], "default": "./src/a.js" },
             "#url-first": ["node:fs", "./src/a.js"],
             "#rooted-first": ["/src/b.js", "./src/a.js"],
+            "#backslash": { "node": "./src\\..\\src\\a.js", "default": "./src/a.js" },
+            "#modules": { "node": "./NODE_MODULES/a.js", "default": "./src/a.js" },
             "#versioned": { "types@>=5": "./src/t.d.ts", "default": "./dist/a.js" },
             "#emitted": "./src/c.js",
             "#bare": "./src/c",
@@ -174,10 +176,13 @@ fn an_unindexed_target_falls_back_to_the_next_one() {
             // Node refuses these two, and an array goes on to its next target.
             ("#url-first", "src/a.js"),
             ("#rooted-first", "src/a.js"),
+            ("#backslash", ""),
+            ("#modules", ""),
             ("#versioned", "src/t.d.ts"),
             ("#emitted", "src/c.ts"),
             ("#bare", "src/c.ts"),
-            ("#dir", "src/index.ts"),
+            // Node loads no directory through `imports`.
+            ("#dir", ""),
         ],
     );
 }

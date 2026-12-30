@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Result;
 use codesage_storage::Database;
-use codesage_storage::db::ImportPairs;
+use codesage_storage::db::{ImportPairs, PathImport};
 
 use codesage_protocol::ReferenceKind;
 
@@ -28,13 +28,19 @@ pub fn file_import_pairs(db: &Database) -> Result<ImportPairs> {
     if !path_refs.is_empty() {
         let files: HashSet<String> = db.all_file_paths()?.into_iter().collect();
         let aliases = JsAliases::load(db)?;
-        let go_modules = if path_refs.iter().any(|(from, _, _)| from.ends_with(".go")) {
+        let go_modules = if path_refs.iter().any(|import| import.from.ends_with(".go")) {
             crate::go_modules::GoModules::load(db, files.iter().map(String::as_str))?
         } else {
             crate::go_modules::GoModules::default()
         };
         let mut go_headers = GoFileHeaders::default();
-        for (from, spec, lazy_only) in path_refs {
+        for PathImport {
+            from,
+            spec,
+            load,
+            lazy_only,
+        } in path_refs
+        {
             codesage_protocol::work::checkpoint()?;
             if from.ends_with(".go") {
                 let targets = go_modules.targets(&from, &spec);
@@ -49,10 +55,10 @@ pub fn file_import_pairs(db: &Database) -> Result<ImportPairs> {
                 continue;
             }
             for spec in aliases
-                .effective(ReferenceKind::Import, &spec, &from)?
+                .effective(ReferenceKind::Import, &spec, &from, Some(load))?
                 .iter()
             {
-                if let Some(to) = loaded_target(spec, &from, &files) {
+                if let Some(to) = loaded_target(&spec, &from, &files) {
                     pairs.add(from.clone(), to, lazy_only);
                 }
             }

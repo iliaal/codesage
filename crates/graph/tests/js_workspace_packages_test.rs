@@ -72,6 +72,7 @@ fn exports_map_the_package_and_its_subpaths() {
                     "./private/*": null,
                     "./private/open": "./src/open.ts",
                     "./dir/": "./tests/",
+                    "./slash/": "./src/open.ts",
                     "./raw/*": "./src/*",
                     "./fixed/*": "./src/open.ts",
                     "./up": "./src/../src/open.ts"
@@ -124,6 +125,7 @@ fn exports_map_the_package_and_its_subpaths() {
             // Node matches no directory key, and loads no directory.
             ("@s/keys/dir/a", "packages/keys/src/dir/a.ts"),
             ("@s/keys/dir/", ""),
+            ("@s/keys/slash/", ""),
             ("@s/keys/raw/dir/", ""),
             ("@s/keys/fixed/x/", "packages/keys/src/open.ts"),
             ("@s/keys/deep/../open", ""),
@@ -170,6 +172,7 @@ fn a_package_without_exports_takes_its_entry_fields_and_paths() {
         ],
         &[
             "p/typed/a.js",
+            "p/typed/a.ts",
             "p/typed/b.d.ts",
             "p/main/src/a.ts",
             "p/main/index.ts",
@@ -183,7 +186,7 @@ fn a_package_without_exports_takes_its_entry_fields_and_paths() {
         ],
         &[
             ("typed", "p/typed/a.js p/typed/b.d.ts"),
-            ("typed/a.js", "p/typed/a.js"),
+            ("typed/a.js", "p/typed/a.js p/typed/a.ts"),
             ("main", "p/main/src/a.ts"),
             ("main/src/a", "p/main/src/a.ts"),
             ("main/lib", "p/main/lib/index.ts"),

@@ -14,7 +14,9 @@ use std::path::Path;
 const IMPORT: usize = 0;
 const REQUIRE: usize = 1;
 
-/// Each key with its target, and what an `import` and a `require` of it load.
+/// Each key with its target, and the files an `import` and a `require` of it
+/// lead to. A code file stays the one Node loads beside a source or declaration
+/// file of its name, which TypeScript reads when no `types` says otherwise.
 const TARGETS: &[(&str, &str, [&str; 2])] = &[
     (
         "pair",
@@ -23,19 +25,23 @@ const TARGETS: &[(&str, &str, [&str; 2])] = &[
     ),
     (
         "late-types",
-        r#"{ "default": "./esm.js", "types": "./lib.d.ts" }"#,
-        ["esm.js lib.d.ts", "esm.js lib.d.ts"],
+        r#"{ "default": "./only.js", "types": "./lib.d.ts" }"#,
+        ["lib.d.ts only.js", "lib.d.ts only.js"],
     ),
-    // TypeScript reads `lib.d.ts` for `./lib.js`.
     (
-        "beside",
+        "source",
         r#""./lib.js""#,
-        ["lib.d.ts lib.js", "lib.d.ts lib.js"],
+        ["lib.js lib.ts", "lib.js lib.ts"],
+    ),
+    (
+        "declared",
+        r#""./decl.js""#,
+        ["decl.d.ts decl.js", "decl.d.ts decl.js"],
     ),
     (
         "mode",
         r#"{ "require": "./cjs.cjs", "import": "./esm.js" }"#,
-        ["esm.js", "cjs.cjs"],
+        ["esm.js esm.ts", "cjs.cjs cjs.cts"],
     ),
     (
         "nested",
@@ -43,8 +49,12 @@ const TARGETS: &[(&str, &str, [&str; 2])] = &[
              "require": { "types": "./cjs.d.cts", "default": "./cjs.cjs" } }"#,
         ["esm.d.mts esm.js", "cjs.cjs cjs.d.cts"],
     ),
-    ("esm", r#"{ "import": "./esm.js" }"#, ["esm.js", ""]),
-    ("cjs", r#"{ "require": "./cjs.cjs" }"#, ["", "cjs.cjs"]),
+    ("esm", r#"{ "import": "./esm.js" }"#, ["esm.js esm.ts", ""]),
+    (
+        "cjs",
+        r#"{ "require": "./cjs.cjs" }"#,
+        ["", "cjs.cjs cjs.cts"],
+    ),
     (
         "types",
         r#"{ "types": "./lib.d.ts" }"#,
@@ -53,12 +63,12 @@ const TARGETS: &[(&str, &str, [&str; 2])] = &[
     (
         "order",
         r#"{ "default": "./cjs.cjs", "import": "./esm.js" }"#,
-        ["cjs.cjs", "cjs.cjs"],
+        ["cjs.cjs cjs.cts", "cjs.cjs cjs.cts"],
     ),
     (
         "addons",
         r#"{ "node-addons": "./esm.js", "default": "./cjs.cjs" }"#,
-        ["esm.js", "esm.js"],
+        ["esm.js esm.ts", "esm.js esm.ts"],
     ),
     (
         "null",
@@ -68,17 +78,17 @@ const TARGETS: &[(&str, &str, [&str; 2])] = &[
     (
         "null-mode",
         r#"{ "require": null, "default": "./esm.js" }"#,
-        ["esm.js", ""],
+        ["esm.js esm.ts", ""],
     ),
     (
         "null-types",
-        r#"{ "types": null, "default": "./esm.js" }"#,
-        ["esm.js", "esm.js"],
+        r#"{ "types": null, "default": "./lib.js" }"#,
+        ["lib.js", "lib.js"],
     ),
     (
         "null-inside",
         r#"{ "node": { "import": null }, "default": "./cjs.cjs" }"#,
-        ["", "cjs.cjs"],
+        ["", "cjs.cjs cjs.cts"],
     ),
     (
         "refused",
@@ -88,7 +98,7 @@ const TARGETS: &[(&str, &str, [&str; 2])] = &[
     (
         "list",
         r#"[null, "../a.js", "./esm.js"]"#,
-        ["esm.js", "esm.js"],
+        ["esm.js esm.ts", "esm.js esm.ts"],
     ),
     (
         "list-null",
@@ -98,30 +108,52 @@ const TARGETS: &[(&str, &str, [&str; 2])] = &[
     (
         "list-none",
         r#"{ "node": [{ "worker": "./a.js" }], "default": "./cjs.cjs" }"#,
-        ["cjs.cjs", "cjs.cjs"],
+        ["cjs.cjs cjs.cts", "cjs.cjs cjs.cts"],
     ),
     (
         "list-empty",
         r#"{ "node": [], "default": "./cjs.cjs" }"#,
         ["", ""],
     ),
-    ("a:b", r#""./esm.js""#, ["esm.js", "esm.js"]),
+    ("dir", r#""./sub/""#, ["", ""]),
+    ("dir-bare", r#""./sub""#, ["", ""]),
+    (
+        "dir-bare-node",
+        r#"{ "source": "./only.js", "node": "./sub", "default": "./esm.js" }"#,
+        ["", ""],
+    ),
+    ("dir-empty", r#"["./bare/", "./esm.js"]"#, ["", ""]),
+    ("dir-first", r#"["./sub/", "./esm.js"]"#, ["", ""]),
+    (
+        "dir-node",
+        r#"{ "node": "./sub/", "default": "./esm.js" }"#,
+        ["", ""],
+    ),
+    ("a:b", r#""./esm.js""#, ["esm.js esm.ts", "esm.js esm.ts"]),
 ];
 
 /// Node 22.10 and later match `module-sync`; the table is theirs.
 const MODULE_SYNC: (&str, &str, [&str; 2]) = (
     "sync",
     r#"{ "module-sync": "./esm.js", "default": "./cjs.cjs" }"#,
-    ["esm.js", "esm.js"],
+    ["esm.js esm.ts", "esm.js esm.ts"],
 );
 
 const FILES: &[(&str, &str)] = &[
     ("lib.js", "export const v = 'lib.js';\n"),
+    ("lib.ts", "export const v = 'lib.ts';\n"),
     ("lib.d.ts", "export const v: string;\n"),
+    ("only.js", "export const v = 'only.js';\n"),
+    ("decl.js", "export const v = 'decl.js';\n"),
+    ("decl.d.ts", "export const v: string;\n"),
     ("esm.js", "export const v = 'esm.js';\n"),
+    ("esm.ts", "export const v = 'esm.ts';\n"),
     ("esm.d.mts", "export const v: string;\n"),
     ("cjs.cjs", "exports.v = 'cjs.cjs';\n"),
+    ("cjs.cts", "export const v = 'cjs.cts';\n"),
     ("cjs.d.cts", "export const v: string;\n"),
+    ("bare/x.js", "export const v = 'bare/x.js';\n"),
+    ("sub/index.js", "export const v = 'sub/index.js';\n"),
 ];
 
 /// One statement per way to load a module, the extension of a file that may
@@ -273,15 +305,37 @@ fn a_file_that_loads_a_module_both_ways_keeps_both_targets() {
         list_dependencies(&db, "both.mjs").unwrap().imports,
         [
             "file:cjs.cjs",
+            "file:cjs.cts",
             "file:esm.js",
+            "file:esm.ts",
             "file:lib.d.ts",
             "file:lib.js"
         ]
     );
+
+    // Both statements load `lib.js`.
+    let affected = impact_analysis(
+        &db,
+        &ImpactRequest {
+            target: ImpactTarget::File {
+                path: "lib.js".into(),
+            },
+            depth: 1,
+            source_only: false,
+        },
+    )
+    .unwrap();
+    let lines: Vec<u32> = affected
+        .iter()
+        .flat_map(|entry| &entry.reasons)
+        .filter(|reason| reason.via_symbol == "#pair")
+        .map(|reason| reason.line)
+        .collect();
+    assert_eq!(lines, [5, 6]);
 }
 
-/// The code target sorts after its types, and another file of its name stands
-/// beside it.
+/// The code target sorts after its types, and a source file of its name with
+/// the same export stands beside it.
 #[test]
 fn every_query_follows_the_code_target_as_well_as_the_types() {
     let dir = tempfile::tempdir().unwrap();
@@ -292,33 +346,53 @@ fn every_query_follows_the_code_target_as_well_as_the_types() {
         ),
         ("api.d.ts", "export declare const v: number;\n"),
         ("lib.js", "export function used() { return 1; }\n"),
-        ("other.js", "export function used() { return 2; }\n"),
+        ("lib.ts", "export function used() { return 2; }\n"),
+        ("lib.d.ts", "export declare const v: number;\n"),
+        ("side.js", "import '#lib';\n"),
+        ("side.ts", "import '#lib';\n"),
         (
             "main.js",
             "import * as lib from '#lib';\nexport const w = lib.used();\n",
         ),
-        ("lib.ts", "export const v = 1;\n"),
-        ("side.js", "import '#lib';\n"),
+        (
+            "main.ts",
+            "import * as lib from '#lib';\nexport const w = lib.used();\n",
+        ),
     ] {
         write(dir.path(), path, source);
     }
     let db = Database::open_in_memory().unwrap();
     full_index(dir.path(), &db, &[], false).unwrap();
     let both = ["file:api.d.ts", "file:lib.js"];
-    assert_eq!(list_dependencies(&db, "side.js").unwrap().imports, both);
-    let options = DescribeOptions {
-        detail: DescribeDetail::Full,
-        sections: Some(vec!["dependencies".into()]),
-        ..Default::default()
-    };
-    let card = describe(dir.path(), &db, "side.js", &options).unwrap();
-    let card = serde_json::to_value(&card).unwrap();
-    assert!(
-        card.to_string()
-            .contains(r#""top_internal":["file:api.d.ts","file:lib.js"]"#),
-        "{card}"
+    let importers = ["main.js", "main.ts", "side.js", "side.ts"];
+    for side in ["side.js", "side.ts"] {
+        assert_eq!(list_dependencies(&db, side).unwrap().imports, both);
+        let options = DescribeOptions {
+            detail: DescribeDetail::Full,
+            sections: Some(vec!["dependencies".into()]),
+            ..Default::default()
+        };
+        let card = describe(dir.path(), &db, side, &options).unwrap();
+        let card = serde_json::to_value(&card).unwrap().to_string();
+        assert!(
+            card.contains(r#""top_internal":["file:api.d.ts","file:lib.js"]"#),
+            "{card}"
+        );
+    }
+    let eager = file_import_pairs(&db).unwrap().eager;
+    assert_eq!(
+        eager,
+        importers.map(|from| (from.to_string(), "lib.js".to_string()))
     );
-    for path in ["api.d.ts", "lib.js"] {
+    for (path, loaded) in [
+        ("api.d.ts", true),
+        ("lib.js", true),
+        ("lib.ts", false),
+        ("lib.d.ts", false),
+    ] {
+        let expected: &[&str] = if loaded { &importers } else { &[] };
+        let imported_by = list_dependencies(&db, path).unwrap().imported_by;
+        assert_eq!(imported_by, expected, "{path}");
         let target = ImpactTarget::File { path: path.into() };
         let affected = impact_analysis(
             &db,
@@ -329,7 +403,13 @@ fn every_query_follows_the_code_target_as_well_as_the_types() {
             },
         )
         .unwrap();
-        assert!(affected.iter().any(|a| a.file_path == "side.js"), "{path}");
+        for side in ["side.js", "side.ts"] {
+            assert_eq!(
+                affected.iter().any(|a| a.file_path == side),
+                loaded,
+                "{path}"
+            );
+        }
     }
     let calls = find_references(
         &db,
@@ -340,10 +420,88 @@ fn every_query_follows_the_code_target_as_well_as_the_types() {
     )
     .unwrap()
     .results;
-    assert_eq!(calls[0].to.as_deref(), Some("sym:lib.js#used"));
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        assert_eq!(call.to.as_deref(), Some("sym:lib.js#used"), "{call:?}");
+    }
 }
 
-/// The table above without its declaration files is what Node loads. Skipped
+/// A lazy load of one target leaves the other's edge as it is.
+#[test]
+fn each_edge_keeps_the_load_and_laziness_of_its_own_statement() {
+    let dir = project();
+    let head = "import { createRequire } from 'node:module';\n\
+                const require = createRequire(import.meta.url);\n";
+    for (at, key) in [("", "#mode"), ("packages/lib/", "lib/mode")] {
+        for (name, source, eager, lazy) in [
+            (
+                "late-require.mjs",
+                "import { v } from 'KEY';\nexport const f = () => require('KEY').v + v;\n",
+                "esm.js",
+                "cjs.cjs",
+            ),
+            (
+                "type-import.mts",
+                "import type { v } from 'KEY';\nexport const m: { v: typeof v } = require('KEY');\n",
+                "cjs.cjs",
+                "esm.js",
+            ),
+        ] {
+            let name = format!(
+                "{}{name}",
+                if at.is_empty() {
+                    "imports-"
+                } else {
+                    "exports-"
+                }
+            );
+            write(
+                dir.path(),
+                &name,
+                &format!("{head}{}", source.replace("KEY", key)),
+            );
+            let db = Database::open_in_memory().unwrap();
+            full_index(dir.path(), &db, &[], false).unwrap();
+            let pairs = file_import_pairs(&db).unwrap();
+            let of = |pairs: &[(String, String)]| -> Vec<String> {
+                pairs
+                    .iter()
+                    .filter(|(from, _)| *from == name)
+                    .map(|(_, to)| to.clone())
+                    .filter(|to| to.ends_with("js"))
+                    .collect()
+            };
+            assert_eq!(of(&pairs.eager), [format!("{at}{eager}")], "{name}");
+            assert_eq!(of(&pairs.lazy_only), [format!("{at}{lazy}")], "{name}");
+
+            // Each target's impact names the line that loads it.
+            for (file, line) in [("esm.js", 3), ("cjs.cjs", 4)] {
+                let target = ImpactTarget::File {
+                    path: format!("{at}{file}"),
+                };
+                let affected = impact_analysis(
+                    &db,
+                    &ImpactRequest {
+                        target,
+                        depth: 1,
+                        source_only: false,
+                    },
+                )
+                .unwrap();
+                let lines: Vec<u32> = affected
+                    .iter()
+                    .filter(|entry| entry.file_path == name)
+                    .flat_map(|entry| &entry.reasons)
+                    .filter(|reason| reason.via_symbol == key)
+                    .map(|reason| reason.line)
+                    .collect();
+                assert_eq!(lines, [line], "{name} {file}");
+            }
+        }
+    }
+}
+
+/// The JavaScript files of the table above are what Node loads. Skipped
 /// where `node` isn't installed.
 #[test]
 fn node_loads_the_same_files() {
@@ -379,7 +537,7 @@ fn node_loads_the_same_files() {
     let runs = |files: &str| {
         files
             .split_whitespace()
-            .filter(|file| !file.contains(".d."))
+            .filter(|file| file.ends_with(".js") || file.ends_with(".cjs"))
             .collect::<String>()
     };
     let want: Vec<String> = specifiers()
