@@ -2103,7 +2103,9 @@ pub struct TestRecommendations {
     /// feature `test_command` values are re-exported verbatim (one holding a
     /// line break or NUL is dropped and named in `notes`). Deduplicated, in
     /// a stable order: inline commands for the changed files' own test
-    /// modules, then feature commands, then convention commands; a string
+    /// modules, then feature commands, then convention commands. Rust modules
+    /// discovered only through indexed test marks follow these established
+    /// commands (they may require additional cfg flags). A string
     /// produced by two sources keeps the more specific one
     /// (`feature_test_command` > `inline` > `convention`). Empty from the
     /// cheap `recommend_tests` variant.

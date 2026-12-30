@@ -148,7 +148,7 @@ fn source_rank(source: &str) -> u8 {
 pub(super) fn derive(db: &Database, ctx: &CommandContext<'_>) -> Result<Derived> {
     let mut memo = ManifestMemo::default();
     let mut notes = Vec::new();
-    let (inline, modules) = inline_commands(db, ctx, &mut memo, &mut notes)?;
+    let inline = inline_commands(db, ctx, &mut memo, &mut notes)?;
     let (feature, feature_notes) = feature_commands(db, ctx.changed)?;
     notes.extend(feature_notes);
     let convention = convention_commands(
@@ -160,9 +160,10 @@ pub(super) fn derive(db: &Database, ctx: &CommandContext<'_>) -> Result<Derived>
     );
     let mut merged: Vec<TestCommand> = Vec::new();
     // The edited file's own tests lead; the mapped runner follows; the
-    // convention sweep comes last. An identical string keeps the most
-    // specific source.
-    for group in [inline, feature, convention] {
+    // convention sweep follows. Newly recognized indexed-only Rust modules
+    // may require extra cfg flags, so they cannot displace an established
+    // first command. An identical string keeps the most specific source.
+    for group in [inline.established, feature, convention, inline.supplemental] {
         for cmd in finish_group(group) {
             match merged.iter_mut().find(|m| m.command == cmd.command) {
                 Some(existing) => {
@@ -180,7 +181,7 @@ pub(super) fn derive(db: &Database, ctx: &CommandContext<'_>) -> Result<Derived>
     }
     Ok(Derived {
         commands: merged,
-        modules,
+        modules: inline.modules,
         notes,
     })
 }
@@ -576,7 +577,21 @@ fn count_test_attributes(lines: &[&str], line_start: u32, line_end: u32) -> usiz
 }
 
 fn within(sym: &Symbol, module: &Symbol) -> bool {
-    sym.line_start > module.line_start && sym.line_end <= module.line_end
+    (sym.line_start, sym.col_start) > (module.line_start, module.col_start)
+        && (sym.line_end, sym.col_end) <= (module.line_end, module.col_end)
+}
+
+/// Use the parser's test-only mark for modules with indexed inline test code.
+/// A gated out-of-line declaration or a local module inside a function is not
+/// a new Cargo module-filter target. Keep the conventional/legacy paths below.
+fn indexed_rust_test_module(module: &Symbol, symbols: &[Symbol]) -> bool {
+    module.is_test
+        && symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Function && within(s, module))
+        && !symbols.iter().any(|s| {
+            matches!(s.kind, SymbolKind::Function | SymbolKind::Method) && within(module, s)
+        })
 }
 
 /// The changed file's text when the root is known and the file is within
@@ -623,21 +638,49 @@ fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 
+/// The module names and outer-cfg lookback that already produced commands.
+fn legacy_rust_test_module(module: &Symbol, lines: Option<&[&str]>) -> bool {
+    is_rust_test_module_name(&module.name)
+        || lines.is_some_and(|lines| cfg_test_gated(lines, module.line_start))
+}
+
+/// Rust's indexed module names are unqualified. Recover the written inline
+/// scope (including non-test ancestors) from their definition ranges.
+fn rust_inline_module_path(module: &Symbol, symbols: &[Symbol]) -> String {
+    let mut parents: Vec<_> = symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Module && within(module, s))
+        .collect();
+    parents.sort_by_key(|s| (s.line_start, s.col_start));
+    parents
+        .into_iter()
+        .chain(std::iter::once(module))
+        .map(|s| s.name.as_str())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
 /// Outermost test modules of one Rust file with their test counts. Nested
 /// test modules count toward the enclosing one so nothing is reported twice.
-fn rust_inline_modules(symbols: &[Symbol], source: Option<&str>) -> Vec<(String, usize)> {
+/// The last tuple field says whether the command is supplemental: there
+/// was no legacy-recognized module in the accepted scope.
+fn rust_inline_modules(symbols: &[Symbol], source: Option<&str>) -> Vec<(String, usize, bool)> {
     let lines: Option<Vec<&str>> = source.map(|s| s.lines().collect());
     let mut modules: Vec<&Symbol> = symbols
         .iter()
         .filter(|s| s.kind == SymbolKind::Module)
         .filter(|s| {
-            is_rust_test_module_name(&s.name)
-                || lines
-                    .as_deref()
-                    .is_some_and(|lines| cfg_test_gated(lines, s.line_start))
+            legacy_rust_test_module(s, lines.as_deref()) || indexed_rust_test_module(s, symbols)
         })
         .collect();
-    modules.sort_by_key(|m| (m.line_start, std::cmp::Reverse(m.line_end)));
+    modules.sort_by_key(|m| {
+        (
+            m.line_start,
+            m.col_start,
+            std::cmp::Reverse(m.line_end),
+            std::cmp::Reverse(m.col_end),
+        )
+    });
     let mut accepted: Vec<&Symbol> = Vec::new();
     for module in modules {
         if accepted.iter().any(|outer| within(module, outer)) {
@@ -656,7 +699,17 @@ fn rust_inline_modules(symbols: &[Symbol], source: Option<&str>) -> Vec<(String,
                     .filter(|s| s.name.starts_with("test"))
                     .count(),
             };
-            (module.name.clone(), count)
+            let established = legacy_rust_test_module(module, lines.as_deref())
+                || symbols.iter().any(|s| {
+                    s.kind == SymbolKind::Module
+                        && within(s, module)
+                        && legacy_rust_test_module(s, lines.as_deref())
+                });
+            (
+                rust_inline_module_path(module, symbols),
+                count,
+                !established,
+            )
         })
         .collect()
 }
@@ -677,14 +730,21 @@ fn python_test_count(symbols: &[Symbol]) -> usize {
         .count()
 }
 
+struct InlineCommands {
+    established: Vec<TestCommand>,
+    supplemental: Vec<TestCommand>,
+    modules: Vec<InlineTestModule>,
+}
+
 fn inline_commands(
     db: &Database,
     ctx: &CommandContext<'_>,
     memo: &mut ManifestMemo,
     notes: &mut Vec<String>,
-) -> Result<(Vec<TestCommand>, Vec<InlineTestModule>)> {
+) -> Result<InlineCommands> {
     let test_set: BTreeSet<&str> = ctx.test_files.iter().map(String::as_str).collect();
     let mut commands = Vec::new();
+    let mut additional_commands = Vec::new();
     let mut modules = Vec::new();
     let mut python_files: Vec<String> = Vec::new();
     for (path, _) in ctx.changed {
@@ -710,7 +770,7 @@ fn inline_commands(
                     notes.push(dropped_token_note("cargo binary target", target));
                     continue;
                 }
-                for (name, count) in rust_inline_modules(&symbols, source.as_deref()) {
+                for (name, count, additional) in rust_inline_modules(&symbols, source.as_deref()) {
                     let module = if module_path.is_empty() {
                         name
                     } else {
@@ -733,7 +793,12 @@ fn inline_commands(
                             shell_quote(&format!("{module}::"))
                         )
                     };
-                    commands.push(command(
+                    let group = if additional {
+                        &mut additional_commands
+                    } else {
+                        &mut commands
+                    };
+                    group.push(command(
                         invocation,
                         vec![module.clone()],
                         "cargo",
@@ -771,7 +836,11 @@ fn inline_commands(
             SOURCE_INLINE,
         ));
     }
-    Ok((commands, modules))
+    Ok(InlineCommands {
+        established: commands,
+        supplemental: additional_commands,
+        modules,
+    })
 }
 
 /// Mapped feature `test_command` values, re-exported verbatim. A value with
