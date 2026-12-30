@@ -2793,10 +2793,11 @@ impl PathTarget {
 
 /// The importer-relative form (`./x`, `../lib/y`) of a bare JavaScript or
 /// TypeScript import specifier that the importer's governing
-/// `tsconfig`/`jsconfig` maps through `compilerOptions.paths` or `baseUrl`:
-/// the first mapped path, in TypeScript's order, whose extension or
-/// directory-index candidates name a file `exists` accepts. Every
-/// relative-specifier consumer then resolves the alias as it resolves `./x`.
+/// `tsconfig`/`jsconfig` maps through `compilerOptions.paths` or `baseUrl`,
+/// or whose nearest `package.json` maps it through `imports`: the first mapped
+/// path, in TypeScript's order, whose extension or directory-index candidates
+/// name a file `exists` accepts. Every relative-specifier consumer then
+/// resolves the alias as it resolves `./x`.
 pub(crate) fn js_mapped_specifier(
     configs: &codesage_protocol::js_paths::JsPathConfigs,
     spec: &str,

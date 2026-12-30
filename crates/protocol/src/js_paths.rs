@@ -5,7 +5,9 @@
 //! chain applied and every path made project-relative; `paths` are stored
 //! once, on the config that declares them. Query time picks the config that
 //! governs an importer and maps a bare specifier to the project-relative
-//! paths TypeScript would try, in its order.
+//! paths TypeScript would try, in its order. A `package.json` is recorded as
+//! a [`JsPathConfig`] too, one that governs no file: it holds the package's
+//! subpath `imports` (`#utils/x`) for the importers it is nearest to.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -46,6 +48,10 @@ pub struct JsPathConfig {
     /// This file's own `paths`, as written, in declaration order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_paths: Vec<(String, Vec<String>)>,
+    /// A `package.json`'s `imports`, in declaration order: each key with its
+    /// `./` targets, in the order to try them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_imports: Vec<(String, Vec<String>)>,
 }
 
 impl JsPathConfig {
@@ -63,7 +69,7 @@ impl JsPathConfig {
     }
 
     fn maps_modules(&self) -> bool {
-        self.paths_from.is_some() || self.base_url.is_some()
+        self.paths_from.is_some() || self.base_url.is_some() || !self.package_imports.is_empty()
     }
 
     /// How this config's `files` / `include` / `exclude` treat `file`, with
@@ -224,6 +230,14 @@ impl PatternSet {
         set
     }
 
+    /// A `package.json`'s `imports`. Between wildcards with the same prefix
+    /// the longer key wins, as in Node.
+    fn package(imports: &[(String, Vec<String>)]) -> Self {
+        let mut imports = imports.to_vec();
+        imports.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
+        Self::new(&imports)
+    }
+
     /// The matched substitutions and the text `*` stands for.
     fn matching<'a>(&'a self, specifier: &'a str) -> Option<(&'a [String], &'a str)> {
         if let Some(&entry) = self.exact.get(specifier) {
@@ -252,7 +266,8 @@ pub struct JsPathConfigs {
     /// `jsconfig.json`, then every other `tsconfig.*.json` /
     /// `jsconfig.*.json` by name.
     by_dir: HashMap<String, Vec<usize>>,
-    /// Compiled `paths` per declaring config index.
+    /// Compiled `paths` per declaring config index, and `imports` per
+    /// `package.json` index.
     patterns: HashMap<usize, PatternSet>,
     /// Compiled `files` / `include` / `exclude`, by config index.
     selectors: Vec<Selector>,
@@ -297,6 +312,8 @@ impl JsPathConfigs {
             }
             if !config.declared_paths.is_empty() {
                 patterns.insert(index, PatternSet::new(&config.declared_paths));
+            } else if !config.package_imports.is_empty() {
+                patterns.insert(index, PatternSet::package(&config.package_imports));
             }
             inputs.insert(config.path.clone());
             inputs.extend(config.extends.iter().cloned());
@@ -317,7 +334,7 @@ impl JsPathConfigs {
         }
     }
 
-    /// True when no recorded config declares `paths` or `baseUrl`.
+    /// True when no recorded config declares `paths`, `baseUrl`, or `imports`.
     pub fn maps_nothing(&self) -> bool {
         self.maps_nothing
     }
@@ -409,14 +426,59 @@ impl JsPathConfigs {
     }
 
     /// The project-relative paths, in TypeScript's order, that a bare
-    /// `specifier` written in `importer` names through its governing config:
-    /// the substitutions of the matching `paths` pattern, then the
-    /// `baseUrl` join. Each path still takes the importer's extension and
-    /// directory-index probing. Relative and rooted specifiers never map.
+    /// `specifier` written in `importer` names: through its governing config,
+    /// the substitutions of the matching `paths` pattern, then the `baseUrl`
+    /// join; then the `imports` targets of its package. Each path still takes
+    /// the importer's extension and directory-index probing. Relative and
+    /// rooted specifiers never map.
     pub fn module_paths(&self, specifier: &str, importer: &str) -> Vec<String> {
         if self.maps_nothing || !is_bare_specifier(specifier) {
             return Vec::new();
         }
+        let mut out = self.config_paths(specifier, importer);
+        if specifier.starts_with('#') {
+            out.extend(self.package_paths(specifier, importer));
+        }
+        out
+    }
+
+    /// The targets a `#` specifier names through the `imports` of the
+    /// importer's package: the nearest `package.json` at or above it, even
+    /// one without `imports`.
+    fn package_paths(&self, specifier: &str, importer: &str) -> Vec<String> {
+        let mut dir = parent_dir(importer);
+        let index = loop {
+            if let Some(&index) = self.by_path.get(&join_pattern(dir, PACKAGE_MANIFEST)) {
+                break index;
+            }
+            if dir.is_empty() {
+                return Vec::new();
+            }
+            dir = parent_dir(dir);
+        };
+        let Some((targets, star)) = self
+            .patterns
+            .get(&index)
+            .and_then(|set| set.matching(specifier))
+        else {
+            return Vec::new();
+        };
+        targets
+            .iter()
+            // Node and TypeScript refuse these segments after the `./` of a
+            // target and in the text `*` stands for.
+            .filter(|target| {
+                !target
+                    .split('/')
+                    .skip(1)
+                    .chain(star.split('/'))
+                    .any(|part| matches!(part, "." | ".." | "node_modules"))
+            })
+            .filter_map(|target| lexical_join(dir, &target.replace('*', star)))
+            .collect()
+    }
+
+    fn config_paths(&self, specifier: &str, importer: &str) -> Vec<String> {
         let Some(config) = self.governing(importer) else {
             return Vec::new();
         };
@@ -487,8 +549,8 @@ impl JsImportMappings {
     }
 }
 
-/// A specifier `paths` and `baseUrl` may map: not relative (`./`, `../`,
-/// `.`, `..`), not rooted, and not a URL-like scheme such as `node:`.
+/// A specifier `paths`, `baseUrl`, and `imports` may map: not relative (`./`,
+/// `../`, `.`, `..`), not rooted, and not a URL-like scheme such as `node:`.
 pub fn is_bare_specifier(specifier: &str) -> bool {
     !(specifier.is_empty()
         || specifier == "."
@@ -522,6 +584,9 @@ pub fn is_config_file_name(name: &str) -> bool {
             })
     })
 }
+
+/// The file whose `imports` map `#` specifiers.
+pub const PACKAGE_MANIFEST: &str = "package.json";
 
 /// The directory part of a project-relative path; `""` for the root.
 pub fn parent_dir(path: &str) -> &str {

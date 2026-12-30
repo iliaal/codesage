@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- `codesage dependencies`, file `impact`, `tests-for` and import cycles follow a JavaScript/TypeScript subpath import (`import { x } from '#utils/x'`) through the `imports` of the nearest `package.json`. They were left unresolved: 152 imports in Svelte and 85 in Vite.
+
 ## [0.68.1] - 2026-12-29
 
 ### Changed

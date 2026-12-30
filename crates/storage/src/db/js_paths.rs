@@ -1,4 +1,5 @@
-//! Recorded `tsconfig*.json` / `jsconfig*.json` module-resolution settings.
+//! Recorded `tsconfig*.json` / `jsconfig*.json` module-resolution settings
+//! and `package.json` subpath `imports`.
 
 use std::sync::Arc;
 
