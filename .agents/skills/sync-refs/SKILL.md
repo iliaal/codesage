@@ -122,11 +122,11 @@ sections and related IDs where applicable.
 
 Attribute creates with `--actor` and comments with `--author` using the actual
 agent identity. Use `--description-file` and `br comments add --file` with
-temporary prose outside the repository. Prefer comments or `--append-notes`
-for new evidence. Read the whole record before replacing its description.
-Never automatically use `--force`, `--set-labels`, or `--claim`; add/remove
-individual labels. Re-read before each write and deduplicate comments by
-inspected revisions and substance. Reruns/resumes reuse IDs, including same-day
+absolute paths to temporary prose outside the repository. Prefer comments or
+`--append-notes` for new evidence. Read the whole record before replacing its
+description. Never automatically use `--force`; add/remove individual labels.
+Re-read before each write and deduplicate comments by inspected revisions and
+substance. Reruns/resumes reuse IDs, including same-day
 runs; new same-day evidence warrants a comment, not a duplicate backlog.
 
 Keep unresolved/dormant work open with its trigger, never `in_progress` or
