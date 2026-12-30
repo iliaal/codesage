@@ -807,6 +807,7 @@ const MIGRATIONS: &[(&str, MigrationUp)] = &[
         "breaking_0037_python_import_sites",
         migrate_0037_python_import_sites,
     ),
+    ("0038_js_import_targets", migrate_0038_js_import_targets),
 ];
 
 /// Cached prepared statements per connection. Writing one file's rows with
@@ -932,6 +933,25 @@ fn migrate_0037_python_import_sites(conn: &Connection) -> rusqlite::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS idx_python_import_sites_file
              ON python_import_sites(file_id);",
+    )
+}
+
+/// A `package.json` target pair maps one specifier to two files, its type
+/// declarations and its runtime code, so `mapped` joins the key. The stale
+/// flag has the next index pass fill in the second file.
+fn migrate_0038_js_import_targets(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE js_import_mappings_0038 (
+             importer TEXT NOT NULL,
+             spec TEXT NOT NULL,
+             mapped TEXT NOT NULL,
+             PRIMARY KEY (importer, spec, mapped)
+         ) WITHOUT ROWID;
+         INSERT INTO js_import_mappings_0038 SELECT importer, spec, mapped FROM js_import_mappings;
+         DROP TABLE js_import_mappings;
+         ALTER TABLE js_import_mappings_0038 RENAME TO js_import_mappings;
+         INSERT INTO js_alias_state (id, stale) VALUES (1, 1)
+             ON CONFLICT(id) DO UPDATE SET stale = excluded.stale;",
     )
 }
 

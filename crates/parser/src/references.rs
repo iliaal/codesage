@@ -2,7 +2,7 @@ use std::sync::LazyLock;
 
 use anyhow::Result;
 use codesage_protocol::python::{PythonBindingTarget, PythonBindings, PythonReferenceBinding};
-use codesage_protocol::{Language, Reference, ReferenceKind};
+use codesage_protocol::{JS_REQUIRED, Language, Reference, ReferenceKind};
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Node, Query, QueryCursor, Tree};
 
@@ -549,6 +549,16 @@ fn js_ts_binding_pattern(language: Language, pattern: usize) -> bool {
     match language {
         Language::JavaScript => matches!(pattern, 7..=9 | 15 | 17),
         Language::TypeScript => matches!(pattern, 7..=9 | 15 | 17 | 18),
+        _ => false,
+    }
+}
+
+/// JS/TS patterns whose `@ref` is a module specifier that `require` loads: the
+/// call (1) and the TS `import m = require(...)` (19).
+fn js_ts_require_pattern(language: Language, pattern: usize) -> bool {
+    match language {
+        Language::JavaScript => pattern == 1,
+        Language::TypeScript => matches!(pattern, 1 | 19),
         _ => false,
     }
 }
@@ -2015,7 +2025,11 @@ fn tree_references_with_private_cache(
             }
         }
         refs.push(Reference {
-            macro_mask: 0,
+            macro_mask: if js_ts_require_pattern(language, p.pattern) {
+                JS_REQUIRED
+            } else {
+                0
+            },
             from_file: file_path.to_string(),
             from_symbol: None,
             to_name,

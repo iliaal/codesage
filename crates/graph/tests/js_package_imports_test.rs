@@ -31,7 +31,7 @@ fn imports(db: &Database, file: &str) -> Vec<String> {
 }
 
 /// Index a package with `manifest` and one importer per specifier, and check
-/// the file each one resolves to (`""` for none).
+/// the files each one resolves to, separated by spaces.
 fn check(manifest: &str, files: &[&str], cases: &[(&str, &str)]) {
     let sources: Vec<(String, String)> = files
         .iter()
@@ -50,9 +50,9 @@ fn check(manifest: &str, files: &[&str], cases: &[(&str, &str)]) {
         .collect();
     let (_dir, db) = index_tree(&borrowed);
     for (i, (spec, target)) in cases.iter().enumerate() {
-        let want: Vec<String> = (!target.is_empty())
-            .then(|| format!("file:{target}"))
-            .into_iter()
+        let want: Vec<String> = target
+            .split_whitespace()
+            .map(|file| format!("file:{file}"))
             .collect();
         assert_eq!(imports(&db, &format!("in/f{i}.ts")), want, "{spec}");
     }
@@ -75,7 +75,9 @@ fn keys_match_in_nodes_order() {
             "#up": "./src/../src/a.ts",
             "#dot": "././src/a.ts",
             "#mod": "./node_modules/src/a.ts",
-            "#colon/*": "./src/a.ts"
+            "#colon/*": "./src/a.ts",
+            "#a:b": "./src/a.ts",
+            "#s*": "./src/a.ts"
         } }"##,
         &[
             "src/any/a.ts",
@@ -112,23 +114,35 @@ fn keys_match_in_nodes_order() {
             ("#mod", ""),
             ("#lib/../a", ""),
             ("#colon/../a", ""),
+            ("#a:b", "src/a.ts"),
+            // `*` stands for at least one character, and no directory loads.
+            ("#lib/", ""),
+            ("#colon/x/", ""),
+            ("#s", ""),
         ],
     );
 }
 
 #[test]
-fn conditions_and_fallbacks_take_the_first_indexed_target() {
+fn an_unindexed_target_falls_back_to_the_next_one() {
     check(
         r##"{ "imports": {
-            "#types": { "types": "./src/t.d.ts", "default": "./src/a.js" },
             "#env": { "browser": "./src/browser.js", "default": "./src/a.js" },
-            "#cjs": { "require": "./src/b.js", "import": "./src/a.js" },
-            "#node": { "node": "./src/a.js", "default": "./src/b.js" },
-            "#sync": { "module-sync": "./src/a.js", "default": "./src/b.js" },
-            "#nested": { "worker": { "default": "./src/b.js" }, "node": { "import": "./src/a.js" } },
             "#only": { "browser": "./src/browser.js" },
+            "#other": { "require": "./src/b.js", "browser": "./src/browser.js" },
             "#built": { "default": "./dist/a.js", "source": "./src/a.js" },
+            "#declared": { "types": "./src/t.d.ts", "default": "./dist/a.js", "source": "./src/a.js" },
+            "#compiled": { "browser": "./src/b.js", "types": "./src/c.ts", "default": "./dist/c.js" },
+            "#ambient": { "types": "./dist/t.d.ts", "source": "./src/t.js" },
+            "#next": { "import": "./dist/a.js", "default": "./src/a.js" },
+            "#ended": { "import": "./dist/a.js", "node": null, "default": "./src/a.js" },
+            "#native": { "node": "dep", "default": "./src/a.js" },
             "#list": ["./dist/a.js", "dep", { "default": "./src/a.js" }, "./src/b.js"],
+            "#dep-first": ["dep", "./src/a.js"],
+            "#list-null": { "browser": "./src/browser.js", "node": ["./dist/a.js", null], "default": "./src/a.js" },
+            "#url-first": ["node:fs", "./src/a.js"],
+            "#rooted-first": ["/src/b.js", "./src/a.js"],
+            "#versioned": { "types@>=5": "./src/t.d.ts", "default": "./dist/a.js" },
             "#emitted": "./src/c.js",
             "#bare": "./src/c",
             "#dir": "./src"
@@ -142,19 +156,39 @@ fn conditions_and_fallbacks_take_the_first_indexed_target() {
             "src/t.d.ts",
         ],
         &[
-            ("#types", "src/t.d.ts"),
             ("#env", "src/a.js"),
-            ("#cjs", "src/a.js"),
-            ("#node", "src/a.js"),
-            ("#sync", "src/a.js"),
-            ("#nested", "src/a.js"),
             ("#only", "src/browser.js"),
+            ("#other", "src/browser.js"),
             ("#built", "src/a.js"),
+            ("#declared", "src/a.js src/t.d.ts"),
+            // The source stands in for its build output.
+            ("#compiled", "src/c.ts"),
+            ("#ambient", "src/t.d.ts"),
+            ("#next", "src/a.js"),
+            // Node stops at `import`, so the `null` after it blocks nothing.
+            ("#ended", "src/a.js"),
+            ("#native", ""),
             ("#list", "src/a.js"),
+            ("#dep-first", ""),
+            ("#list-null", "src/a.js"),
+            // Node refuses these two, and an array goes on to its next target.
+            ("#url-first", "src/a.js"),
+            ("#rooted-first", "src/a.js"),
+            ("#versioned", "src/t.d.ts"),
             ("#emitted", "src/c.ts"),
             ("#bare", "src/c.ts"),
             ("#dir", "src/index.ts"),
         ],
+    );
+}
+
+#[test]
+fn a_target_nested_too_deep_leaves_the_other_keys_alone() {
+    let deep = format!("{}\"./a.ts\"{}", "[".repeat(200), "]".repeat(200));
+    check(
+        &format!(r##"{{ "imports": {{ "#deep": {deep}, "#a": [[["./a.ts"]]] }} }}"##),
+        &["a.ts"],
+        &[("#deep", ""), ("#a", "a.ts")],
     );
 }
 

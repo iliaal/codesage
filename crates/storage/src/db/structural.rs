@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 use codesage_protocol::handle::mark_overloads;
+use codesage_protocol::js_paths::JsImportLoads;
 use codesage_protocol::php::{PhpName, PhpNameKind};
 use codesage_protocol::python::{PythonBindingTarget, PythonBindings};
 use codesage_protocol::{
@@ -114,6 +115,17 @@ fn path_import_refs_sql() -> String {
            AND ((r.kind = 'import' AND f.language IN ('javascript', 'typescript', 'go'))
                 OR (r.kind = 'include' AND f.language IN ('c', 'cpp')))
          GROUP BY f.path, r.to_name"
+    )
+}
+
+fn js_import_loads_sql() -> String {
+    format!(
+        "SELECT f.path, r.to_name, MIN(COALESCE(r.macro_mask, 0)), MAX(COALESCE(r.macro_mask, 0))
+         FROM refs r JOIN files f ON r.from_file_id = f.id
+         WHERE r.kind IN {IMPORT_EDGE_KINDS_SQL} AND r.kind = 'import'
+           AND f.language IN ('javascript', 'typescript')
+         GROUP BY f.path, r.to_name
+         ORDER BY f.path, r.to_name"
     )
 }
 
@@ -2092,6 +2104,23 @@ impl Database {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// Every JavaScript/TypeScript module specifier with how its file loads it,
+    /// by path and specifier.
+    pub fn js_import_loads(&self) -> Result<Vec<(String, String, JsImportLoads)>> {
+        let mut stmt = self.conn.prepare(&js_import_loads_sql())?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                JsImportLoads {
+                    imported: row.get::<_, i64>(2)? == 0,
+                    required: row.get::<_, i64>(3)? != 0,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn has_go_package_imports(&self) -> Result<bool> {
         Ok(self
             .conn
@@ -2525,7 +2554,7 @@ impl Database {
         self.reference_counts_for_names_excluding(names, &[])
     }
 
-    /// Paths of files holding a reference whose `macro_mask` shares a bit
+    /// Paths of Rust files holding a reference whose `macro_mask` shares a bit
     /// with `mask`.
     pub fn files_with_macro_mask(&self, mask: u16) -> Result<Vec<String>> {
         if !self.has_ref_macro_mask()? {
@@ -2534,6 +2563,7 @@ impl Database {
         let mut stmt = self.conn.prepare_cached(
             "SELECT DISTINCT f.path FROM refs r JOIN files f ON f.id = r.from_file_id
              WHERE r.macro_mask IS NOT NULL AND (r.macro_mask & ?1) <> 0
+               AND f.language = 'rust'
              ORDER BY f.path",
         )?;
         let rows = stmt.query_map(params![i64::from(mask)], |row| row.get(0))?;

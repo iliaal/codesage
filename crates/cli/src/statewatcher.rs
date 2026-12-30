@@ -456,9 +456,10 @@ fn run_statewatcher_with_admission(
                         );
                     }
 
-                    // A `tsconfig`/`jsconfig`/`package.json` edit, or one to a
-                    // file a config extends, changes how JS/TS aliases
-                    // resolve; only an index pass rereads the configs.
+                    // An edit to a `tsconfig`, `jsconfig`, `package.json` or
+                    // `pnpm-workspace.yaml`, or to a file a config extends,
+                    // changes how JS/TS aliases resolve; only an index pass
+                    // rereads the configs.
                     let known_source = is_source_file(&rel);
                     if !known_source
                         && js_path_config_changed(&rel, &js_config_inputs)
@@ -1604,12 +1605,13 @@ fn js_path_config_changed(path: &Path, inputs: &HashSet<String>) -> bool {
         .is_some_and(|name| {
             codesage_protocol::js_paths::is_config_file_name(name)
                 || name == codesage_protocol::js_paths::PACKAGE_MANIFEST
+                || name == codesage_protocol::js_paths::PNPM_WORKSPACE
         })
         || path.to_str().is_some_and(|path| inputs.contains(path))
 }
 
-/// Every recorded config or `package.json` file and every file a config
-/// extends or references.
+/// Every recorded config, `package.json` or `pnpm-workspace.yaml` file and
+/// every file a config extends or references.
 fn js_path_config_inputs(db_path: &Path) -> HashSet<String> {
     let Ok(db) = Database::open_existing(db_path) else {
         return HashSet::new();
@@ -3633,6 +3635,37 @@ mod tests {
         });
         std::fs::write(root.join("pkg/package.json"), manifest).unwrap();
         await_watcher_condition(|| imports(&db) == ["file:pkg/x.ts"]);
+    }
+
+    #[test]
+    fn watcher_rereads_workspace_packages_when_a_pnpm_workspace_appears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in [".codesage", "pkg"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("pkg/package.json"), r#"{ "name": "pkg" }"#).unwrap();
+        std::fs::write(root.join("pkg/index.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(
+            root.join("main.ts"),
+            "import { x } from 'pkg';\nexport const y = x;\n",
+        )
+        .unwrap();
+        let config = test_config(root);
+        let db = Database::open(&config.db_path).unwrap();
+        codesage_graph::full_index(root, &db, &[], false).unwrap();
+        let imports = |db: &Database| {
+            codesage_graph::list_dependencies(db, "main.ts")
+                .unwrap()
+                .imports
+        };
+        assert!(imports(&db).is_empty());
+        let _watcher = RunningWatcher::start(config);
+        await_watcher_condition(|| {
+            read_status(root).is_some_and(|status| status.startup_reconciled)
+        });
+        std::fs::write(root.join("pnpm-workspace.yaml"), "packages:\n  - pkg\n").unwrap();
+        await_watcher_condition(|| imports(&db) == ["file:pkg/index.ts"]);
     }
 
     #[test]

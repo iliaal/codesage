@@ -416,34 +416,38 @@ fn is_js_language(language: Language) -> bool {
 }
 
 /// Map every bare JS/TS import specifier through its importer's governing
-/// config against the indexed file set and store the results, so queries
-/// resolve an alias with one lookup. Runs after every pass that can change
-/// the configs, the import rows, or the file set.
+/// config and package files against the indexed file set and store the
+/// results, so queries resolve an alias with one lookup. Runs after every pass
+/// that can change the configs, the import rows, or the file set.
 fn refresh_js_import_mappings(db: &Database) -> Result<()> {
     let configs = db.js_path_configs()?;
     let mut rows = Vec::new();
     if !configs.maps_nothing() {
         let indexed: HashSet<String> = db.all_file_paths()?.into_iter().collect();
-        for (importer, spec, _) in db.path_import_refs()? {
+        for (importer, spec, loads) in db.js_import_loads()? {
             codesage_protocol::work::checkpoint()?;
-            if let Some(mapped) =
-                crate::bundle::js_mapped_specifier(&configs, &spec, &importer, &mut |path| {
-                    Ok(indexed.contains(path))
-                })?
-            {
-                rows.push((importer, spec, mapped));
-            }
+            let mapped = crate::bundle::js_mapped_specifiers(
+                &configs,
+                &spec,
+                &importer,
+                loads,
+                &mut |path| Ok(indexed.contains(path)),
+            )?;
+            rows.extend(
+                mapped
+                    .into_iter()
+                    .map(|mapped| (importer.clone(), spec.clone(), mapped)),
+            );
         }
         rows.sort();
-        rows.dedup();
     }
     db.replace_js_import_mappings(&rows)
 }
 
 /// Reread the configs after a single-file pass when an indexed JS/TS file
 /// sits in or below a directory whose config files are not all recorded,
-/// such as the first source file next to a new `tsconfig.json` or
-/// `package.json`.
+/// such as the first source file next to a new `tsconfig.json`,
+/// `package.json` or `pnpm-workspace.yaml`.
 fn refresh_js_path_configs_for(root: &Path, db: &Database, files: &[FileInfo]) -> Result<bool> {
     let dirs = crate::js_config::enclosing_dirs(
         files

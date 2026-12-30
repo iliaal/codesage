@@ -1,6 +1,6 @@
 use codesage_parser::parse::parse_file;
 use codesage_parser::references::extract_references;
-use codesage_protocol::{Language, ReferenceKind};
+use codesage_protocol::{JS_REQUIRED, Language, ReferenceKind};
 
 fn references_for(fixture: &str, language: Language) -> Vec<codesage_protocol::Reference> {
     let path = format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"));
@@ -985,5 +985,31 @@ fn js_and_ts_private_method_calls_extract_with_enclosing_class() {
             ],
             "{lang:?}: {refs:?}"
         );
+    }
+}
+
+#[test]
+fn js_and_ts_require_specifiers_are_marked_apart_from_imports() {
+    let common = "import a from './a';\nimport './b';\nexport * from './c';\nconst e = require('./e');\nrequire('./f');\n";
+    let typed = format!("{common}import g = require('./g');\n");
+    for (source, language) in [
+        (common, Language::JavaScript),
+        (typed.as_str(), Language::TypeScript),
+    ] {
+        let mut marks: Vec<(String, u16)> = refs_from_source(source, language)
+            .into_iter()
+            .filter(|row| row.to_name.starts_with("./"))
+            .map(|row| (row.to_name, row.macro_mask))
+            .collect();
+        marks.sort();
+        marks.dedup();
+        let mut expected: Vec<(String, u16)> = ["./a", "./b", "./c"]
+            .map(|spec| (spec.to_string(), 0))
+            .to_vec();
+        expected.extend(["./e", "./f"].map(|spec| (spec.to_string(), JS_REQUIRED)));
+        if language == Language::TypeScript {
+            expected.push(("./g".to_string(), JS_REQUIRED));
+        }
+        assert_eq!(marks, expected, "{language:?}");
     }
 }

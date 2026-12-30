@@ -7,7 +7,8 @@
 //! governs an importer and maps a bare specifier to the project-relative
 //! paths TypeScript would try, in its order. A `package.json` is recorded as
 //! a [`JsPathConfig`] too, one that governs no file: it holds the package's
-//! subpath `imports` (`#utils/x`) for the importers it is nearest to.
+//! subpath `imports` (`#utils/x`) for the importers it is nearest to, and the
+//! name and `exports` that a workspace sibling imports it by.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -48,10 +49,27 @@ pub struct JsPathConfig {
     /// This file's own `paths`, as written, in declaration order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared_paths: Vec<(String, Vec<String>)>,
-    /// A `package.json`'s `imports`, in declaration order: each key with its
-    /// `./` targets, in the order to try them.
+    /// A `package.json`'s `imports`, in declaration order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub package_imports: Vec<(String, Vec<String>)>,
+    pub package_imports: Vec<(String, PackageTarget)>,
+    /// A `package.json`'s `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
+    /// A `package.json`'s `exports`, in declaration order, with `.` for the
+    /// package itself. Absent when it declares none, which leaves every file
+    /// of the package open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_exports: Option<Vec<(String, PackageTarget)>>,
+    /// The entry files a package without `exports` declares: its `typings`
+    /// and `types`, then its `main` and `module`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_entries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<String>,
+    /// Patterns for the package directories of the workspace this file is the
+    /// root of; one that starts with `!` leaves directories out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<String>,
 }
 
 impl JsPathConfig {
@@ -82,6 +100,152 @@ impl JsPathConfig {
 
     pub fn includes(&self, file: &str) -> bool {
         self.selection(file) == Selection::Included
+    }
+}
+
+/// What an `imports` or `exports` key of a `package.json` leads to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageTarget {
+    /// A `./` path in the package.
+    Path(String),
+    /// `null`, or a value Node refuses.
+    Refused,
+    /// A package that an `imports` key stands for.
+    Package,
+    /// An array of alternatives.
+    Any(Vec<PackageTarget>),
+    /// Condition names with their targets, in declaration order.
+    Conditions(Vec<(String, PackageTarget)>),
+}
+
+/// How a module is loaded, which decides whether the `import` or the
+/// `require` condition of its package applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsLoad {
+    Import,
+    Require,
+}
+
+/// The ways one file loads one module specifier.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JsImportLoads {
+    pub imported: bool,
+    pub required: bool,
+}
+
+impl JsImportLoads {
+    /// The loads `importer` performs. TypeScript emits `require` for every
+    /// `import` in a `.cts` file.
+    pub fn loads(self, importer: &str) -> impl Iterator<Item = JsLoad> {
+        let commonjs = importer.ends_with(".cts");
+        [
+            (self.imported && !commonjs, JsLoad::Import),
+            (self.required || self.imported && commonjs, JsLoad::Require),
+        ]
+        .into_iter()
+        .filter_map(|(used, load)| used.then_some(load))
+    }
+}
+
+/// Where a walk over a [`PackageTarget`] stands after one target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    /// Node would go on to the next target if this one had no match.
+    On,
+    /// Node stops here, with no module or with another package.
+    Refused,
+    Package,
+}
+
+impl PackageTarget {
+    /// Appends the paths Node may load under the conditions `active` accepts:
+    /// its own choice first, then the ones after it, for when the choice isn't
+    /// indexed. A `null` or a package that Node reaches first ends the walk.
+    fn walk(&self, active: &dyn Fn(&str) -> bool, out: &mut Vec<String>) -> Walk {
+        match self {
+            Self::Path(path) => {
+                out.push(path.clone());
+                Walk::On
+            }
+            Self::Refused => Walk::Refused,
+            Self::Package => Walk::Package,
+            Self::Any(targets) => {
+                let before = out.len();
+                let mut refused = targets.is_empty();
+                for target in targets {
+                    match target.walk(active, out) {
+                        Walk::Package if out.len() == before => return Walk::Package,
+                        Walk::Refused => refused = true,
+                        Walk::Package | Walk::On => {}
+                    }
+                }
+                if refused && out.len() == before {
+                    Walk::Refused
+                } else {
+                    Walk::On
+                }
+            }
+            Self::Conditions(conditions) => conditions
+                .iter()
+                .filter(|(condition, _)| condition == "default" || active(condition))
+                .map(|(_, target)| target.walk(active, out))
+                .find(|walk| *walk != Walk::On)
+                .unwrap_or(Walk::On),
+        }
+    }
+
+    /// Appends every path under the conditions `active` accepts.
+    fn paths(&self, active: &dyn Fn(&str) -> bool, out: &mut Vec<String>) {
+        match self {
+            Self::Path(path) => out.push(path.clone()),
+            Self::Refused | Self::Package => {}
+            Self::Any(targets) => targets.iter().for_each(|target| target.paths(active, out)),
+            Self::Conditions(conditions) => conditions
+                .iter()
+                .filter(|(condition, _)| active(condition))
+                .for_each(|(_, target)| target.paths(active, out)),
+        }
+    }
+
+    fn resolve(&self, load: JsLoad) -> PackagePaths {
+        let (own, other) = match load {
+            JsLoad::Import => ("import", "require"),
+            JsLoad::Require => ("require", "import"),
+        };
+        let runtime = |condition: &str| {
+            condition == own || matches!(condition, "node" | "node-addons" | "module-sync")
+        };
+        let mut paths = PackagePaths::default();
+        self.walk(
+            &|condition| condition == "types" || runtime(condition),
+            &mut paths.types,
+        );
+        if self.walk(&runtime, &mut paths.runtime) == Walk::On || !paths.runtime.is_empty() {
+            self.paths(&|condition| condition != other, &mut paths.fallback);
+        }
+        paths
+    }
+}
+
+/// The project-relative paths one load of a package specifier may mean, each
+/// list in the order to try.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PackagePaths {
+    /// What TypeScript reads for types: the `types` condition with Node's.
+    pub types: Vec<String>,
+    /// What Node runs.
+    pub runtime: Vec<String>,
+    /// Targets under any condition but the other load's, such as `browser` or
+    /// a project's own `source`.
+    pub fallback: Vec<String>,
+}
+
+impl PackagePaths {
+    fn map(&mut self, path: impl Fn(&str) -> Option<String>) {
+        for list in [&mut self.types, &mut self.runtime, &mut self.fallback] {
+            *list = list.iter().filter_map(|entry| path(entry)).collect();
+        }
     }
 }
 
@@ -196,19 +360,24 @@ impl Glob {
     }
 }
 
-/// One declaring config's `paths`, compiled for lookup.
-#[derive(Debug, Default)]
-struct PatternSet {
+/// One declaring config's `paths`, or a package's `imports` or `exports`,
+/// compiled for lookup.
+#[derive(Debug)]
+struct PatternSet<T> {
     exact: HashMap<String, usize>,
     /// `(prefix, suffix, entry)` by descending prefix length, declaration
     /// order on a tie, so the first match is TypeScript's choice.
     wildcards: Vec<(String, String, usize)>,
-    substitutions: Vec<Vec<String>>,
+    substitutions: Vec<T>,
 }
 
-impl PatternSet {
-    fn new(paths: &[(String, Vec<String>)]) -> Self {
-        let mut set = Self::default();
+impl<T: Clone> PatternSet<T> {
+    fn new(paths: &[(String, T)]) -> Self {
+        let mut set = Self {
+            exact: HashMap::new(),
+            wildcards: Vec::new(),
+            substitutions: Vec::new(),
+        };
         for (pattern, substitutions) in paths {
             let entry = set.substitutions.len();
             set.substitutions.push(substitutions.clone());
@@ -230,27 +399,34 @@ impl PatternSet {
         set
     }
 
-    /// A `package.json`'s `imports`. Between wildcards with the same prefix
-    /// the longer key wins, as in Node.
-    fn package(imports: &[(String, Vec<String>)]) -> Self {
-        let mut imports = imports.to_vec();
-        imports.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
-        Self::new(&imports)
+    /// A `package.json`'s `imports` or `exports`. Between wildcards with the
+    /// same prefix the longer key wins, as in Node.
+    fn package(entries: &[(String, T)]) -> Self {
+        let mut entries = entries.to_vec();
+        // A key for a directory names nothing in Node 17 and later.
+        entries.retain(|(key, _)| !key.ends_with('/'));
+        entries.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
+        Self::new(&entries)
     }
 
-    /// The matched substitutions and the text `*` stands for.
-    fn matching<'a>(&'a self, specifier: &'a str) -> Option<(&'a [String], &'a str)> {
+    /// The matched substitutions and the text `*` stands for, which is at
+    /// least `min_star` bytes long; `None` for a key without a `*`.
+    fn matching<'a>(
+        &'a self,
+        specifier: &'a str,
+        min_star: usize,
+    ) -> Option<(&'a T, Option<&'a str>)> {
         if let Some(&entry) = self.exact.get(specifier) {
-            return Some((&self.substitutions[entry], ""));
+            return Some((&self.substitutions[entry], None));
         }
         self.wildcards.iter().find_map(|(prefix, suffix, entry)| {
-            (specifier.len() >= prefix.len() + suffix.len()
+            (specifier.len() >= prefix.len() + suffix.len() + min_star
                 && specifier.starts_with(prefix.as_str())
                 && specifier.ends_with(suffix.as_str()))
             .then(|| {
                 (
-                    self.substitutions[*entry].as_slice(),
-                    &specifier[prefix.len()..specifier.len() - suffix.len()],
+                    &self.substitutions[*entry],
+                    Some(&specifier[prefix.len()..specifier.len() - suffix.len()]),
                 )
             })
         })
@@ -266,9 +442,14 @@ pub struct JsPathConfigs {
     /// `jsconfig.json`, then every other `tsconfig.*.json` /
     /// `jsconfig.*.json` by name.
     by_dir: HashMap<String, Vec<usize>>,
-    /// Compiled `paths` per declaring config index, and `imports` per
-    /// `package.json` index.
-    patterns: HashMap<usize, PatternSet>,
+    /// Compiled `paths` per declaring config index.
+    patterns: HashMap<usize, PatternSet<Vec<String>>>,
+    /// Compiled `imports` and `exports`, by `package.json` index.
+    imports: HashMap<usize, PatternSet<PackageTarget>>,
+    exports: HashMap<usize, PatternSet<PackageTarget>>,
+    /// By workspace root directory, each member's name with its
+    /// `package.json` index, `None` when two members share the name.
+    workspaces: HashMap<String, HashMap<String, Option<usize>>>,
     /// Compiled `files` / `include` / `exclude`, by config index.
     selectors: Vec<Selector>,
     maps_nothing: bool,
@@ -301,6 +482,8 @@ impl JsPathConfigs {
         let mut by_path = HashMap::new();
         let mut by_dir: HashMap<String, Vec<usize>> = HashMap::new();
         let mut patterns = HashMap::new();
+        let mut imports = HashMap::new();
+        let mut exports = HashMap::new();
         let mut inputs = HashSet::new();
         for (index, config) in configs.iter().enumerate() {
             by_path.insert(config.path.clone(), index);
@@ -312,20 +495,28 @@ impl JsPathConfigs {
             }
             if !config.declared_paths.is_empty() {
                 patterns.insert(index, PatternSet::new(&config.declared_paths));
-            } else if !config.package_imports.is_empty() {
-                patterns.insert(index, PatternSet::package(&config.package_imports));
+            }
+            if !config.package_imports.is_empty() {
+                imports.insert(index, PatternSet::package(&config.package_imports));
+            }
+            if let Some(entries) = &config.package_exports {
+                exports.insert(index, PatternSet::package(entries));
             }
             inputs.insert(config.path.clone());
             inputs.extend(config.extends.iter().cloned());
             inputs.extend(config.references.iter().cloned());
         }
-        let maps_nothing = !configs.iter().any(JsPathConfig::maps_modules);
+        let workspaces = workspace_members(&configs);
+        let maps_nothing = workspaces.is_empty() && !configs.iter().any(JsPathConfig::maps_modules);
         let selectors = configs.iter().map(Selector::new).collect();
         Self {
             configs,
             by_path,
             by_dir,
             patterns,
+            imports,
+            exports,
+            workspaces,
             selectors,
             maps_nothing,
             inputs,
@@ -334,7 +525,8 @@ impl JsPathConfigs {
         }
     }
 
-    /// True when no recorded config declares `paths`, `baseUrl`, or `imports`.
+    /// True when no recorded config declares `paths`, `baseUrl`, or `imports`,
+    /// or has workspace packages.
     pub fn maps_nothing(&self) -> bool {
         self.maps_nothing
     }
@@ -426,56 +618,87 @@ impl JsPathConfigs {
     }
 
     /// The project-relative paths, in TypeScript's order, that a bare
-    /// `specifier` written in `importer` names: through its governing config,
+    /// `specifier` written in `importer` names through its governing config:
     /// the substitutions of the matching `paths` pattern, then the `baseUrl`
-    /// join; then the `imports` targets of its package. Each path still takes
-    /// the importer's extension and directory-index probing. Relative and
-    /// rooted specifiers never map.
+    /// join. Each path still takes the importer's extension and
+    /// directory-index probing. Relative and rooted specifiers never map.
     pub fn module_paths(&self, specifier: &str, importer: &str) -> Vec<String> {
         if self.maps_nothing || !is_bare_specifier(specifier) {
             return Vec::new();
         }
-        let mut out = self.config_paths(specifier, importer);
-        if specifier.starts_with('#') {
-            out.extend(self.package_paths(specifier, importer));
+        self.config_paths(specifier, importer)
+    }
+
+    /// The paths `specifier` names when `importer` loads it as `load`: through
+    /// the `imports` of its package for a `#` specifier, or else through the
+    /// `exports` of the workspace package it names. They take the same probing
+    /// as [`Self::module_paths`], which come first.
+    pub fn package_paths(&self, specifier: &str, importer: &str, load: JsLoad) -> PackagePaths {
+        if self.maps_nothing || !is_bare_specifier(specifier) {
+            PackagePaths::default()
+        } else if specifier.starts_with('#') {
+            if specifier.ends_with('/') {
+                return PackagePaths::default();
+            }
+            self.import_paths(specifier, importer, load)
+        } else {
+            self.workspace_paths(specifier, importer, load)
         }
-        out
+    }
+
+    /// The targets `name` or `name/subpath` names through the `exports` of a
+    /// workspace package: a member of the nearest workspace around the
+    /// importer that has one of that name.
+    fn workspace_paths(&self, specifier: &str, importer: &str, load: JsLoad) -> PackagePaths {
+        if self.workspaces.is_empty() {
+            return PackagePaths::default();
+        }
+        let scope = match specifier.split_once('/') {
+            Some((scope, _)) if scope.starts_with('@') => scope.len() + 1,
+            _ => 0,
+        };
+        let end = specifier[scope..]
+            .find('/')
+            .map_or(specifier.len(), |slash| scope + slash);
+        let (name, subpath) = specifier.split_at(end);
+        let mut dir = parent_dir(importer);
+        let member = loop {
+            if let Some(&member) = self.workspaces.get(dir).and_then(|names| names.get(name)) {
+                break member;
+            }
+            if dir.is_empty() {
+                return PackagePaths::default();
+            }
+            dir = parent_dir(dir);
+        };
+        let Some(index) = member else {
+            return PackagePaths::default();
+        };
+        let package = &self.configs[index];
+        match self.exports.get(&index) {
+            Some(exports) => package_targets(exports, &format!(".{subpath}"), package.dir(), load),
+            None => open_package_paths(package, subpath),
+        }
     }
 
     /// The targets a `#` specifier names through the `imports` of the
     /// importer's package: the nearest `package.json` at or above it, even
     /// one without `imports`.
-    fn package_paths(&self, specifier: &str, importer: &str) -> Vec<String> {
+    fn import_paths(&self, specifier: &str, importer: &str, load: JsLoad) -> PackagePaths {
         let mut dir = parent_dir(importer);
         let index = loop {
             if let Some(&index) = self.by_path.get(&join_pattern(dir, PACKAGE_MANIFEST)) {
                 break index;
             }
             if dir.is_empty() {
-                return Vec::new();
+                return PackagePaths::default();
             }
             dir = parent_dir(dir);
         };
-        let Some((targets, star)) = self
-            .patterns
+        self.imports
             .get(&index)
-            .and_then(|set| set.matching(specifier))
-        else {
-            return Vec::new();
-        };
-        targets
-            .iter()
-            // Node and TypeScript refuse these segments after the `./` of a
-            // target and in the text `*` stands for.
-            .filter(|target| {
-                !target
-                    .split('/')
-                    .skip(1)
-                    .chain(star.split('/'))
-                    .any(|part| matches!(part, "." | ".." | "node_modules"))
-            })
-            .filter_map(|target| lexical_join(dir, &target.replace('*', star)))
-            .collect()
+            .map(|imports| package_targets(imports, specifier, dir, load))
+            .unwrap_or_default()
     }
 
     fn config_paths(&self, specifier: &str, importer: &str) -> Vec<String> {
@@ -488,7 +711,8 @@ impl JsPathConfigs {
             && let Some(set) = self.patterns.get(&declarer)
         {
             self.work.fetch_add(1, Ordering::Relaxed);
-            if let Some((substitutions, star)) = set.matching(specifier) {
+            if let Some((substitutions, star)) = set.matching(specifier, 0) {
+                let star = star.unwrap_or_default();
                 let base = config.base_url.as_deref().unwrap_or(parent_dir(from));
                 for substitution in substitutions {
                     let substitution = substitution.replacen('*', star, 1);
@@ -509,12 +733,106 @@ impl JsPathConfigs {
     }
 }
 
+/// The paths `key` names in the `imports` or `exports` of the package in `dir`.
+fn package_targets(
+    set: &PatternSet<PackageTarget>,
+    key: &str,
+    dir: &str,
+    load: JsLoad,
+) -> PackagePaths {
+    // Node loads no directory through either field.
+    match set.matching(key, 1) {
+        Some((_, Some(star))) if refused_path(star) => PackagePaths::default(),
+        Some((target, star)) => {
+            let mut paths = target.resolve(load);
+            paths.map(|path| match star {
+                Some(star) => {
+                    let path = path.replace('*', star);
+                    (!path.ends_with('/')).then(|| lexical_join(dir, &path))?
+                }
+                None => lexical_join(dir, path),
+            });
+            paths
+        }
+        None => PackagePaths::default(),
+    }
+}
+
+/// Whether Node refuses `path`, after the `./` of a target or as the text `*`
+/// stands for, because it could leave the package or enter another.
+pub fn refused_path(path: &str) -> bool {
+    path.split('/')
+        .any(|part| matches!(part, "." | ".." | "node_modules"))
+}
+
+/// The paths of a package without `exports`: its entry files, then its
+/// directory index, for the package itself, and any other file by its path.
+fn open_package_paths(package: &JsPathConfig, subpath: &str) -> PackagePaths {
+    let dir = package.dir();
+    let mut paths = PackagePaths::default();
+    if matches!(subpath, "" | "/") {
+        paths.runtime = package.entries.clone();
+        paths.runtime.push(String::new());
+        paths.types = package.type_entries.clone();
+        paths.types.extend(paths.runtime.iter().cloned());
+    } else if lexical_join("", subpath).is_some() {
+        paths.runtime.push(subpath.to_string());
+        paths.types.push(subpath.to_string());
+    }
+    paths.map(|path| {
+        let mut joined = lexical_join(dir, path)?;
+        // A trailing `/` keeps a directory from naming the file beside it.
+        if !joined.is_empty() && matches!(path.rsplit('/').next(), Some("" | "." | "..")) {
+            joined.push('/');
+        }
+        Some(joined)
+    });
+    paths
+}
+
+/// The members of every recorded workspace, by its root directory.
+fn workspace_members(configs: &[JsPathConfig]) -> HashMap<String, HashMap<String, Option<usize>>> {
+    let mut out: HashMap<String, HashMap<String, Option<usize>>> = HashMap::new();
+    for root in configs.iter().filter(|root| !root.workspaces.is_empty()) {
+        let (excluded, included): (Vec<&str>, Vec<&str>) = root
+            .workspaces
+            .iter()
+            .map(String::as_str)
+            .partition(|pattern| pattern.starts_with('!'));
+        let globs = |patterns: &[&str]| -> Vec<Glob> {
+            patterns
+                .iter()
+                .filter_map(|pattern| lexical_join(root.dir(), pattern.trim_start_matches('!')))
+                .map(|pattern| Glob::new(&pattern))
+                .collect()
+        };
+        let (included, excluded) = (globs(&included), globs(&excluded));
+        let members = out.entry(root.dir().to_string()).or_default();
+        for (index, config) in configs.iter().enumerate() {
+            let Some(name) = &config.package_name else {
+                continue;
+            };
+            let dir: Vec<&str> = config.dir().split('/').filter(|s| !s.is_empty()).collect();
+            let matches = |globs: &[Glob]| globs.iter().any(|glob| glob.matches(&dir, false));
+            if matches(&included) && !matches(&excluded) {
+                members
+                    .entry(name.clone())
+                    .and_modify(|member| *member = member.filter(|&other| other == index))
+                    .or_insert(Some(index));
+            }
+        }
+    }
+    out.retain(|_, members| !members.is_empty());
+    out
+}
+
 /// Bare import specifiers mapped through the configs at index time, by
-/// importer: each to the importer-relative specifier (`./x`, `../lib/y`)
-/// that names the same indexed file.
+/// importer: each to the importer-relative specifiers (`./x`, `../lib/y`)
+/// that name the indexed files it loads. One of a `package.json` may load two,
+/// type declarations and the code they describe.
 #[derive(Debug, Default)]
 pub struct JsImportMappings {
-    by_importer: HashMap<String, HashMap<String, String>>,
+    by_importer: HashMap<String, HashMap<String, Vec<String>>>,
     len: usize,
 }
 
@@ -527,41 +845,46 @@ impl JsImportMappings {
                 .by_importer
                 .entry(importer)
                 .or_default()
-                .insert(specifier, mapped);
+                .entry(specifier)
+                .or_default()
+                .push(mapped);
             mappings.len += 1;
         }
         mappings
     }
 
-    pub fn get(&self, importer: &str, specifier: &str) -> Option<&str> {
+    pub fn get(&self, importer: &str, specifier: &str) -> Option<&[String]> {
         self.by_importer
             .get(importer)?
             .get(specifier)
-            .map(String::as_str)
+            .map(Vec::as_slice)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// Mapped specifiers, counting one that loads two files twice.
     pub fn len(&self) -> usize {
         self.len
     }
 }
 
-/// A specifier `paths`, `baseUrl`, and `imports` may map: not relative (`./`,
-/// `../`, `.`, `..`), not rooted, and not a URL-like scheme such as `node:`.
+/// A specifier `paths`, `baseUrl`, `imports`, and `exports` may map: not
+/// relative (`./`, `../`, `.`, `..`), not rooted, and not a URL-like scheme
+/// such as `node:`. A `#` starts an `imports` key, colons included.
 pub fn is_bare_specifier(specifier: &str) -> bool {
-    !(specifier.is_empty()
-        || specifier == "."
-        || specifier == ".."
-        || specifier.starts_with("./")
-        || specifier.starts_with("../")
-        || specifier.starts_with('/')
-        || specifier.contains("::")
-        || specifier
-            .split_once(':')
-            .is_some_and(|(scheme, _)| !scheme.contains('/')))
+    specifier.starts_with('#')
+        || !(specifier.is_empty()
+            || specifier == "."
+            || specifier == ".."
+            || specifier.starts_with("./")
+            || specifier.starts_with("../")
+            || specifier.starts_with('/')
+            || specifier.contains("::")
+            || specifier
+                .split_once(':')
+                .is_some_and(|(scheme, _)| !scheme.contains('/')))
 }
 
 fn config_rank(path: &str) -> u8 {
@@ -585,8 +908,12 @@ pub fn is_config_file_name(name: &str) -> bool {
     })
 }
 
-/// The file whose `imports` map `#` specifiers.
+/// The file whose `imports` map `#` specifiers and whose `exports` map
+/// imports of its package.
 pub const PACKAGE_MANIFEST: &str = "package.json";
+
+/// The file whose `packages` make its directory a pnpm workspace.
+pub const PNPM_WORKSPACE: &str = "pnpm-workspace.yaml";
 
 /// The directory part of a project-relative path; `""` for the root.
 pub fn parent_dir(path: &str) -> &str {

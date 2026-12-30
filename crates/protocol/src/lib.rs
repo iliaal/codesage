@@ -637,6 +637,11 @@ str_enum!(ReferenceKind {
 /// function binds as a local. Nothing binds such a row by name.
 pub const BLOOD_UNBOUND_NAME: u16 = 1;
 
+/// The `Reference::macro_mask` value of a JavaScript/TypeScript module
+/// specifier loaded by `require(..)` or `import x = require(..)`. Any other
+/// is loaded by an `import` or `export .. from`.
+pub const JS_REQUIRED: u16 = 1;
+
 /// Wire format is the manual `Serialize` impl below: it adds `from`, the
 /// handle computed from `from_file` + `from_symbol`, next to the stored
 /// fields; the custom `Deserialize` restores `from_line` and handle omission
@@ -699,7 +704,8 @@ pub struct Reference {
     /// `codesage_parser::references::rust_std_expression_macro_names`. Stored
     /// in `refs.macro_mask`, never sent.
     ///
-    /// A Blood reference uses the column for [`BLOOD_UNBOUND_NAME`].
+    /// A Blood reference uses the column for [`BLOOD_UNBOUND_NAME`], and a
+    /// JavaScript/TypeScript one for [`JS_REQUIRED`].
     #[serde(skip)]
     pub macro_mask: u16,
 }

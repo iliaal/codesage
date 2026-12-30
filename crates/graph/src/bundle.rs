@@ -1983,9 +1983,10 @@ pub(crate) fn import_refs_for_file(db: &Database, caller_file: &str) -> Result<V
             ) {
                 continue;
             }
-            let to_name = aliases.effective(kind, &to_name, caller_file)?.into_owned();
-            if !is_package_import(kind, caller_file, &to_name) {
-                refs.push(to_name);
+            for spec in aliases.effective(kind, &to_name, caller_file)?.iter() {
+                if !is_package_import(kind, caller_file, spec) {
+                    refs.push(spec.to_string());
+                }
             }
         }
     }
@@ -2791,64 +2792,114 @@ impl PathTarget {
     }
 }
 
-/// The importer-relative form (`./x`, `../lib/y`) of a bare JavaScript or
-/// TypeScript import specifier that the importer's governing
-/// `tsconfig`/`jsconfig` maps through `compilerOptions.paths` or `baseUrl`,
-/// or whose nearest `package.json` maps it through `imports`: the first mapped
-/// path, in TypeScript's order, whose extension or directory-index candidates
-/// name a file `exists` accepts. Every relative-specifier consumer then
-/// resolves the alias as it resolves `./x`.
-pub(crate) fn js_mapped_specifier(
+/// The importer-relative forms (`./x`, `../lib/y`) of a bare JavaScript or
+/// TypeScript import specifier, sorted. One that the importer's governing
+/// `tsconfig`/`jsconfig` maps through `compilerOptions.paths` or `baseUrl` has
+/// one: the first mapped path, in TypeScript's order, whose extension or
+/// directory-index candidates name a file `exists` accepts. One that the
+/// nearest `package.json` maps through `imports`, or that names a workspace
+/// package, has the file TypeScript reads for types and the file that runs, for
+/// each way in `loads`. Every relative-specifier consumer then resolves the
+/// alias as it resolves `./x`.
+pub(crate) fn js_mapped_specifiers(
     configs: &codesage_protocol::js_paths::JsPathConfigs,
     spec: &str,
     importer_file: &str,
+    loads: codesage_protocol::js_paths::JsImportLoads,
     exists: &mut dyn FnMut(&str) -> Result<bool>,
-) -> Result<Option<String>> {
+) -> Result<Vec<String>> {
     let dialect = importer_dialect(importer_file);
+    let mut out = Vec::new();
     if configs.maps_nothing()
         || !matches!(
             dialect,
             ImporterDialect::JavaScript | ImporterDialect::TypeScript
         )
     {
-        return Ok(None);
+        return Ok(out);
     }
     if !codesage_protocol::js_paths::is_bare_specifier(spec) {
-        return Ok(None);
+        return Ok(out);
     }
+    let dir = codesage_protocol::js_paths::parent_dir(importer_file);
     for path in configs.module_paths(spec, importer_file) {
-        if any_relative_candidate(&path, dialect, exists)? {
-            return Ok(Some(relative_specifier(
-                codesage_protocol::js_paths::parent_dir(importer_file),
-                &path,
-            )));
+        if first_relative_candidate(&path, dialect, exists)?.is_some() {
+            out.push(relative_specifier(dir, &path));
+            return Ok(out);
         }
     }
-    Ok(None)
+    for load in loads.loads(importer_file) {
+        let paths = configs.package_paths(spec, importer_file, load);
+        let mut first = |paths: &[String], accepts: fn(&str) -> bool| {
+            for path in paths {
+                let found = first_relative_candidate(path, dialect, &mut |file| {
+                    Ok(accepts(file) && exists(file)?)
+                })?;
+                if found.is_some() {
+                    return Ok(found);
+                }
+            }
+            anyhow::Ok(None)
+        };
+        // TypeScript passes over JavaScript while a later target has types.
+        let mut types = first(&paths.types, is_typescript_file)?;
+        let runs = |file: &str| !is_declaration_file(file);
+        let mut runtime = first(&paths.runtime, runs)?;
+        if runtime.is_none() && types.as_deref().is_none_or(is_declaration_file) {
+            runtime = first(&paths.fallback, runs)?;
+            if types.is_none() {
+                types = first(&paths.fallback, is_typescript_file)?;
+            }
+        }
+        out.extend(
+            types
+                .iter()
+                .chain(&runtime)
+                .map(|file| relative_specifier(dir, file)),
+        );
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
 }
 
-/// Whether `exists` accepts any of [`relative_file_candidates`], tried in
+fn is_typescript_file(path: &str) -> bool {
+    [".ts", ".tsx", ".mts", ".cts"]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+}
+
+/// A TypeScript declaration file, which loads nothing at runtime.
+pub(crate) fn is_declaration_file(path: &str) -> bool {
+    [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+}
+
+/// The first of [`relative_file_candidates`] that `exists` accepts, tried in
 /// order through one reused buffer instead of the whole list.
-fn any_relative_candidate(
+fn first_relative_candidate(
     resolved: &str,
     dialect: ImporterDialect,
     exists: &mut dyn FnMut(&str) -> Result<bool>,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     let order = match dialect {
         ImporterDialect::TypeScript => &TS_EXTENSION_ORDER,
         ImporterDialect::JavaScript => &JS_EXTENSION_ORDER,
-        ImporterDialect::CFamily | ImporterDialect::Other => return exists(resolved),
+        ImporterDialect::CFamily | ImporterDialect::Other => {
+            return Ok(exists(resolved)?.then(|| resolved.to_string()));
+        }
     };
     if names_directory(resolved) || complete_extension_dot(resolved).is_some() {
         for candidate in relative_file_candidates(resolved, dialect) {
             if exists(&candidate)? {
-                return Ok(true);
+                return Ok(Some(candidate));
             }
         }
-        return Ok(false);
+        return Ok(None);
     }
     if exists(resolved)? {
-        return Ok(true);
+        return Ok(Some(resolved.to_string()));
     }
     let mut buffer = String::with_capacity(resolved.len() + 12);
     for separator in [".", "/index."] {
@@ -2858,11 +2909,41 @@ fn any_relative_candidate(
             buffer.push_str(separator);
             buffer.push_str(ext);
             if exists(&buffer)? {
-                return Ok(true);
+                return Ok(Some(buffer));
             }
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// What an import row's module specifier resolves as.
+pub(crate) enum ImportSpecs<'a> {
+    Written(&'a str),
+    /// The importer-relative specifiers it maps to. Of several, each names its
+    /// file with the extension.
+    Mapped(std::borrow::Cow<'a, [String]>),
+}
+
+impl ImportSpecs<'_> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        let (written, mapped) = match self {
+            Self::Written(spec) => (Some(*spec), &[][..]),
+            Self::Mapped(specs) => (None, specs.as_ref()),
+        };
+        written.into_iter().chain(mapped.iter().map(String::as_str))
+    }
+
+    /// For each specifier, the files it may name from `importer_file`, in
+    /// resolver order.
+    pub(crate) fn candidates(&self, importer_file: &str) -> Vec<Vec<String>> {
+        let exact = self.iter().nth(1).is_some();
+        self.iter()
+            .map(|spec| match js_relative_join(spec, importer_file) {
+                Some(file) if exact => vec![file],
+                _ => path_import_candidates(spec, importer_file),
+            })
+            .collect()
+    }
 }
 
 /// How import rows' JavaScript/TypeScript module specifiers resolve for one
@@ -2874,7 +2955,11 @@ pub(crate) struct JsAliases<'db> {
     mappings: Arc<codesage_protocol::js_paths::JsImportMappings>,
     overlay: HashSet<String>,
     configs: std::cell::OnceCell<Arc<codesage_protocol::js_paths::JsPathConfigs>>,
+    /// How each overlay file read so far loads its specifiers.
+    loads: std::cell::RefCell<HashMap<String, SpecifierLoads>>,
 }
+
+type SpecifierLoads = HashMap<String, codesage_protocol::js_paths::JsImportLoads>;
 
 impl<'db> JsAliases<'db> {
     pub(crate) fn load(db: &'db Database) -> Result<Self> {
@@ -2888,26 +2973,27 @@ impl<'db> JsAliases<'db> {
             mappings: db.js_import_mappings()?,
             overlay,
             configs: std::cell::OnceCell::new(),
+            loads: std::cell::RefCell::default(),
         })
     }
 
-    /// The specifier an import row resolves as: for a module specifier
-    /// (`Import`) the importer's config maps, its importer-relative form;
+    /// The specifiers an import row resolves as: for a module specifier
+    /// (`Import`) the importer's configs map, its importer-relative forms;
     /// `spec` itself otherwise. Binding names never map.
     pub(crate) fn effective<'a>(
-        &self,
+        &'a self,
         kind: ReferenceKind,
         spec: &'a str,
         importer_file: &str,
-    ) -> Result<std::borrow::Cow<'a, str>> {
+    ) -> Result<ImportSpecs<'a>> {
         use std::borrow::Cow;
         if kind != ReferenceKind::Import {
-            return Ok(Cow::Borrowed(spec));
+            return Ok(ImportSpecs::Written(spec));
         }
         if !self.overlay.contains(importer_file) {
             return Ok(match self.mappings.get(importer_file, spec) {
-                Some(mapped) => Cow::Owned(mapped.to_string()),
-                None => Cow::Borrowed(spec),
+                Some(mapped) => ImportSpecs::Mapped(Cow::Borrowed(mapped)),
+                None => ImportSpecs::Written(spec),
             });
         }
         let configs = match self.configs.get() {
@@ -2918,14 +3004,48 @@ impl<'db> JsAliases<'db> {
             }
         };
         let db = self.db;
-        Ok(
-            match js_mapped_specifier(configs, spec, importer_file, &mut |path| {
-                Ok(db.file_id_for_path(path)?.is_some())
-            })? {
-                Some(mapped) => Cow::Owned(mapped),
-                None => Cow::Borrowed(spec),
-            },
-        )
+        let mapped = js_mapped_specifiers(
+            configs,
+            spec,
+            importer_file,
+            self.overlay_loads(spec, importer_file)?,
+            &mut |path| Ok(db.file_id_for_path(path)?.is_some()),
+        )?;
+        Ok(if mapped.is_empty() {
+            ImportSpecs::Written(spec)
+        } else {
+            ImportSpecs::Mapped(Cow::Owned(mapped))
+        })
+    }
+
+    fn overlay_loads(
+        &self,
+        spec: &str,
+        importer_file: &str,
+    ) -> Result<codesage_protocol::js_paths::JsImportLoads> {
+        if !self.loads.borrow().contains_key(importer_file) {
+            let mut loads = SpecifierLoads::new();
+            for row in self
+                .db
+                .references_in_file_range(importer_file, 1, u32::MAX)?
+            {
+                if row.kind == ReferenceKind::Import {
+                    let load = loads.entry(row.to_name).or_default();
+                    if row.macro_mask == codesage_protocol::JS_REQUIRED {
+                        load.required = true;
+                    } else {
+                        load.imported = true;
+                    }
+                }
+            }
+            self.loads
+                .borrow_mut()
+                .insert(importer_file.to_string(), loads);
+        }
+        Ok(self.loads.borrow()[importer_file]
+            .get(spec)
+            .copied()
+            .unwrap_or_default())
     }
 }
 
@@ -3238,12 +3358,12 @@ pub(crate) mod import_path_tests {
                 let candidates = relative_file_candidates(joined, importer_dialect(importer));
                 let mut probed = Vec::new();
                 let found =
-                    any_relative_candidate(joined, importer_dialect(importer), &mut |file| {
+                    first_relative_candidate(joined, importer_dialect(importer), &mut |file| {
                         probed.push(file.to_string());
                         Ok(false)
                     })
                     .unwrap();
-                assert!(!found);
+                assert!(found.is_none());
                 assert_eq!(probed, candidates, "{importer} probes for {joined}");
                 for file in &files {
                     assert_eq!(

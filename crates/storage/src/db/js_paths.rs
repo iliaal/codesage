@@ -1,5 +1,5 @@
 //! Recorded `tsconfig*.json` / `jsconfig*.json` module-resolution settings
-//! and `package.json` subpath `imports`.
+//! and what `package.json` and `pnpm-workspace.yaml` files map.
 
 use std::sync::Arc;
 
@@ -138,8 +138,9 @@ impl Database {
         Ok(stale.unwrap_or(true))
     }
 
-    /// Replace the stored import mappings when they differ, and clear the
-    /// stale flag; see [`Self::replace_js_path_configs`].
+    /// Replace the stored import mappings, sorted `(importer, specifier,
+    /// mapped)` rows, when they differ, and clear the stale flag; see
+    /// [`Self::replace_js_path_configs`].
     pub fn replace_js_import_mappings(&self, rows: &[(String, String, String)]) -> Result<()> {
         if self.stored_js_import_mappings()? == rows {
             if self.js_aliases_stale()? {
@@ -172,7 +173,7 @@ impl Database {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT importer, spec, mapped FROM js_import_mappings ORDER BY importer, spec",
+            "SELECT importer, spec, mapped FROM js_import_mappings ORDER BY importer, spec, mapped",
         )?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -246,13 +247,19 @@ mod tests {
     #[test]
     fn import_mappings_round_trip_and_load_once_per_generation() {
         let db = Database::open_in_memory().unwrap();
-        let rows = vec![("src/a.ts".to_string(), "@/b".to_string(), "./b".to_string())];
+        let rows = ["./b.d.ts", "./b.js"].map(|mapped| {
+            (
+                "src/a.ts".to_string(),
+                "@/b".to_string(),
+                mapped.to_string(),
+            )
+        });
         db.replace_js_import_mappings(&rows).unwrap();
         let before = db.js_import_mapping_loads();
         for _ in 0..10 {
             assert_eq!(
                 db.js_import_mappings().unwrap().get("src/a.ts", "@/b"),
-                Some("./b")
+                Some(&["./b.d.ts".to_string(), "./b.js".to_string()][..])
             );
         }
         assert_eq!(db.js_import_mapping_loads() - before, 1);

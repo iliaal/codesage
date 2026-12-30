@@ -10,7 +10,7 @@ use codesage_storage::db::ImportPairs;
 
 use codesage_protocol::ReferenceKind;
 
-use crate::bundle::{JsAliases, resolved_path_import_candidates};
+use crate::bundle::{JsAliases, is_declaration_file, resolved_path_import_candidates};
 use crate::go_modules::GoFileHeaders;
 
 /// Every cross-file import pair, partitioned by whether any load-time
@@ -48,9 +48,13 @@ pub fn file_import_pairs(db: &Database) -> Result<ImportPairs> {
                 }
                 continue;
             }
-            let spec = aliases.effective(ReferenceKind::Import, &spec, &from)?;
-            if let Some(to) = loaded_target(&spec, &from, &files) {
-                pairs.add(from, to, lazy_only);
+            for spec in aliases
+                .effective(ReferenceKind::Import, &spec, &from)?
+                .iter()
+            {
+                if let Some(to) = loaded_target(spec, &from, &files) {
+                    pairs.add(from.clone(), to, lazy_only);
+                }
             }
         }
     }
@@ -68,12 +72,6 @@ fn loaded_target(spec: &str, from: &str, indexed: &HashSet<String>) -> Option<St
     resolved_path_import_candidates(spec, from, indexed)
         .into_iter()
         .find(|candidate| !is_declaration_file(candidate) && indexed.contains(candidate))
-}
-
-fn is_declaration_file(path: &str) -> bool {
-    [".d.ts", ".d.mts", ".d.cts"]
-        .iter()
-        .any(|suffix| path.ends_with(suffix))
 }
 
 /// `(from, to) -> lazy_only`; a load-time directive on any route clears it.
