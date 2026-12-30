@@ -442,7 +442,8 @@ fn refresh_js_import_mappings(db: &Database) -> Result<()> {
 
 /// Reread the configs after a single-file pass when an indexed JS/TS file
 /// sits in or below a directory whose config files are not all recorded,
-/// such as the first source file next to a new `tsconfig.json`.
+/// such as the first source file next to a new `tsconfig.json` or
+/// `package.json`.
 fn refresh_js_path_configs_for(root: &Path, db: &Database, files: &[FileInfo]) -> Result<bool> {
     let dirs = crate::js_config::enclosing_dirs(
         files

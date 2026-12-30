@@ -456,9 +456,9 @@ fn run_statewatcher_with_admission(
                         );
                     }
 
-                    // A `tsconfig`/`jsconfig` edit, or one to a file a config
-                    // extends, changes how JS/TS aliases resolve; only an
-                    // index pass rereads the configs.
+                    // A `tsconfig`/`jsconfig`/`package.json` edit, or one to a
+                    // file a config extends, changes how JS/TS aliases
+                    // resolve; only an index pass rereads the configs.
                     let known_source = is_source_file(&rel);
                     if !known_source
                         && js_path_config_changed(&rel, &js_config_inputs)
@@ -1601,11 +1601,15 @@ fn purge_one_locked(config: &StateWatcherConfig, rel_str: &str) -> WorkOutcome {
 fn js_path_config_changed(path: &Path, inputs: &HashSet<String>) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(codesage_protocol::js_paths::is_config_file_name)
+        .is_some_and(|name| {
+            codesage_protocol::js_paths::is_config_file_name(name)
+                || name == codesage_protocol::js_paths::PACKAGE_MANIFEST
+        })
         || path.to_str().is_some_and(|path| inputs.contains(path))
 }
 
-/// Every recorded config file and every file a config extends or references.
+/// Every recorded config or `package.json` file and every file a config
+/// extends or references.
 fn js_path_config_inputs(db_path: &Path) -> HashSet<String> {
     let Ok(db) = Database::open_existing(db_path) else {
         return HashSet::new();
@@ -3596,6 +3600,39 @@ mod tests {
         });
         std::fs::write(root.join("tsconfig.json"), tsconfig("b")).unwrap();
         await_watcher_condition(|| imports(&db) == ["file:src/b/x.ts"]);
+    }
+
+    #[test]
+    fn watcher_rereads_imports_when_a_closer_package_json_appears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in [".codesage", "pkg"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let manifest = r##"{ "imports": { "#x": "./x.ts" } }"##;
+        std::fs::write(root.join("package.json"), manifest).unwrap();
+        std::fs::write(
+            root.join("pkg/main.ts"),
+            "import { x } from '#x';\nexport const y = x;\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("x.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(root.join("pkg/x.ts"), "export const x = 2;\n").unwrap();
+        let config = test_config(root);
+        let db = Database::open(&config.db_path).unwrap();
+        codesage_graph::full_index(root, &db, &[], false).unwrap();
+        let imports = |db: &Database| {
+            codesage_graph::list_dependencies(db, "pkg/main.ts")
+                .unwrap()
+                .imports
+        };
+        assert_eq!(imports(&db), ["file:x.ts"]);
+        let _watcher = RunningWatcher::start(config);
+        await_watcher_condition(|| {
+            read_status(root).is_some_and(|status| status.startup_reconciled)
+        });
+        std::fs::write(root.join("pkg/package.json"), manifest).unwrap();
+        await_watcher_condition(|| imports(&db) == ["file:pkg/x.ts"]);
     }
 
     #[test]

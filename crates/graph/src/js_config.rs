@@ -1,6 +1,7 @@
 //! Index-time reading of `tsconfig*.json` / `jsconfig*.json` into
 //! [`JsPathConfig`] records: JSONC parsing, the `extends` chain, and
 //! project-relative `paths` / `baseUrl` / `include` / `exclude` / `references`.
+//! A `package.json` becomes a record of its subpath `imports`.
 //!
 //! A leading UTF-8 BOM is ignored. Only configs inside the project are read,
 //! by their real path, so a symlink cannot pull a file from outside it.
@@ -12,7 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use codesage_protocol::js_paths::{
-    CONFIG_DIR, JsPathConfig, is_config_file_name, lexical_join, parent_dir,
+    CONFIG_DIR, JsPathConfig, PACKAGE_MANIFEST, is_config_file_name, lexical_join, parent_dir,
 };
 use jsonc_parser::{JsonObject, JsonValue, ParseOptions};
 
@@ -23,7 +24,9 @@ const MAX_EXTENDS_DEPTH: usize = 16;
 /// Every config that can govern an indexed JavaScript/TypeScript file (the
 /// discoverable config files in each directory holding such a file or above
 /// it, plus the configs their `references` name), and every config whose
-/// declared `paths` one of those inherits.
+/// declared `paths` one of those inherits. Then every `package.json` in those
+/// directories, by path alone when it declares no `imports`: it still ends the
+/// package above it.
 pub(crate) fn read_js_path_configs<'a>(
     root: &Path,
     js_files: impl IntoIterator<Item = &'a str>,
@@ -33,10 +36,10 @@ pub(crate) fn read_js_path_configs<'a>(
         return Vec::new();
     }
     let mut reader = ConfigReader::new(root);
-    let mut pending: Vec<(String, bool)> = config_files_in(root, &dirs)
+    let (manifests, configs): (Vec<String>, Vec<String>) = config_files_in(root, &dirs)
         .into_iter()
-        .map(|path| (path, false))
-        .collect();
+        .partition(|path| is_package_manifest(path));
+    let mut pending: Vec<(String, bool)> = configs.into_iter().map(|path| (path, false)).collect();
     let mut out: HashMap<String, JsPathConfig> = HashMap::new();
     let mut required = BTreeSet::new();
     while let Some((path, referenced)) = pending.pop() {
@@ -78,8 +81,20 @@ pub(crate) fn read_js_path_configs<'a>(
             }
         })
         .collect();
+    out.extend(manifests.into_iter().map(|path| {
+        let package_imports = reader.package_imports(&path);
+        JsPathConfig {
+            path,
+            package_imports,
+            ..JsPathConfig::default()
+        }
+    }));
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
+}
+
+fn is_package_manifest(path: &str) -> bool {
+    path.rsplit('/').next() == Some(PACKAGE_MANIFEST)
 }
 
 /// A config recorded by path alone: it selects no file and maps nothing.
@@ -110,7 +125,8 @@ pub(crate) fn enclosing_dirs<'a>(js_files: impl IntoIterator<Item = &'a str>) ->
     dirs
 }
 
-/// The config files present in `dirs`, by project-relative path.
+/// The config files and `package.json` files present in `dirs`, by
+/// project-relative path.
 pub(crate) fn config_files_in(root: &Path, dirs: &BTreeSet<String>) -> Vec<String> {
     let mut out = Vec::new();
     for dir in dirs {
@@ -119,7 +135,7 @@ pub(crate) fn config_files_in(root: &Path, dirs: &BTreeSet<String>) -> Vec<Strin
         };
         let mut names: Vec<String> = entries
             .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .filter(|name| is_config_file_name(name))
+            .filter(|name| is_config_file_name(name) || name == PACKAGE_MANIFEST)
             .collect();
         names.sort();
         out.extend(names.into_iter().map(|name| join(dir, &name)));
@@ -230,6 +246,7 @@ impl ConfigReader {
             base_url: effective.base_url.as_ref().and_then(resolve),
             paths_from: effective.paths_from,
             declared_paths: declared.paths.unwrap_or_default(),
+            package_imports: Vec::new(),
         })
     }
 
@@ -277,6 +294,14 @@ impl ConfigReader {
     }
 
     fn read(&self, path: &str) -> Option<Declared> {
+        self.parse(path, |config| declared(&self.root, path, config))
+    }
+
+    fn package_imports(&self, path: &str) -> Vec<(String, Vec<String>)> {
+        self.parse(path, package_imports).unwrap_or_default()
+    }
+
+    fn parse<T>(&self, path: &str, build: impl FnOnce(&JsonObject<'_>) -> T) -> Option<T> {
         let full = self.root.join(path);
         let canonical = std::fs::canonicalize(&full).ok()?;
         if !self
@@ -284,7 +309,7 @@ impl ConfigReader {
             .as_ref()
             .is_some_and(|root| canonical.starts_with(root))
         {
-            tracing::warn!(config = %path, "tsconfig resolves outside the project; ignoring it");
+            tracing::warn!(config = %path, "config resolves outside the project; ignoring it");
             return None;
         }
         let metadata = std::fs::metadata(&canonical).ok()?;
@@ -297,11 +322,62 @@ impl ConfigReader {
             Ok(Some(JsonValue::Object(object))) => object,
             Ok(_) => return None,
             Err(error) => {
-                tracing::warn!(config = %path, %error, "unparseable tsconfig; ignoring it");
+                tracing::warn!(config = %path, %error, "unparseable config; ignoring it");
                 return None;
             }
         };
-        Some(declared(&self.root, path, &value))
+        Some(build(&value))
+    }
+}
+
+/// The conditions an `import` statement matches in TypeScript or Node. The
+/// rest depend on how the file is loaded or bundled (`require`, `browser`).
+const STANDARD_CONDITIONS: [&str; 5] = ["types", "import", "node", "module-sync", "default"];
+
+/// Each `imports` key with its `./` targets: those under standard conditions
+/// in declaration order, then those that need another condition. A key whose
+/// targets are `null` or other packages stays, with none.
+fn package_imports(manifest: &JsonObject<'_>) -> Vec<(String, Vec<String>)> {
+    let Some(imports) = manifest.get_object("imports") else {
+        return Vec::new();
+    };
+    imports
+        .clone()
+        .into_iter()
+        .map(|(key, value)| {
+            let mut targets = Vec::new();
+            collect_targets(value, true, &mut targets);
+            targets.sort_by_key(|(standard, _)| !standard);
+            // Only a `*` in the key gives a target's `*` something to stand for.
+            let targets = targets
+                .into_iter()
+                .map(|(_, target)| target)
+                .filter(|target| key.contains('*') || !target.contains('*'))
+                .collect();
+            (key.into_owned(), targets)
+        })
+        .collect()
+}
+
+/// The `./` targets under `value` in declaration order, each with whether
+/// every condition around it is a standard one.
+fn collect_targets(value: JsonValue<'_>, standard: bool, targets: &mut Vec<(bool, String)>) {
+    match value {
+        JsonValue::String(target) if target.starts_with("./") => {
+            targets.push((standard, target.into_owned()));
+        }
+        JsonValue::Array(values) => {
+            for value in values.take_inner() {
+                collect_targets(value, standard, targets);
+            }
+        }
+        JsonValue::Object(conditions) => {
+            for (condition, value) in conditions {
+                let standard = standard && STANDARD_CONDITIONS.contains(&condition.as_ref());
+                collect_targets(value, standard, targets);
+            }
+        }
+        _ => {}
     }
 }
 
