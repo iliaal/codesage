@@ -11,7 +11,7 @@ Interpret `$ARGUMENTS` as the version supplied with `$release`, for example
 `$release 0.27.0`. It is a prompt argument, not an environment variable. If no
 version was supplied, ask for it before starting the release.
 
-Use the available writing skill for the prose audit. Translate Claude tool
+Translate Claude tool
 references to Codex's native file, shell, and user-input tools, following
 `AGENTS.md`. Prefix shell commands with `rtk`; use `rtk proxy` when preserving
 gate output or interacting with the release script.
