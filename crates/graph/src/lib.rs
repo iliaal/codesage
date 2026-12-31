@@ -81,10 +81,11 @@ pub use search::{
     search_with_rerank_defaults,
 };
 pub use semantic::{
-    ArtifactLookup, EmbedderInit, LazyEmbedder, SemanticFingerprint, SemanticTableState,
-    StaleSemanticTable, TextEmbedder, require_current_semantic_table, resolve_semantic_fingerprint,
-    resolve_semantic_fingerprint_for_artifacts, semantic_full_index, semantic_incremental_index,
-    semantic_index_files, semantic_remove_files, semantic_table_state, summarize_paths,
+    ArtifactLookup, CachedEmbedder, EmbedderInit, LazyEmbedder, SemanticFingerprint,
+    SemanticTableState, StaleSemanticTable, TextEmbedder, require_current_semantic_table,
+    resolve_semantic_fingerprint, resolve_semantic_fingerprint_for_artifacts, semantic_full_index,
+    semantic_incremental_index, semantic_index_files, semantic_remove_files, semantic_table_state,
+    summarize_paths,
 };
 pub use session::{
     CompleteRiskRanking, IncompleteRiskRanking, build_session_snapshot_with_top_risk,

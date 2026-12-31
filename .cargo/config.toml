@@ -9,3 +9,5 @@
 CODESAGE_TEST_ANSWER_BUDGET_FACTOR = "60"
 # The longest history limit CodeSage accepts, instead of the default 20 s.
 CODESAGE_GIT_HISTORY_TIMEOUT_MS = "600000"
+# Tests embed with made-up models; keep those vectors out of the user's cache.
+CODESAGE_EMBEDDING_CACHE_MB = "0"

@@ -51,14 +51,11 @@ repo_root="$(git rev-parse --show-toplevel)" || {
 	echo "leak-check: not inside a git work tree" >&2
 	exit 2
 }
-git_dir="$(git rev-parse --git-dir)" || {
+# info/ is shared by all worktrees, so it lives in the common git directory.
+if ! { git_dir="$(git rev-parse --git-common-dir)" && git_dir="$(cd -- "$git_dir" && pwd -P)"; }; then
 	echo "leak-check: cannot locate the git directory" >&2
 	exit 2
-}
-case "$git_dir" in
-/*) ;;
-*) git_dir="$repo_root/$git_dir" ;;
-esac
+fi
 
 shared_patterns="$repo_root/scripts/leak-patterns.txt"
 local_patterns="$git_dir/info/leak-patterns.txt"
@@ -131,7 +128,7 @@ list_files() {
 		git -c core.quotepath=false diff -z --name-only --no-renames --diff-filter=AMT "$range"
 		;;
 	all)
-		git -c core.quotepath=false ls-files -z
+		git -c core.quotepath=false ls-tree -r -z --name-only --full-tree "$content_ref"
 		;;
 	esac
 }
@@ -145,20 +142,10 @@ read_content() {
 	fi
 }
 
-# Detect binary additions in staged mode via numstat. In other modes, let GNU
-# grep classify the already-materialized blob as text or binary.
+# Classify the materialized blob itself. git's numstat also reports binary for
+# the replaced blob and for the -diff attribute.
 is_binary() {
-	local file="$1"
-	if [ "$mode" = "staged" ]; then
-		local added
-		added="$(git diff --cached --numstat -- "$file" | awk 'NR==1{print $1}')"
-		[ "$added" = "-" ]
-	else
-		if grep -Iq . "$content_file"; then
-			return 1
-		fi
-		return 0
-	fi
+	! grep -Iq . "$content_file"
 }
 
 scan_dir="$(mktemp -d)"
@@ -198,7 +185,7 @@ while IFS= read -r -d '' file; do
 		exit 2
 	fi
 
-	if is_binary "$file"; then
+	if is_binary; then
 		continue
 	fi
 
@@ -212,7 +199,13 @@ while IFS= read -r -d '' file; do
 	fi
 	if [ -n "$matches" ]; then
 		echo "leak-check: $file contains a forbidden pattern:" >&2
-		printf '%s\n' "$matches" | head -5 | sed "s|^|  $file:|" >&2
+		# No pipe: head closing early, or a | in a sed expression, would end
+		# the script here under set -e and leave later files unreported.
+		shown=0
+		while IFS= read -r line && [ "$shown" -lt 5 ]; do
+			printf '  %s:%s\n' "$file" "$line" >&2
+			shown=$((shown + 1))
+		done <<<"$matches"
 		found=1
 	fi
 done <"$files_file"

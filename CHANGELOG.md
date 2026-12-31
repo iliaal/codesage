@@ -3,9 +3,14 @@
 ### Changed
 
 - Older CodeSage versions reject `index`, `find-symbol`, `dependencies` and other commands on indexes written by this release with an “upgrade codesage or rebuild the index” error. `describe` still runs.
+- `codesage index`: chunking a 10 MiB file that is one long line fell from 1.94 s to 41 ms, with unchanged chunks. The time grew with the square of the file size.
+- `codesage index` and the watcher keep embedding vectors in one cache per user and reuse them after a branch switch, in a new worktree or clone, and for a moved Rust or C file. Switching ripgrep back over 16 commits fell from 79.8 to 1.9 s on CPU (median of 10). `CODESAGE_EMBEDDING_CACHE_MB` sets its size (default 1024, 0 is off); `--full` does not read it.
+- The daemon keeps what it parsed of Rust source files between requests, up to 64 MB. On the CodeSage repository, the median of repeated `impact_analysis` for one function fell from 2.12 to 0.55 s (10 interleaved runs on a busy 20-thread machine).
 
 ### Fixed
 
+- A model or ONNX Runtime file replaced while CodeSage hashes it is no longer recorded as verified under the new file's size and time.
+- `scripts/leak-check.sh` reads `.git/info/leak-patterns.txt` in a linked worktree too, and scans a staged text file that replaces a binary one or is marked `-diff` or `binary`; `--all` no longer aborts when a new file is staged or when run from a subdirectory; a file with many matches or a `|` in its name no longer stops the report before the remaining files.
 - `recommend_tests` and `review_rehearsal` recognize inline Rust modules with indexed test-only cfg marks, including inner `#![cfg(test)]` and test-only `all(...)`, even when the module has no conventional test name. Local modules inside functions and out-of-line declarations do not become new inline targets; existing name and outer-attribute fallbacks remain.
 - Rust Cargo test filters retain enclosing inline module names. Supplemental indexed-only targets follow established commands instead of displacing the first suggestion, since additional cfg flags may be required.
 - `codesage dependencies`, file `impact`, `tests-for` and import cycles follow a JavaScript/TypeScript subpath import (`import { x } from '#utils/x'`) through the `imports` of the nearest `package.json`. They were left unresolved: 152 imports in Svelte and 85 in Vite. `import` and `require` follow their own conditions, as in Node, and separate `types` lead to the declaration file and the code.

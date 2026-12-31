@@ -2090,3 +2090,73 @@ fn build_scripts_do_not_resolve_through_normal_dependencies() {
         "build dependency edges: {false_edges:?}"
     );
 }
+
+#[test]
+fn equal_files_of_two_projects_keep_their_own_macro_bindings() {
+    let target = "sym:src/options.rs#OpenOptions::new";
+    // The process keeps parsed files by content, so each order needs its own.
+    for custom_first in [false, true] {
+        let caller = format!(
+            "// custom first: {custom_first}\nuse std::fs::OpenOptions;\npub fn open() {{ assert!(true); OpenOptions::new(); }}\n"
+        );
+        let project = |custom: bool| {
+            indexed(&[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = 'app'\nversion = '0.0.0'\nedition = '2024'\n",
+                ),
+                (
+                    "src/lib.rs",
+                    if custom {
+                        "#[macro_use]\nmod macros;\npub mod caller;\npub mod options;\n"
+                    } else {
+                        "pub mod caller;\npub mod options;\n"
+                    },
+                ),
+                (
+                    "src/macros.rs",
+                    if custom {
+                        "macro_rules! assert { ($e:expr) => { use crate::options::OpenOptions; }; }\n"
+                    } else {
+                        ""
+                    },
+                ),
+                (
+                    "src/options.rs",
+                    "pub struct OpenOptions;\nimpl OpenOptions { pub fn new() {} }\n",
+                ),
+                ("src/caller.rs", &caller),
+            ])
+        };
+        let projects = [project(custom_first), project(!custom_first)];
+        let callers = [custom_first, !custom_first, custom_first]
+            .into_iter()
+            .zip([&projects[0], &projects[1], &projects[0]]);
+        for (custom, (_dir, db)) in callers {
+            let bound = foo_bindings(db, "OpenOptions::new");
+            let to = custom.then(|| target.to_string());
+            assert_eq!(
+                bound,
+                [("src/caller.rs".to_string(), 3, to)],
+                "custom {custom}, custom first {custom_first}"
+            );
+            let impact = impact_analysis(
+                db,
+                &ImpactRequest {
+                    target: ImpactTarget::Symbol {
+                        name: target.into(),
+                    },
+                    depth: 1,
+                    source_only: false,
+                },
+            )
+            .unwrap();
+            let files: Vec<_> = impact.iter().map(|row| row.file_path.as_str()).collect();
+            let expected: &[&str] = if custom { &["src/caller.rs"] } else { &[] };
+            assert_eq!(
+                files, expected,
+                "custom {custom}, custom first {custom_first}"
+            );
+        }
+    }
+}

@@ -39,7 +39,9 @@ pub use git_hist::{
 };
 pub use overlay::StructuralOverlayFile;
 pub use python_memo::PythonMemoScope;
-pub use semantic::{Compaction, RawSearchRow, SemanticFreshness, embedding_to_bytes};
+pub use semantic::{
+    Compaction, RawSearchRow, SemanticFreshness, embedding_from_bytes, embedding_to_bytes,
+};
 pub use sidecar_verdicts::PathSidecarVerdicts;
 pub use structural::{
     DefinitionSite, FingerprintInput, ImportPairs, PathImport, PythonPackageProbes,

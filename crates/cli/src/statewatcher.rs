@@ -1140,7 +1140,7 @@ fn semantic_reindex_batch_authorized(
     };
     let dim = provided.model.lock().dim();
     let batch_size = config.embed_config.effective_batch_size().ok();
-    let mut emb = crate::shared_model::SharedEmbedder::with_loaded_artifact_digest(
+    let emb = crate::shared_model::SharedEmbedder::with_loaded_artifact_digest(
         provided.model,
         batch_size,
         provided.artifact_digest,
@@ -1163,10 +1163,16 @@ fn semantic_reindex_batch_authorized(
             return Err(WorkOutcome::Failed);
         }
     };
+    let mut emb = crate::commands::index::with_embedding_cache(
+        Box::new(emb),
+        crate::commands::index::user_embedding_cache(),
+        &db,
+        false,
+    );
     semantic_batch_outcome(semantic_index_files(
         &config.project_root,
         &db,
-        &mut emb,
+        emb.as_mut(),
         files,
         &fingerprint,
         false,
@@ -1996,7 +2002,7 @@ fn run_bulk_incremental_authorized(
     {
         let dim = provided.model.lock().dim();
         let batch_size = config.embed_config.effective_batch_size().ok();
-        let mut emb = crate::shared_model::SharedEmbedder::with_loaded_artifact_digest(
+        let emb = crate::shared_model::SharedEmbedder::with_loaded_artifact_digest(
             provided.model,
             batch_size,
             provided.artifact_digest,
@@ -2019,10 +2025,16 @@ fn run_bulk_incremental_authorized(
                     return WorkOutcome::Failed;
                 }
             };
+        let mut emb = crate::commands::index::with_embedding_cache(
+            Box::new(emb),
+            crate::commands::index::user_embedding_cache(),
+            &db,
+            false,
+        );
         match codesage_graph::semantic_incremental_index(
             &config.project_root,
             &db,
-            &mut emb,
+            emb.as_mut(),
             &config.exclude_patterns,
             &fingerprint,
             false,

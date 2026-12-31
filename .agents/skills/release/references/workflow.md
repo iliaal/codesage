@@ -16,33 +16,11 @@ Steps:
 1. Validate that `$ARGUMENTS` looks like `X.Y.Z`. If empty or malformed,
    stop and tell the user the expected form.
 
-2. Prose audit via the `whetstone:ia-writing` skill. These changes
-   ship publicly in the GitHub Release notes and on the repo landing page,
-   so they need the same bar as other outgoing comms:
-   - Extract the `## [Unreleased]` block from `CHANGELOG.md` (everything
-     between that header and the next `## [` header). Run the writing
-     skill against that block.
-   - Check the same block against the CHANGELOG content rules in
-     `AGENTS.md`, not only for AI-writing tells: drop performance-only
-     internals and robustness bullets framed as mechanism, lead each bullet
-     with the observable effect, and consolidate bullets that share one
-     surface. `scripts/check-changelog.py` checks section structure, not content.
-   - Resolve the most recent tag with `git describe --tags --abbrev=0`, then
-     inspect `git diff <tag> -- README.md`, including the working contents
-     that will enter the release. If no tag exists, audit the current README.
-     If the diff is non-empty, run the writing skill against the changed
-     sections (the added/modified lines, with enough surrounding context
-     to judge them).
-   - Apply rewrites already authorized by the user. Otherwise present the
-     concrete suggested changes for approval before applying them. If the
-     user declines, continue; the audit does not require accepting rewrites.
-   - Keep accepted changes to `README.md` and `CHANGELOG.md` uncommitted for
-     the release transaction. Pass `--include-approved-prose` to the script
-     when including these changes. It rejects other tracked changes and
-     prose deletions, type changes, or mode changes. Do not separately commit
-     the prose: a new release requires HEAD to equal origin/master.
-   - Skip this step cleanly if `[Unreleased]` is empty; `scripts/release.sh`
-     will fail the release in that case with a clearer error.
+2. Check the `## [Unreleased]` block of `CHANGELOG.md` and the README changes since
+   the last tag against the CHANGELOG content rules in `AGENTS.md`: drop
+   performance-only internals, lead each bullet with the observable effect, and
+   consolidate bullets that share one surface. Correct what breaks them, leave
+   the edits uncommitted, and pass `--include-approved-prose` to the script.
 
 3. Run `bash scripts/sanity-check.sh --cuda`. This is the canonical recipe
    for changelog/plugin validation, formatting, default and CUDA clippy,
@@ -51,9 +29,12 @@ Steps:
    repair and rerun when that work is authorized, otherwise stop before release.
 
    Then check that every GitHub workflow of the commit to release is green, a
-   macOS job aside. Never rerun a macOS job that failed, was cancelled, or got
-   no machine, neither by hand nor from a script: the maintainer knows it is
-   flaky, and a release does not wait for it.
+   macOS job aside. The macOS tests run weekly, not on push: start them once
+   with `gh workflow run macos.yml --ref master`, read a real test failure
+   before releasing, and go on without them while they queue. Never rerun a
+   macOS job that failed, was cancelled, or got no machine, neither by hand nor
+   from a script: the maintainer knows it is flaky, and a release does not wait
+   for it.
 
 4. If the recipe passes, run `bash scripts/release.sh $ARGUMENTS`, inserting
    `--include-approved-prose` before the version when carrying approved prose.

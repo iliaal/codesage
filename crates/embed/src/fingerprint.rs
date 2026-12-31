@@ -124,9 +124,14 @@ impl SemanticFingerprint {
         dim: usize,
         artifacts: &ModelArtifacts,
     ) -> Result<Self> {
+        let before = artifacts.stat_key();
         let digest = model_artifact_digest(artifacts)?;
         let mut fingerprint = Self::with_artifact_digest(config, dim, &digest);
-        fingerprint.artifact_stat_key = artifacts.stat_key();
+        // A file replaced during the digest must not give the old digest the new
+        // file's key: without a key, the next caller reads the files again.
+        fingerprint.artifact_stat_key = artifacts
+            .stat_key()
+            .filter(|after| before.as_ref() == Some(after));
         Ok(fingerprint)
     }
 
@@ -731,6 +736,46 @@ mod tests {
         assert_eq!(attested, fp);
         assert_eq!(attested.artifact_stat_key(), fp.artifact_stat_key());
         assert_eq!(artifact_read_count(&artifacts.onnx), before + 1);
+    }
+
+    /// A FIFO as the last artifact holds the digest open after the earlier
+    /// files were read; one of them is replaced at that point.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_artifact_replaced_during_the_digest_leaves_no_stat_key() {
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
+
+        let config = EmbeddingConfig::default();
+        for replace in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut artifacts = scratch_artifacts(dir.path());
+            let fifo = dir.path().join("libonnxruntime.so");
+            let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `name` is a NUL-terminated path that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            artifacts.ort_runtime = Some(fifo.clone());
+            let tokenizer = artifacts.tokenizer.clone();
+            let writer = std::thread::spawn(move || {
+                let modified = std::fs::metadata(&fifo).unwrap().modified().unwrap();
+                // Returns once the digest has opened the FIFO.
+                let mut pipe = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+                if replace {
+                    std::fs::write(&tokenizer, b"another tokenizer").unwrap();
+                }
+                pipe.write_all(b"runtime bytes").unwrap();
+                // Keeps the FIFO's own part of the stat key unchanged.
+                pipe.set_modified(modified).unwrap();
+            });
+            let fp = SemanticFingerprint::for_artifacts(&config, 384, &artifacts).unwrap();
+            writer.join().unwrap();
+            let expected = (!replace).then(|| artifacts.stat_key()).flatten();
+            assert_eq!(
+                fp.artifact_stat_key(),
+                expected.as_deref(),
+                "replace={replace}"
+            );
+        }
     }
 
     #[test]

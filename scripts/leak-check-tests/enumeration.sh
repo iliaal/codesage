@@ -255,4 +255,76 @@ for mode in staged all; do
 			expect_scan 2 'failed to read content for' "${args[@]}"
 	)
 done
+# Local patterns live in the common git directory, which a linked worktree
+# does not have as its own.
+(
+	new_repo linked-worktree
+	printf 'LOCAL_ONLY_TOKEN\n' >.git/info/leak-patterns.txt
+	git worktree add -q "$tmp/linked-worktree-wt" 2>/dev/null
+	cd "$tmp/linked-worktree-wt"
+	printf 'LOCAL_ONLY_TOKEN\n' >leaking.txt
+	git add leaking.txt
+	expect_scan 1 'leaking.txt contains a forbidden pattern'
+)
+# A staged file is classified by its own blob: neither the binary blob it
+# replaces nor a -diff attribute exempts its text.
+(
+	new_repo replaced-binary
+	printf '\0\1' >blob
+	git add blob
+	git commit -qm binary
+	printf 'FORBIDDEN_TOKEN\n' >blob
+	git add blob
+	expect_scan 1 'blob contains a forbidden pattern'
+)
+(
+	new_repo no-diff-attribute
+	printf '*.dat -diff\n' >.gitattributes
+	printf 'FORBIDDEN_TOKEN\n' >text.dat
+	git add .gitattributes text.dat
+	expect_scan 1 'text.dat contains a forbidden pattern'
+)
+(
+	new_repo staged-binary
+	printf '\0FORBIDDEN_TOKEN\n' >blob
+	git add blob
+	expect_scan 0 ''
+)
+# --all lists the tree it reads, from any directory: a file that is only staged
+# must not abort the audit of committed content.
+(
+	new_repo all-with-staged-addition
+	printf 'FORBIDDEN_TOKEN\n' >leaking.txt
+	git add leaking.txt
+	git commit -qm leak
+	printf 'clean\n' >added.txt
+	git add added.txt
+	expect_scan 1 'leaking.txt contains a forbidden pattern' --all
+	cd scripts
+	expect_scan 1 'leaking.txt contains a forbidden pattern' --all
+)
+# Reporting one file must not end the scan: neither output larger than a pipe
+# buffer nor a | in a file name.
+(
+	new_repo long-report
+	printf 'FORBIDDEN_TOKEN %s\n' {1..10000} >big.txt
+	printf 'FORBIDDEN_TOKEN\n' >z-later.txt
+	git add big.txt z-later.txt
+	expect_scan 1 'z-later.txt contains a forbidden pattern'
+	if [[ "$scan_output" != *'  big.txt:5:FORBIDDEN_TOKEN 5'* || "$scan_output" == *'  big.txt:6:'* ]]; then
+		printf 'FAIL: expected the first five matches only\n%s\n' "$scan_output" >&2
+		exit 1
+	fi
+)
+(
+	new_repo pipe-in-name
+	printf 'FORBIDDEN_TOKEN\n' >'a|b'
+	printf 'FORBIDDEN_TOKEN\n' >z-later.txt
+	git add 'a|b' z-later.txt
+	expect_scan 1 'z-later.txt contains a forbidden pattern'
+	if [[ "$scan_output" != *'  a|b:1:FORBIDDEN_TOKEN'* ]]; then
+		printf 'FAIL: match of a|b not shown\n%s\n' "$scan_output" >&2
+		exit 1
+	fi
+)
 printf 'PASS: leak-check enumeration, rename, type-change, blob, multi-match, and exit-code fixtures\n'
