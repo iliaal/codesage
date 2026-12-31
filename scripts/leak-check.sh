@@ -199,7 +199,13 @@ while IFS= read -r -d '' file; do
 	fi
 	if [ -n "$matches" ]; then
 		echo "leak-check: $file contains a forbidden pattern:" >&2
-		printf '%s\n' "$matches" | head -5 | sed "s|^|  $file:|" >&2
+		# No pipe: head closing early, or a | in a sed expression, would end
+		# the script here under set -e and leave later files unreported.
+		shown=0
+		while IFS= read -r line && [ "$shown" -lt 5 ]; do
+			printf '  %s:%s\n' "$file" "$line" >&2
+			shown=$((shown + 1))
+		done <<<"$matches"
 		found=1
 	fi
 done <"$files_file"

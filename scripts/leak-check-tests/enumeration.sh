@@ -303,4 +303,28 @@ done
 	cd scripts
 	expect_scan 1 'leaking.txt contains a forbidden pattern' --all
 )
+# Reporting one file must not end the scan: neither output larger than a pipe
+# buffer nor a | in a file name.
+(
+	new_repo long-report
+	printf 'FORBIDDEN_TOKEN %s\n' {1..10000} >big.txt
+	printf 'FORBIDDEN_TOKEN\n' >z-later.txt
+	git add big.txt z-later.txt
+	expect_scan 1 'z-later.txt contains a forbidden pattern'
+	if [[ "$scan_output" != *'  big.txt:5:FORBIDDEN_TOKEN 5'* || "$scan_output" == *'  big.txt:6:'* ]]; then
+		printf 'FAIL: expected the first five matches only\n%s\n' "$scan_output" >&2
+		exit 1
+	fi
+)
+(
+	new_repo pipe-in-name
+	printf 'FORBIDDEN_TOKEN\n' >'a|b'
+	printf 'FORBIDDEN_TOKEN\n' >z-later.txt
+	git add 'a|b' z-later.txt
+	expect_scan 1 'z-later.txt contains a forbidden pattern'
+	if [[ "$scan_output" != *'  a|b:1:FORBIDDEN_TOKEN'* ]]; then
+		printf 'FAIL: match of a|b not shown\n%s\n' "$scan_output" >&2
+		exit 1
+	fi
+)
 printf 'PASS: leak-check enumeration, rename, type-change, blob, multi-match, and exit-code fixtures\n'
