@@ -17,11 +17,44 @@ use codesage_storage::Database;
 use tree_sitter::Node;
 
 use super::RustImportEvidence;
+use super::memo::Memo;
 
 static RESOLUTION_BUDGET: LazyLock<Duration> =
     LazyLock::new(|| codesage_protocol::work::answer_budget(Duration::from_secs(2)));
 const RESOLUTION_READS: usize = 64;
 const RESOLUTION_BYTES: usize = 8 * 1024 * 1024;
+
+/// What [`surface`] and the caller walk read; an equal input gives an equal
+/// surface, whichever request, project or index generation it comes from.
+#[derive(PartialEq)]
+struct SurfaceInput {
+    content_hash: String,
+    caller: bool,
+    project_macros: Arc<HashSet<String>>,
+    symbols: Vec<Symbol>,
+    /// The file's reference rows for a caller walk, else empty.
+    rows: Vec<Reference>,
+}
+
+impl SurfaceInput {
+    /// Memory an entry with this input holds, roughly: a surface is about as
+    /// large as the rows it was made from.
+    fn weight(&self) -> usize {
+        const STRINGS: usize = 128;
+        2 * (self.symbols.len() * (size_of::<Symbol>() + STRINGS)
+            + self.rows.len() * (size_of::<Reference>() + STRINGS))
+    }
+}
+
+/// Memory each of the two memos below may hold, for all projects of a daemon.
+const MEMO_BYTES: usize = 32 * 1024 * 1024;
+
+/// Surfaces of files earlier requests resolved through.
+static SURFACES: Memo<SurfaceInput, Option<Arc<Surface>>> = Memo::new(MEMO_BYTES);
+
+/// Parsed files earlier requests read type evidence from, by content hash;
+/// `None` for a file that does not parse cleanly.
+static TYPE_SOURCES: Memo<String, Option<Arc<TypeSource>>> = Memo::new(MEMO_BYTES);
 
 struct TypeSource {
     tree: tree_sitter::Tree,
@@ -770,29 +803,14 @@ impl ExternalCrates {
                 .map(overlay_source),
             None => self.read_type_evidence(Path::new(file)).ok().flatten(),
         };
-        let source =
-            match source {
-                Some(source)
-                    if db.get_file_hash(file)?.as_deref() == Some(source.content_hash.as_str()) =>
-                {
-                    let parsed = parse_file_tolerant(&source.bytes, Language::Rust)?;
-                    (!parsed.degraded).then(|| {
-                        let line_offsets =
-                            std::iter::once(0)
-                                .chain(source.bytes.iter().enumerate().filter_map(
-                                    |(index, byte)| (*byte == b'\n').then_some(index + 1),
-                                ))
-                                .collect();
-                        Arc::new(TypeSource {
-                            tree: parsed.tree,
-                            bytes: source.bytes,
-                            line_offsets,
-                            macro_shadows: OnceLock::new(),
-                        })
-                    })
-                }
-                _ => None,
-            };
+        let source = match source {
+            Some(source)
+                if db.get_file_hash(file)?.as_deref() == Some(source.content_hash.as_str()) =>
+            {
+                parsed_type_source(source)?
+            }
+            _ => None,
+        };
         self.type_sources.insert(file.to_string(), source.clone());
         Ok(source)
     }
@@ -1552,77 +1570,31 @@ impl ExternalCrates {
         }
         let source = self.indexed_source(db, file)?;
         let project_macros = self.caller_std_macros(db, file)?;
-        let surface = if let Some(source) = source {
-            let parsed = parse_file_tolerant(&source.bytes, Language::Rust)?;
-            (!parsed.degraded)
-                .then(|| {
-                    let mut result = surface(
-                        parsed.tree.root_node(),
-                        &source.bytes,
-                        db.symbols_for_file(file),
-                        caller,
-                        &project_macros,
-                    )?;
-                    result.module_items = module_item_positions(parsed.tree.root_node());
-                    if caller {
-                        let rows = db.references_in_file_range(file, 1, u32::MAX)?;
-                        for row in &rows {
-                            codesage_protocol::work::checkpoint()?;
-                            let position = tree_sitter::Point {
-                                row: row.line.saturating_sub(1) as usize,
-                                column: row.col as usize,
-                            };
-                            if row.kind == codesage_protocol::ReferenceKind::Import
-                                && !result
-                                    .uncertain_ranges
-                                    .iter()
-                                    .any(|(start, end, _)| *start <= position && position < *end)
-                            {
-                                if let Some(binding) = module_import_binding(
-                                    parsed.tree.root_node(),
-                                    &source.bytes,
-                                    row,
-                                    &result.module_items,
-                                ) {
-                                    result.import_bindings.insert((row.line, row.col), binding);
-                                }
-                                if import_namespace_proven(
-                                    parsed.tree.root_node(),
-                                    &source.bytes,
-                                    row,
-                                )? {
-                                    result.proven_import_sites.insert((row.line, row.col));
-                                }
-                            }
-                        }
-                        // Only a caller walk records uncertain ranges; this pass
-                        // reads the rows fetched above instead of querying again.
-                        if !result.uncertain_ranges.is_empty() {
-                            for reference in rows {
-                                let position = tree_sitter::Point {
-                                    row: reference.line.saturating_sub(1) as usize,
-                                    column: reference.col as usize,
-                                };
-                                // An invocation's macro path resolves before its own expansion,
-                                // but a rewriting attribute can still replace it.
-                                let invoked =
-                                    reference.kind == codesage_protocol::ReferenceKind::MacroCall;
-                                if result.uncertain_ranges.iter().any(|(start, end, scope)| {
-                                    *start <= position && position < *end && !(invoked && *scope)
-                                }) {
-                                    result.uncertain_names.insert(reference.to_name);
-                                }
-                            }
-                            result.uncertain_ranges.clear();
-                        }
+        let surface = match source {
+            Some(source) => {
+                let input = SurfaceInput {
+                    content_hash: source.content_hash,
+                    caller,
+                    project_macros,
+                    symbols: db.symbols_for_file(file)?,
+                    rows: if caller {
+                        db.references_in_file_range(file, 1, u32::MAX)?
+                    } else {
+                        Vec::new()
+                    },
+                };
+                match SURFACES.get(&input) {
+                    Some(known) => known,
+                    None => {
+                        let surface = file_surface(&source.bytes, &input)?.map(Arc::new);
+                        let weight = input.weight();
+                        SURFACES.insert(input, weight, surface.clone());
+                        surface
                     }
-                    Ok::<_, anyhow::Error>(result)
-                })
-                .transpose()?
-        } else {
-            None
+                }
+            }
+            None => None,
         };
-        let surface = surface.map(Arc::new);
         self.sources.insert(key, surface.clone());
         Ok(surface)
     }
@@ -1834,6 +1806,34 @@ fn last_segment(path: &str) -> &str {
 
 fn ancestors(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     std::iter::successors(Some(node), Node::parent)
+}
+
+fn parsed_type_source(source: IndexableSource) -> Result<Option<Arc<TypeSource>>> {
+    if let Some(known) = TYPE_SOURCES.get(&source.content_hash) {
+        return Ok(known);
+    }
+    let parsed = parse_file_tolerant(&source.bytes, Language::Rust)?;
+    // A tree-sitter node takes a few dozen bytes.
+    let weight = source.bytes.len() + 48 * parsed.tree.root_node().descendant_count();
+    let result = (!parsed.degraded).then(|| {
+        let line_offsets = std::iter::once(0)
+            .chain(
+                source
+                    .bytes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, byte)| (*byte == b'\n').then_some(index + 1)),
+            )
+            .collect();
+        Arc::new(TypeSource {
+            tree: parsed.tree,
+            bytes: source.bytes,
+            line_offsets,
+            macro_shadows: OnceLock::new(),
+        })
+    });
+    TYPE_SOURCES.insert(source.content_hash, weight, result.clone());
+    Ok(result)
 }
 
 fn source_at(source: &TypeSource, line: u32, column: u32) -> Option<Node<'_>> {
@@ -2430,14 +2430,74 @@ fn module_directory(file: &str) -> String {
     }
 }
 
+/// What `bytes` declares and imports; `None` when it does not parse cleanly.
+fn file_surface(bytes: &[u8], input: &SurfaceInput) -> Result<Option<Surface>> {
+    let parsed = parse_file_tolerant(bytes, Language::Rust)?;
+    if parsed.degraded {
+        return Ok(None);
+    }
+    let mut result = surface(
+        parsed.tree.root_node(),
+        bytes,
+        &input.symbols,
+        input.caller,
+        &input.project_macros,
+    )?;
+    result.module_items = module_item_positions(parsed.tree.root_node());
+    if input.caller {
+        let rows = &input.rows;
+        for row in rows {
+            codesage_protocol::work::checkpoint()?;
+            let position = tree_sitter::Point {
+                row: row.line.saturating_sub(1) as usize,
+                column: row.col as usize,
+            };
+            if row.kind == codesage_protocol::ReferenceKind::Import
+                && !result
+                    .uncertain_ranges
+                    .iter()
+                    .any(|(start, end, _)| *start <= position && position < *end)
+            {
+                if let Some(binding) =
+                    module_import_binding(parsed.tree.root_node(), bytes, row, &result.module_items)
+                {
+                    result.import_bindings.insert((row.line, row.col), binding);
+                }
+                if import_namespace_proven(parsed.tree.root_node(), bytes, row)? {
+                    result.proven_import_sites.insert((row.line, row.col));
+                }
+            }
+        }
+        // Only a caller walk records uncertain ranges; this pass
+        // reads the same rows.
+        if !result.uncertain_ranges.is_empty() {
+            for reference in rows {
+                let position = tree_sitter::Point {
+                    row: reference.line.saturating_sub(1) as usize,
+                    column: reference.col as usize,
+                };
+                // An invocation's macro path resolves before its own expansion,
+                // but a rewriting attribute can still replace it.
+                let invoked = reference.kind == codesage_protocol::ReferenceKind::MacroCall;
+                if result.uncertain_ranges.iter().any(|(start, end, scope)| {
+                    *start <= position && position < *end && !(invoked && *scope)
+                }) {
+                    result.uncertain_names.insert(reference.to_name.clone());
+                }
+            }
+            result.uncertain_ranges.clear();
+        }
+    }
+    Ok(Some(result))
+}
+
 fn surface(
     node: Node<'_>,
     bytes: &[u8],
-    symbols: Result<Vec<Symbol>>,
+    symbols: &[Symbol],
     caller: bool,
     project_macros: &HashSet<String>,
 ) -> Result<Surface> {
-    let symbols = symbols?;
     let mut surface = Surface::default();
     let mut attributed = false;
     let mut exported = false;
@@ -3058,6 +3118,72 @@ fn contains_use_wildcard(argument: Node<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_request_reuses_a_surface_only_for_the_same_file_and_rows() {
+        let index = |dir: &Path, name: &str, content: &str| {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::create_dir_all(dir.join(".codesage")).unwrap();
+            std::fs::write(dir.join(name), content).unwrap();
+            let db = Database::open(&dir.join(".codesage/index.db")).unwrap();
+            crate::incremental_index(dir, &db, &[], false).unwrap();
+            db
+        };
+        // One `ExternalCrates` per call, as each request has its own.
+        let request = |db: &Database, file: &str, caller: bool| {
+            ExternalCrates::new(db, &HashMap::new())
+                .source(db, file, caller)
+                .unwrap()
+        };
+        let old = "pub use other::thing;\npub fn reused_surface_old() {}\n";
+        let dir = tempfile::tempdir().unwrap();
+        let db = index(dir.path(), "src/a.rs", old);
+        let first = request(&db, "src/a.rs", true).unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &request(&db, "src/a.rs", true).unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &request(&db, "src/a.rs", false).unwrap()
+        ));
+
+        // The working file no longer matches the index: no evidence, as before.
+        std::fs::write(dir.path().join("src/a.rs"), "pub fn changed() {}\n").unwrap();
+        assert!(request(&db, "src/a.rs", true).is_none());
+
+        let new = old.replace("_old", "_new");
+        let db = index(dir.path(), "src/a.rs", &new);
+        let second = request(&db, "src/a.rs", true).unwrap();
+        assert!(second.definitions.contains_key("reused_surface_new"));
+        assert!(!second.definitions.contains_key("reused_surface_old"));
+
+        // Equal content at another path has definitions of its own.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let db = index(elsewhere.path(), "src/b.rs", old);
+        let other = request(&db, "src/b.rs", true).unwrap();
+        assert_eq!(
+            other.definitions["reused_surface_old"][0].file_path,
+            "src/b.rs"
+        );
+        assert_eq!(
+            first.definitions["reused_surface_old"][0].file_path,
+            "src/a.rs"
+        );
+    }
+
+    #[test]
+    fn a_later_request_reuses_a_parsed_file() {
+        let source = || overlay_source("pub fn parsed_once_only() {}\n".to_string());
+        let first = parsed_type_source(source()).unwrap().unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &parsed_type_source(source()).unwrap().unwrap()
+        ));
+        let broken = || overlay_source("pub fn parsed_once_only( {{{\n".to_string());
+        assert!(parsed_type_source(broken()).unwrap().is_none());
+        assert!(parsed_type_source(broken()).unwrap().is_none());
+    }
 
     /// The caller walk resolves the `pattern` field id once; it must find
     /// the child `child_by_field_name("pattern")` finds, on every node of

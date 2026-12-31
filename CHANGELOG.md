@@ -4,6 +4,7 @@
 
 - `codesage index`: chunking a 10 MiB file that is one long line fell from 1.94 s to 41 ms, with unchanged chunks. The time grew with the square of the file size.
 - `codesage index` and the watcher keep embedding vectors in one cache per user and reuse them after a branch switch, in a new worktree or clone, and for a moved Rust or C/C++ file. Switching ripgrep back over 16 commits fell from 79.8 to 1.9 s on CPU (median of 10). `CODESAGE_EMBEDDING_CACHE_MB` sets its size (default 1024, 0 is off); `--full` does not read it.
+- The daemon keeps what it parsed of Rust source files between requests, up to 64 MB. On the CodeSage repository, the median of repeated `impact_analysis` for one function fell from 1.44 to 0.46 s (10 interleaved runs on a 4-thread laptop).
 
 ### Fixed
 

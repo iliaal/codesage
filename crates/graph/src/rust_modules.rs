@@ -8,6 +8,7 @@ use codesage_storage::Database;
 use crate::bundle::rust_crate_layout;
 
 mod external;
+mod memo;
 mod paths;
 
 #[cfg(test)]
