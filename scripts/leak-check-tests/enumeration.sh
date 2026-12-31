@@ -255,4 +255,15 @@ for mode in staged all; do
 			expect_scan 2 'failed to read content for' "${args[@]}"
 	)
 done
+# Local patterns live in the common git directory, which a linked worktree
+# does not have as its own.
+(
+	new_repo linked-worktree
+	printf 'LOCAL_ONLY_TOKEN\n' >.git/info/leak-patterns.txt
+	git worktree add -q "$tmp/linked-worktree-wt" 2>/dev/null
+	cd "$tmp/linked-worktree-wt"
+	printf 'LOCAL_ONLY_TOKEN\n' >leaking.txt
+	git add leaking.txt
+	expect_scan 1 'leaking.txt contains a forbidden pattern'
+)
 printf 'PASS: leak-check enumeration, rename, type-change, blob, multi-match, and exit-code fixtures\n'

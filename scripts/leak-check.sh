@@ -51,14 +51,11 @@ repo_root="$(git rev-parse --show-toplevel)" || {
 	echo "leak-check: not inside a git work tree" >&2
 	exit 2
 }
-git_dir="$(git rev-parse --git-dir)" || {
+# info/ is shared by all worktrees, so it lives in the common git directory.
+if ! { git_dir="$(git rev-parse --git-common-dir)" && git_dir="$(cd -- "$git_dir" && pwd -P)"; }; then
 	echo "leak-check: cannot locate the git directory" >&2
 	exit 2
-}
-case "$git_dir" in
-/*) ;;
-*) git_dir="$repo_root/$git_dir" ;;
-esac
+fi
 
 shared_patterns="$repo_root/scripts/leak-patterns.txt"
 local_patterns="$git_dir/info/leak-patterns.txt"
