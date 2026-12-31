@@ -43,8 +43,6 @@ pub fn chunk_text(content: &str, config: &ChunkConfig) -> Vec<Chunk> {
 
     let mut merged = merge_small_chunks(raw, content, config.min_chunk_size, chunk_size);
 
-    apply_overlap(&mut merged, content, config.overlap, chunk_size);
-
     // Avoid O(file × chunks) rescans. Overlap makes boundaries non-monotonic,
     // so a running newline cursor cannot replace these binary searches.
     let newline_offsets: Vec<usize> = content
@@ -52,6 +50,15 @@ pub fn chunk_text(content: &str, config: &ChunkConfig) -> Vec<Chunk> {
         .enumerate()
         .filter_map(|(i, b)| (b == b'\n').then_some(i))
         .collect();
+
+    apply_overlap(
+        &mut merged,
+        content,
+        &newline_offsets,
+        config.overlap,
+        chunk_size,
+    );
+
     let line_at = |pos: usize| 1 + newline_offsets.partition_point(|&nl| nl < pos) as u32;
 
     merged
@@ -243,7 +250,13 @@ fn merge_small_chunks(
     merged
 }
 
-fn apply_overlap(segments: &mut [Segment], text: &str, overlap: usize, chunk_size: usize) {
+fn apply_overlap(
+    segments: &mut [Segment],
+    text: &str,
+    newline_offsets: &[usize],
+    overlap: usize,
+    chunk_size: usize,
+) {
     if segments.len() < 2 || overlap == 0 {
         return;
     }
@@ -251,7 +264,7 @@ fn apply_overlap(segments: &mut [Segment], text: &str, overlap: usize, chunk_siz
     for i in 1..segments.len() {
         let prev_end = segments[i - 1].end;
         let target_start = retreat_by_chars(text, prev_end, overlap);
-        let new_start = find_line_boundary_after(text, target_start);
+        let new_start = find_line_boundary_after(text, newline_offsets, target_start);
         // The overlap must not push the chunk over budget: the earliest
         // start that still fits `chunk_size` characters in `[start, end]`.
         let min_start = retreat_by_chars(text, segments[i].end, chunk_size);
@@ -287,17 +300,17 @@ fn retreat_by_chars(text: &str, pos: usize, n: usize) -> usize {
     p
 }
 
-fn find_line_boundary_after(text: &str, pos: usize) -> usize {
+/// `newline_offsets` holds every `\n` of `text`: a forward scan from `pos`
+/// reads the rest of a long line once per segment.
+fn find_line_boundary_after(text: &str, newline_offsets: &[usize], pos: usize) -> usize {
     if pos == 0 {
         return 0;
     }
     let pos = snap_to_char_boundary(text, pos);
-    match text[pos..].find('\n') {
-        Some(offset) => {
-            let nl = pos + offset + 1;
-            if nl < text.len() { nl } else { pos }
-        }
-        None => pos,
+    let next = newline_offsets.partition_point(|&nl| nl < pos);
+    match newline_offsets.get(next) {
+        Some(&nl) if nl + 1 < text.len() => nl + 1,
+        _ => pos,
     }
 }
 
@@ -421,6 +434,22 @@ mod tests {
                 config.chunk_size
             );
         }
+    }
+
+    #[test]
+    fn overlap_on_one_long_line_does_not_rescan_the_file() {
+        let text = "a".repeat(4 << 20);
+        let config = ChunkConfig {
+            chunk_size: 8,
+            min_chunk_size: 0,
+            overlap: 2,
+        };
+        let started = std::time::Instant::now();
+        let chunks = chunk_text(&text, &config);
+        assert!(chunks.len() > 500_000);
+        // A newline scan to the end of the file per segment reads 1 TB here.
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 20, "chunking took {elapsed:?}");
     }
 
     #[test]

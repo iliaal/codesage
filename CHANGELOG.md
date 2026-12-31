@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Changed
+
+- `codesage index`: chunking a 10 MiB file that is one long line fell from 1.94 s to 41 ms, with unchanged chunks. The time grew with the square of the file size.
+
 ### Fixed
 
 - `scripts/leak-check.sh` reads `.git/info/leak-patterns.txt` in a linked worktree too, and scans a staged text file that replaces a binary one or is marked `-diff` or `binary`; `--all` no longer aborts when a new file is staged or when run from a subdirectory; a file with many matches or a `|` in its name no longer stops the report before the remaining files.
