@@ -266,4 +266,28 @@ done
 	git add leaking.txt
 	expect_scan 1 'leaking.txt contains a forbidden pattern'
 )
+# A staged file is classified by its own blob: neither the binary blob it
+# replaces nor a -diff attribute exempts its text.
+(
+	new_repo replaced-binary
+	printf '\0\1' >blob
+	git add blob
+	git commit -qm binary
+	printf 'FORBIDDEN_TOKEN\n' >blob
+	git add blob
+	expect_scan 1 'blob contains a forbidden pattern'
+)
+(
+	new_repo no-diff-attribute
+	printf '*.dat -diff\n' >.gitattributes
+	printf 'FORBIDDEN_TOKEN\n' >text.dat
+	git add .gitattributes text.dat
+	expect_scan 1 'text.dat contains a forbidden pattern'
+)
+(
+	new_repo staged-binary
+	printf '\0FORBIDDEN_TOKEN\n' >blob
+	git add blob
+	expect_scan 0 ''
+)
 printf 'PASS: leak-check enumeration, rename, type-change, blob, multi-match, and exit-code fixtures\n'

@@ -142,20 +142,10 @@ read_content() {
 	fi
 }
 
-# Detect binary additions in staged mode via numstat. In other modes, let GNU
-# grep classify the already-materialized blob as text or binary.
+# Classify the materialized blob itself. git's numstat also reports binary for
+# the replaced blob and for the -diff attribute.
 is_binary() {
-	local file="$1"
-	if [ "$mode" = "staged" ]; then
-		local added
-		added="$(git diff --cached --numstat -- "$file" | awk 'NR==1{print $1}')"
-		[ "$added" = "-" ]
-	else
-		if grep -Iq . "$content_file"; then
-			return 1
-		fi
-		return 0
-	fi
+	! grep -Iq . "$content_file"
 }
 
 scan_dir="$(mktemp -d)"
@@ -195,7 +185,7 @@ while IFS= read -r -d '' file; do
 		exit 2
 	fi
 
-	if is_binary "$file"; then
+	if is_binary; then
 		continue
 	fi
 
