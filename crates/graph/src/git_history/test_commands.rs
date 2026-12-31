@@ -163,8 +163,13 @@ pub(super) fn derive(db: &Database, ctx: &CommandContext<'_>) -> Result<Derived>
     // convention sweep follows. Newly recognized indexed-only Rust modules
     // may require extra cfg flags, so they cannot displace an established
     // first command. An identical string keeps the most specific source.
-    for group in [inline.established, feature, convention, inline.supplemental] {
-        for cmd in finish_group(group) {
+    for group in [
+        inline.established,
+        finish_group(feature),
+        finish_group(convention),
+        finish_group(inline.supplemental),
+    ] {
+        for cmd in group {
             match merged.iter_mut().find(|m| m.command == cmd.command) {
                 Some(existing) => {
                     if source_rank(&cmd.source) > source_rank(&existing.source) {
@@ -660,12 +665,39 @@ fn rust_inline_module_path(module: &Symbol, symbols: &[Symbol]) -> String {
         .join("::")
 }
 
+struct RustInlineModule {
+    name: String,
+    count: usize,
+    established: bool,
+    collapsed: bool,
+    old_names: Vec<String>,
+}
+
 /// Outermost test modules of one Rust file with their test counts. Nested
 /// test modules count toward the enclosing one so nothing is reported twice.
-/// The last tuple field says whether the command is supplemental: there
-/// was no legacy-recognized module in the accepted scope.
-fn rust_inline_modules(symbols: &[Symbol], source: Option<&str>) -> Vec<(String, usize, bool)> {
+/// Retain the legacy names only to detect an ambiguous first suggestion: a
+/// collapsed enclosing module may need additional cfg flags, whereas another
+/// established filter would have led before qualification. The normal order
+/// uses the current, runnable qualified command text.
+fn rust_inline_modules(symbols: &[Symbol], source: Option<&str>) -> Vec<RustInlineModule> {
     let lines: Option<Vec<&str>> = source.map(|s| s.lines().collect());
+    // Reproduce the pre-indexed ordering before qualifying or collapsing
+    // modules. The old containment check was line-only and did not suppress
+    // modules on the same line.
+    let mut legacy: Vec<&Symbol> = symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Module && legacy_rust_test_module(s, lines.as_deref()))
+        .collect();
+    legacy.sort_by_key(|m| (m.line_start, std::cmp::Reverse(m.line_end)));
+    let mut legacy_accepted: Vec<&Symbol> = Vec::new();
+    for module in legacy {
+        if !legacy_accepted
+            .iter()
+            .any(|outer| module.line_start > outer.line_start && module.line_end <= outer.line_end)
+        {
+            legacy_accepted.push(module);
+        }
+    }
     let mut modules: Vec<&Symbol> = symbols
         .iter()
         .filter(|s| s.kind == SymbolKind::Module)
@@ -699,17 +731,25 @@ fn rust_inline_modules(symbols: &[Symbol], source: Option<&str>) -> Vec<(String,
                     .filter(|s| s.name.starts_with("test"))
                     .count(),
             };
-            let established = legacy_rust_test_module(module, lines.as_deref())
+            let old_names = legacy_accepted
+                .iter()
+                .filter(|old| std::ptr::eq(**old, module) || within(old, module))
+                .map(|old| old.name.clone())
+                .collect();
+            let recognized = legacy_rust_test_module(module, lines.as_deref());
+            let established = recognized
                 || symbols.iter().any(|s| {
                     s.kind == SymbolKind::Module
                         && within(s, module)
                         && legacy_rust_test_module(s, lines.as_deref())
                 });
-            (
-                rust_inline_module_path(module, symbols),
+            RustInlineModule {
+                name: rust_inline_module_path(module, symbols),
                 count,
-                !established,
-            )
+                established,
+                collapsed: established && !recognized,
+                old_names,
+            }
         })
         .collect()
 }
@@ -728,6 +768,51 @@ fn python_test_count(symbols: &[Symbol]) -> usize {
         .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
         .filter(|s| s.name.starts_with("test_"))
         .count()
+}
+
+struct EstablishedInlineCommand {
+    command: TestCommand,
+    legacy_key: String,
+    package: Option<String>,
+    collapsed: bool,
+}
+
+/// Preserve today's qualified order. If it puts a newly recognized outer
+/// scope first and its old inner filter would instead have followed another
+/// established filter from the same named package, we cannot know which cfg
+/// flags Cargo will enable. A single package-wide first command covers both
+/// possible winners, without demoting a runnable base-first test or guessing
+/// flags. Do not stop on an earlier failing target. Keep all existing narrow
+/// filters in their original order.
+fn finish_inline_commands(mut commands: Vec<EstablishedInlineCommand>) -> Vec<TestCommand> {
+    commands.sort_by(|a, b| a.command.command.cmp(&b.command.command));
+    let fallback = commands.first().and_then(|first| {
+        let package = first.package.as_ref()?;
+        if !first.collapsed
+            || !commands.iter().any(|other| {
+                other.package.as_ref() == Some(package) && other.legacy_key < first.legacy_key
+            })
+        {
+            return None;
+        }
+        let mut covers: Vec<_> = commands
+            .iter()
+            .filter(|other| other.package.as_ref() == Some(package))
+            .flat_map(|other| other.command.covers.iter().cloned())
+            .collect();
+        covers.sort();
+        covers.dedup();
+        Some(command(
+            format!("cargo test -p {} --no-fail-fast", shell_quote(package)),
+            covers,
+            "cargo",
+            SOURCE_INLINE,
+        ))
+    });
+    fallback
+        .into_iter()
+        .chain(commands.into_iter().map(|entry| entry.command))
+        .collect()
 }
 
 struct InlineCommands {
@@ -770,7 +855,14 @@ fn inline_commands(
                     notes.push(dropped_token_note("cargo binary target", target));
                     continue;
                 }
-                for (name, count, additional) in rust_inline_modules(&symbols, source.as_deref()) {
+                for RustInlineModule {
+                    name,
+                    count,
+                    established,
+                    collapsed,
+                    old_names,
+                } in rust_inline_modules(&symbols, source.as_deref())
+                {
                     let module = if module_path.is_empty() {
                         name
                     } else {
@@ -793,17 +885,35 @@ fn inline_commands(
                             shell_quote(&format!("{module}::"))
                         )
                     };
-                    let group = if additional {
-                        &mut additional_commands
+                    let cmd = command(invocation, vec![module.clone()], "cargo", SOURCE_INLINE);
+                    let key = old_names
+                        .into_iter()
+                        .map(|old_name| {
+                            if directory_binary.is_some() {
+                                return cmd.command.clone();
+                            }
+                            let old_filter = if module_path.is_empty() {
+                                old_name
+                            } else {
+                                format!("{module_path}::{old_name}")
+                            };
+                            format!(
+                                "cargo test{} {}",
+                                krate.package_flag(),
+                                shell_quote(&format!("{old_filter}::"))
+                            )
+                        })
+                        .min();
+                    if established {
+                        commands.push(EstablishedInlineCommand {
+                            legacy_key: key.unwrap_or_else(|| cmd.command.clone()),
+                            package: krate.name.clone(),
+                            collapsed: collapsed && directory_binary.is_none(),
+                            command: cmd,
+                        });
                     } else {
-                        &mut commands
-                    };
-                    group.push(command(
-                        invocation,
-                        vec![module.clone()],
-                        "cargo",
-                        SOURCE_INLINE,
-                    ));
+                        additional_commands.push(cmd);
+                    }
                     modules.push(InlineTestModule {
                         file: path.clone(),
                         module,
@@ -829,15 +939,21 @@ fn inline_commands(
     }
     if !python_files.is_empty() {
         python_files.sort();
-        commands.push(command(
+        let cmd = command(
             format!("pytest {}", path_args(&python_files)),
             python_files,
             "pytest",
             SOURCE_INLINE,
-        ));
+        );
+        commands.push(EstablishedInlineCommand {
+            legacy_key: cmd.command.clone(),
+            package: None,
+            collapsed: false,
+            command: cmd,
+        });
     }
     Ok(InlineCommands {
-        established: commands,
+        established: finish_inline_commands(commands),
         supplemental: additional_commands,
         modules,
     })

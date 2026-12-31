@@ -4,6 +4,7 @@
 //! agent would.
 
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 use codesage_graph::{
@@ -576,6 +577,353 @@ fn indexed_outer_module_inherits_the_priority_of_its_legacy_nested_tests() {
     );
     assert_eq!(r.inline_test_modules.len(), 1);
     assert_eq!(r.inline_test_modules[0].module, "suite");
+}
+
+struct RustOrderCase {
+    label: &'static str,
+    source: String,
+    default_extra: bool,
+    expected: Vec<&'static str>,
+}
+
+fn rust_order_cases() -> Vec<RustOrderCase> {
+    fn gated(outer: &str, inner: &str) -> String {
+        format!(
+            r#"#[cfg(all(test, feature = "extra"))]
+mod {outer} {{
+    mod {inner} {{
+        #[test]
+        fn gated_one() {{}}
+        #[test]
+        fn gated_two() {{}}
+        #[test]
+        fn gated_three() {{}}
+    }}
+}}
+
+"#
+        )
+    }
+    fn normal(name: &str, count: usize) -> String {
+        let tests = (0..count)
+            .map(|n| format!("    #[test]\n    fn test_{n}() {{}}\n"))
+            .collect::<String>();
+        format!("#[cfg(test)]\nmod {name} {{\n{tests}}}\n\n")
+    }
+    let alpha = gated("alpha", "tests") + &normal("core_tests", 1);
+    let zulu = gated("zulu", "tests") + &normal("wire_tests", 1);
+    let qualified = r#"mod aaa {
+    #[cfg(test)]
+    mod zz_tests {
+        #[test]
+        fn qualified_one() {}
+        #[test]
+        fn qualified_two() {}
+    }
+}
+"#;
+    vec![
+        RustOrderCase {
+            label: "alpha-default-off",
+            source: alpha.clone(),
+            default_extra: false,
+            expected: vec!["", "alpha::", "core_tests::"],
+        },
+        RustOrderCase {
+            label: "alpha-default-on",
+            source: alpha.clone(),
+            default_extra: true,
+            expected: vec!["", "alpha::", "core_tests::"],
+        },
+        RustOrderCase {
+            label: "alpha-multiple-peers",
+            source: alpha.clone() + &normal("middle_tests", 2) + &normal("zebra_tests", 4),
+            default_extra: false,
+            expected: vec![
+                "",
+                "alpha::",
+                "core_tests::",
+                "middle_tests::",
+                "zebra_tests::",
+            ],
+        },
+        RustOrderCase {
+            label: "zulu-default-off",
+            source: zulu.clone(),
+            default_extra: false,
+            expected: vec!["wire_tests::", "zulu::"],
+        },
+        RustOrderCase {
+            label: "zulu-default-on",
+            source: zulu,
+            default_extra: true,
+            expected: vec!["wire_tests::", "zulu::"],
+        },
+        RustOrderCase {
+            label: "qualified-leading",
+            source: alpha.clone() + qualified,
+            default_extra: false,
+            expected: vec!["aaa::zz_tests::", "alpha::", "core_tests::"],
+        },
+        RustOrderCase {
+            label: "qualified-only-and-conventional",
+            source: String::from(qualified) + &normal("core_tests", 1),
+            default_extra: false,
+            expected: vec!["aaa::zz_tests::", "core_tests::"],
+        },
+        RustOrderCase {
+            label: "collapsed-alone",
+            source: gated("alpha", "tests"),
+            default_extra: true,
+            expected: vec!["alpha::"],
+        },
+        RustOrderCase {
+            label: "legacy-order-also-first",
+            source: gated("alpha", "a_tests") + &normal("wire_tests", 1),
+            default_extra: true,
+            expected: vec!["alpha::", "wire_tests::"],
+        },
+        RustOrderCase {
+            label: "inner-cfg-collapsed",
+            source: String::from(
+                "mod suite { #![cfg(test)] mod tests { #[test] fn inner() {} } }\n",
+            ) + &normal("wire_tests", 1),
+            default_extra: false,
+            expected: vec!["suite::", "wire_tests::"],
+        },
+        RustOrderCase {
+            label: "ordinary-lexical",
+            source: normal("wire_tests", 1) + &normal("core_tests", 3),
+            default_extra: false,
+            expected: vec!["core_tests::", "wire_tests::"],
+        },
+    ]
+}
+
+fn write_rust_order_case(root: &Path, case: &RustOrderCase) {
+    let default = if case.default_extra {
+        "[\"extra\"]"
+    } else {
+        "[]"
+    };
+    write(
+        root,
+        "Cargo.toml",
+        &format!(
+            "[package]\nname = \"ordering\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nextra = []\ndefault = {default}\n"
+        ),
+    );
+    write(root, "src/lib.rs", &case.source);
+}
+
+#[test]
+fn qualified_order_and_ambiguous_collapsed_first_filter() {
+    for case in rust_order_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_rust_order_case(root, &case);
+        let db = indexed(root);
+        let r = recs(root, &db, &["src/lib.rs"]);
+        let expected: Vec<String> = case
+            .expected
+            .iter()
+            .map(|filter| {
+                if filter.is_empty() {
+                    "cargo test -p ordering --no-fail-fast".into()
+                } else {
+                    format!("cargo test -p ordering {filter}")
+                }
+            })
+            .collect();
+        assert_eq!(commands(&r), expected, "{}", case.label);
+        if case.expected[0].is_empty() {
+            let fallback = find(&r, "cargo test -p ordering --no-fail-fast");
+            let covered: Vec<String> = case.expected[1..]
+                .iter()
+                .map(|filter| filter.trim_end_matches("::").to_string())
+                .collect();
+            assert_eq!(fallback.covers, covered, "{}", case.label);
+        }
+        let card = describe(
+            root,
+            &db,
+            "file:src/lib.rs",
+            &DescribeOptions {
+                sections: Some(vec!["tests".into()]),
+                ..DescribeOptions::default()
+            },
+        )
+        .unwrap()
+        .card
+        .unwrap();
+        assert_eq!(
+            card.sections["tests"].data["command"], expected[0],
+            "{}",
+            case.label
+        );
+        let rehearsal = build_review_rehearsal(root, &db, &["src/lib.rs".into()]).unwrap();
+        assert!(
+            rehearsal
+                .summary_notes
+                .iter()
+                .any(|n| n.starts_with(&format!("Test commands: {}", expected.join("; ")))),
+            "{}: {:?}",
+            case.label,
+            rehearsal.summary_notes
+        );
+    }
+}
+
+#[test]
+fn ambiguous_fallback_runs_changed_binary_after_unrelated_library_failure() {
+    let case = rust_order_cases()
+        .into_iter()
+        .find(|case| case.label == "alpha-default-on")
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_rust_order_case(root, &case);
+    write(
+        root,
+        "src/main.rs",
+        &format!("fn main() {{}}\n{}", case.source),
+    );
+    write(
+        root,
+        "src/lib.rs",
+        "#[test] fn unrelated_failure() { panic!(\"intentional failure\"); }\n",
+    );
+    let db = indexed(root);
+    let r = recs(root, &db, &["src/main.rs"]);
+    let focused = find(&r, "cargo test -p ordering alpha::");
+    let first = &r.commands[0];
+    let run = |command: &str| {
+        Command::new("sh")
+            .args(["-c", command])
+            .current_dir(root)
+            .env("CARGO_TARGET_DIR", root.join("target"))
+            .env("CARGO_TERM_COLOR", "never")
+            .output()
+            .unwrap()
+    };
+    let focused_output = run(&focused.command);
+    let first_output = run(&first.command);
+    assert!(focused_output.status.success(), "{focused_output:?}");
+    assert!(!first_output.status.success(), "{first_output:?}");
+    let focused_stdout = String::from_utf8_lossy(&focused_output.stdout);
+    let first_stdout = String::from_utf8_lossy(&first_output.stdout);
+    assert!(
+        first_stdout.contains("test unrelated_failure ... FAILED"),
+        "{first_output:?}"
+    );
+    for name in ["gated_one", "gated_two", "gated_three"] {
+        let marker = format!("test alpha::tests::{name} ... ok");
+        assert!(focused_stdout.contains(&marker), "{focused_output:?}");
+        assert!(first_stdout.contains(&marker), "{first_output:?}");
+    }
+    assert_eq!(first.command, "cargo test -p ordering --no-fail-fast");
+}
+
+#[test]
+fn gated_nested_tests_do_not_displace_wire_tests() {
+    let case = rust_order_cases()
+        .into_iter()
+        .find(|case| case.label == "zulu-default-off")
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_rust_order_case(root, &case);
+    let db = indexed(root);
+    assert_eq!(
+        commands(&recs(root, &db, &["src/lib.rs"])),
+        [
+            "cargo test -p ordering wire_tests::",
+            "cargo test -p ordering zulu::"
+        ]
+    );
+}
+
+fn write_rust_order_workspace(root: &Path, with_peer: bool) {
+    write(
+        root,
+        "Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"first\", \"second\"]\n",
+    );
+    for (package, source) in [
+        (
+            "first",
+            rust_order_cases()
+                .into_iter()
+                .find(|case| {
+                    case.label
+                        == if with_peer {
+                            "alpha-default-off"
+                        } else {
+                            "collapsed-alone"
+                        }
+                })
+                .unwrap()
+                .source,
+        ),
+        (
+            "second",
+            String::from("#[cfg(test)] mod tests { #[test] fn only() {} }\n"),
+        ),
+    ] {
+        write(
+            root,
+            &format!("{package}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nextra = []\n"
+            ),
+        );
+        write(root, &format!("{package}/src/lib.rs"), &source);
+    }
+}
+
+#[test]
+fn ambiguous_order_fallback_is_package_scoped() {
+    for with_peer in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_rust_order_workspace(root, with_peer);
+        let db = indexed(root);
+        let r = recs(root, &db, &["first/src/lib.rs", "second/src/lib.rs"]);
+        let expected = if with_peer {
+            vec![
+                "cargo test -p first --no-fail-fast",
+                "cargo test -p first alpha::",
+                "cargo test -p first core_tests::",
+                "cargo test -p second tests::",
+            ]
+        } else {
+            vec![
+                "cargo test -p first alpha::",
+                "cargo test -p second tests::",
+            ]
+        };
+        assert_eq!(commands(&r), expected);
+        if with_peer {
+            assert_eq!(
+                find(&r, "cargo test -p first --no-fail-fast").covers,
+                ["alpha", "core_tests"]
+            );
+        }
+        let rehearsal = build_review_rehearsal(
+            root,
+            &db,
+            &["first/src/lib.rs".into(), "second/src/lib.rs".into()],
+        )
+        .unwrap();
+        assert!(
+            rehearsal
+                .summary_notes
+                .iter()
+                .any(|n| n.starts_with(&format!("Test commands: {}", expected.join("; ")))),
+            "{:?}",
+            rehearsal.summary_notes
+        );
+    }
 }
 
 #[test]
