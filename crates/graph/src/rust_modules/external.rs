@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -53,13 +54,16 @@ const MEMO_BYTES: usize = 32 * 1024 * 1024;
 static SURFACES: Memo<SurfaceInput, Option<Arc<Surface>>> = Memo::new(MEMO_BYTES);
 
 /// Parsed files earlier requests read type evidence from, by content hash;
-/// `None` for a file that does not parse cleanly.
+/// `None` for a file that does not parse cleanly. A value may depend on
+/// nothing but the file's bytes, in cells filled later too.
 static TYPE_SOURCES: Memo<String, Option<Arc<TypeSource>>> = Memo::new(MEMO_BYTES);
 
 struct TypeSource {
     tree: tree_sitter::Tree,
     bytes: Vec<u8>,
     line_offsets: Vec<usize>,
+    /// Std macro names the file itself rebinds. Requests of other projects
+    /// share this value, so project macros stay in [`TypeScope`].
     macro_shadows: OnceLock<RustStdMacroShadows>,
 }
 
@@ -550,6 +554,7 @@ impl ExternalCrates {
         let mut scope = TypeScope {
             source: &caller,
             project_macros: &project_macros,
+            macro_shadows: OnceCell::new(),
             thread_local_shadowed,
             qualified_macro: None,
         };
@@ -650,6 +655,7 @@ impl ExternalCrates {
         let scope = TypeScope {
             source: &definition,
             project_macros: &project_macros,
+            macro_shadows: OnceCell::new(),
             thread_local_shadowed: true,
             qualified_macro: None,
         };
@@ -698,6 +704,7 @@ impl ExternalCrates {
             let root_scope = TypeScope {
                 source,
                 project_macros: &project_macros,
+                macro_shadows: OnceCell::new(),
                 thread_local_shadowed: scope.thread_local_shadowed,
                 qualified_macro: scope.qualified_macro,
             };
@@ -1962,15 +1969,22 @@ fn directly_declared_impl_trait<'a>(implementation: Node<'_>, bytes: &'a [u8]) -
 struct TypeScope<'a> {
     source: &'a TypeSource,
     project_macros: &'a HashSet<String>,
+    /// The file's own shadows with `project_macros` added.
+    macro_shadows: OnceCell<RustStdMacroShadows>,
     thread_local_shadowed: bool,
     qualified_macro: Option<usize>,
 }
 
 impl TypeScope<'_> {
     fn shadows(&self) -> &RustStdMacroShadows {
-        self.source.macro_shadows.get_or_init(|| {
-            let mut shadows =
-                RustStdMacroShadows::scan(self.source.tree.root_node(), &self.source.bytes);
+        let own = self.source.macro_shadows.get_or_init(|| {
+            RustStdMacroShadows::scan(self.source.tree.root_node(), &self.source.bytes)
+        });
+        if self.project_macros.is_empty() {
+            return own;
+        }
+        self.macro_shadows.get_or_init(|| {
+            let mut shadows = own.clone();
             shadows.extend(self.project_macros.iter().cloned());
             shadows
         })
