@@ -349,7 +349,7 @@ fn package(manifest: &JsonObject<'_>) -> JsPathConfig {
         Some(JsonValue::Object(workspaces)) => workspaces.get_array("packages"),
         _ => None,
     };
-    let entries = |fields: [&str; 2]| -> Vec<String> {
+    let entries = |fields: &[&str]| -> Vec<String> {
         fields
             .iter()
             .filter_map(|field| manifest.get_string(field))
@@ -362,8 +362,9 @@ fn package(manifest: &JsonObject<'_>) -> JsPathConfig {
             .map(|imports| package_targets(imports, true))
             .unwrap_or_default(),
         package_name: manifest.get_string("name").map(ToString::to_string),
-        type_entries: entries(["typings", "types"]),
-        entries: entries(["main", "module"]),
+        type_entries: entries(&["typings", "types"]),
+        entries: entries(&["main"]),
+        module_entry: manifest.get_string("module").map(ToString::to_string),
         package_exports: package_exports(manifest),
         workspaces: workspaces
             .map(|patterns| strings(patterns.iter()))
@@ -375,7 +376,8 @@ fn package(manifest: &JsonObject<'_>) -> JsPathConfig {
 /// A `package.json`'s `exports`, whose value may stand for the `.` key alone.
 fn package_exports(manifest: &JsonObject<'_>) -> Option<Vec<(String, PackageTarget)>> {
     let value = match manifest.get("exports")? {
-        JsonValue::Null => return None,
+        // Node 22 and later pass over a number or a boolean.
+        JsonValue::Null | JsonValue::Number(_) | JsonValue::Boolean(_) => return None,
         JsonValue::Object(exports) => {
             let keys = exports.clone().into_iter().map(|(key, _)| key);
             let (subpaths, conditions): (Vec<_>, Vec<_>) =

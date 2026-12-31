@@ -172,7 +172,10 @@ const FILES: &[(&str, &str)] = &[
     ("old.d.cts", "export const v: string;\n"),
     ("bare/x.js", "export const v = 'bare/x.js';\n"),
     ("deep/er/x.js", "export const v = 'deep/er/x.js';\n"),
+    // Files that a directory target must not fall back to.
     ("dot.js/x.js", "export const v = 'dot.js/x.js';\n"),
+    ("dot.ts", "export const v = 'dot.ts';\n"),
+    ("sub.js", "export const v = 'sub.js';\n"),
     ("sub/index.js", "export const v = 'sub/index.js';\n"),
 ];
 
@@ -460,6 +463,83 @@ fn every_query_follows_the_code_target_as_well_as_the_types() {
     assert_eq!(calls.len(), 2);
     for call in calls {
         assert_eq!(call.to.as_deref(), Some("sym:lib.js#used"), "{call:?}");
+    }
+}
+
+/// Node loads no target without an extension, so it takes the file that the
+/// importer's relative specifiers take.
+#[test]
+fn a_target_without_an_extension_follows_the_importers_order() {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, source) in [
+        ("package.json", r##"{ "imports": { "#p/*": "./*" } }"##),
+        ("a.js", "export const v = 1;\n"),
+        ("a.ts", "export const v = 1;\n"),
+        ("from.js", "import '#p/a';\n"),
+        ("from.ts", "import '#p/a';\n"),
+    ] {
+        write(dir.path(), path, source);
+    }
+    let db = Database::open_in_memory().unwrap();
+    full_index(dir.path(), &db, &[], false).unwrap();
+    let pair = |from: &str, to: &str| (from.to_string(), to.to_string());
+    assert_eq!(
+        file_import_pairs(&db).unwrap().eager,
+        [pair("from.js", "a.js"), pair("from.ts", "a.ts")]
+    );
+}
+
+/// Declarations beside a named file leave a relative or aliased import of it
+/// alone; only a package target leads to both.
+#[test]
+fn declarations_beside_a_named_file_leave_its_import_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = [
+        ("a.mjs", "a.d.mts"),
+        ("b.cjs", "b.d.cts"),
+        ("c.jsx", "c.d.ts"),
+    ];
+    for (code, types) in files {
+        write(dir.path(), code, "export const v = 1;\n");
+        write(dir.path(), types, "export declare const v: number;\n");
+    }
+    write(
+        dir.path(),
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "allowJs": true, "paths": { "@/*": ["./*"] } } }"#,
+    );
+    write(
+        dir.path(),
+        "package.json",
+        r##"{ "imports": { "#p/*": "./*" } }"##,
+    );
+    let importers = ["js", "mjs", "ts", "mts"];
+    for (i, (code, _)) in files.iter().enumerate() {
+        for ext in importers {
+            for (form, prefix) in [("relative", "./"), ("alias", "@/"), ("package", "#p/")] {
+                write(
+                    dir.path(),
+                    &format!("{form}{i}.{ext}"),
+                    &format!("import '{prefix}{code}';\n"),
+                );
+            }
+        }
+    }
+    let db = Database::open_in_memory().unwrap();
+    full_index(dir.path(), &db, &[], false).unwrap();
+    for (i, (code, types)) in files.iter().enumerate() {
+        for ext in importers {
+            for form in ["relative", "alias"] {
+                let importer = format!("{form}{i}.{ext}");
+                let entry = list_dependencies(&db, &importer).unwrap();
+                assert_eq!(entry.imports, [format!("file:{code}")], "{importer}");
+            }
+            let importer = format!("package{i}.{ext}");
+            let entry = list_dependencies(&db, &importer).unwrap();
+            let mut both = [format!("file:{code}"), format!("file:{types}")];
+            both.sort();
+            assert_eq!(entry.imports, both, "{importer}");
+        }
     }
 }
 

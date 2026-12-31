@@ -2707,14 +2707,14 @@ const JS_EXTENSION_ORDER: [&str; 9] =
 /// The source files an emitted JavaScript extension may stand for. TypeScript
 /// ESM requires the *emitted* extension in the specifier, so `./foo.js`
 /// routinely names `foo.ts` on disk; `./foo.mjs` names `foo.mts`, `./foo.cjs`
-/// names `foo.cts`, and `./foo.jsx` names `foo.tsx`, or the declarations
-/// beside them. No other extension is swapped.
+/// names `foo.cts`, and `./foo.jsx` names `foo.tsx`. No other extension is
+/// swapped.
 fn emitted_extension_sources(ext: &str) -> &'static [&'static str] {
     match ext {
         "js" => &["ts", "tsx", "d.ts"],
-        "jsx" => &["tsx", "d.ts"],
-        "mjs" => &["mts", "d.mts"],
-        "cjs" => &["cts", "d.cts"],
+        "jsx" => &["tsx"],
+        "mjs" => &["mts"],
+        "cjs" => &["cts"],
         _ => &[],
     }
 }
@@ -2839,20 +2839,28 @@ pub(crate) fn js_mapped_specifiers(
         let paths = configs.package_paths(spec, importer_file, load);
         // Node runs the file a target names, and TypeScript reads the source it
         // stands for first. The order for JavaScript has both right, since only
-        // TypeScript files are types. The flag tells that a directory ended the
+        // TypeScript files are types. A target without an extension takes the one
+        // a relative specifier would. The flag tells that a directory ended the
         // search, which Node loads through neither `imports` nor `exports`.
         let first = |targets: &[String], accepts: fn(&str) -> bool| {
             for path in targets {
-                let directory = !paths.directories && indexed.directory(path)?;
-                let found =
-                    first_relative_candidate(path, ImporterDialect::JavaScript, &mut |file| {
-                        let inside = file
-                            .strip_prefix(path.as_str())
-                            .is_some_and(|rest| rest.starts_with('/'));
-                        Ok(!(directory && inside) && accepts(file) && indexed.file(file)?)
-                    })?;
-                if found.is_some() || directory {
-                    return Ok((found, directory));
+                if !paths.directories && indexed.directory(path)? {
+                    return Ok((None, true));
+                }
+                let mut takes = |file: &str| Ok(accepts(file) && indexed.file(file)?);
+                let order = if complete_extension_dot(path).is_some() {
+                    ImporterDialect::JavaScript
+                } else {
+                    dialect
+                };
+                let found = first_relative_candidate(path, order, &mut takes)?;
+                if found.is_some() {
+                    return Ok((found, false));
+                }
+                if let Some(declarations) = declarations_beside(path)
+                    && takes(&declarations)?
+                {
+                    return Ok((Some(declarations), false));
                 }
             }
             anyhow::Ok((None, false))
@@ -2860,7 +2868,10 @@ pub(crate) fn js_mapped_specifiers(
         // TypeScript passes over JavaScript while a later target has types.
         let (mut types, _) = first(&paths.types, is_typescript_file)?;
         let runs = |file: &str| !is_declaration_file(file);
-        let (mut runtime, ended) = first(&paths.runtime, runs)?;
+        let (mut runtime, ended) = match completed_by_node(&paths.probed, indexed)? {
+            Some(file) => (Some(file), false),
+            None => first(&paths.runtime, runs)?,
+        };
         if !ended && runtime.is_none() && types.as_deref().is_none_or(is_declaration_file) {
             (runtime, _) = first(&paths.fallback, runs)?;
             if types.is_none() {
@@ -2892,6 +2903,36 @@ pub(crate) fn js_mapped_specifiers(
     }
     out.sort();
     Ok(out)
+}
+
+/// The first file Node loads for one of `paths` as `main` or as a path in a
+/// package without `exports`.
+fn completed_by_node(paths: &[String], indexed: &dyn IndexedPaths) -> Result<Option<String>> {
+    for path in paths {
+        let files = if names_directory(path) {
+            vec![format!("{path}index.js")]
+        } else {
+            vec![
+                path.clone(),
+                format!("{path}.js"),
+                format!("{path}/index.js"),
+            ]
+        };
+        for file in files {
+            if !is_declaration_file(&file) && indexed.file(&file)? {
+                return Ok(Some(file));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The declarations TypeScript reads for a package target in place of a `.mjs`,
+/// `.cjs` or `.jsx` file. [`emitted_extension_sources`] has those of a `.js`.
+fn declarations_beside(target: &str) -> Option<String> {
+    [(".mjs", ".d.mts"), (".cjs", ".d.cts"), (".jsx", ".d.ts")]
+        .iter()
+        .find_map(|(code, types)| Some(format!("{}{types}", target.strip_suffix(code)?)))
 }
 
 /// The indexed files and the directories they lie in.
@@ -3166,7 +3207,7 @@ pub(crate) fn js_joined_path_loads(joined: &str, importer_file: &str, target: &s
 pub(crate) fn js_joined_paths_loading(target: &str) -> Vec<String> {
     let mut out = vec![target.to_string(), format!("{target}{EXACT_FILE}")];
     let (dir, name) = target.rsplit_once('/').unwrap_or(("", target));
-    for ext in TS_EXTENSION_ORDER.into_iter().chain(["d.mts", "d.cts"]) {
+    for ext in TS_EXTENSION_ORDER {
         if let Some(stem) = target.strip_suffix(ext).and_then(|s| s.strip_suffix('.')) {
             out.push(stem.to_string());
             for (source, emitted) in [
@@ -3174,11 +3215,8 @@ pub(crate) fn js_joined_paths_loading(target: &str) -> Vec<String> {
                 ("tsx", "js"),
                 ("d.ts", "js"),
                 ("tsx", "jsx"),
-                ("d.ts", "jsx"),
                 ("mts", "mjs"),
-                ("d.mts", "mjs"),
                 ("cts", "cjs"),
-                ("d.cts", "cjs"),
             ] {
                 if ext == source {
                     out.push(format!("{stem}.{emitted}"));
@@ -3687,10 +3725,6 @@ pub(crate) mod import_path_tests {
         // Each emitted extension maps only to its own source flavor.
         assert!(import_ref_targets_file("./c.jsx", "a.ts", "c.tsx"));
         assert!(!import_ref_targets_file("./c.jsx", "a.ts", "c.ts"));
-        assert!(import_ref_targets_file("./c.jsx", "a.ts", "c.d.ts"));
-        assert!(import_ref_targets_file("./c.mjs", "a.ts", "c.d.mts"));
-        assert!(import_ref_targets_file("./c.cjs", "a.js", "c.d.cts"));
-        assert!(!import_ref_targets_file("./c.mjs", "a.ts", "c.d.ts"));
         assert!(!import_ref_targets_file("./c.mjs", "a.ts", "c.ts"));
     }
 

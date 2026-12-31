@@ -49,7 +49,12 @@ fn check(manifests: &[(&str, &str)], files: &[&str], cases: &[(&str, &str)]) {
         .chain(manifests.iter().copied())
         .collect();
     let (_dir, db) = index_tree(&borrowed);
+    let mappings = db.js_import_mappings().unwrap();
     for (i, (spec, target)) in cases.iter().enumerate() {
+        for mapping in mappings.get(&format!("app/f{i}.ts"), spec).unwrap_or(&[]) {
+            let runs = mapping.file_for.is_some_and(|loads| loads.runs.imported);
+            assert!(!(runs && mapping.specifier.contains(".d.")), "{spec}");
+        }
         let want: Vec<String> = target
             .split_whitespace()
             .map(|file| format!("file:{file}"))
@@ -169,6 +174,26 @@ fn a_package_without_exports_takes_its_entry_fields_and_paths() {
                 r#"{ "name": "unbuilt", "main": "dist/index.js" }"#,
             ),
             ("p/index/package.json", r#"{ "name": "index" }"#),
+            (
+                "p/bundled/package.json",
+                r#"{ "name": "bundled", "module": "./esm.js" }"#,
+            ),
+            (
+                "p/gone/package.json",
+                r#"{ "name": "gone", "main": "dist/index.js", "module": "./esm.js" }"#,
+            ),
+            (
+                "p/folder/package.json",
+                r#"{ "name": "folder", "main": "lib" }"#,
+            ),
+            (
+                "p/odd/package.json",
+                r#"{ "name": "odd", "exports": true }"#,
+            ),
+            (
+                "p/both/package.json",
+                r#"{ "name": "both", "main": "./cjs.js", "module": "./esm.js" }"#,
+            ),
         ],
         &[
             "p/typed/a.js",
@@ -181,20 +206,42 @@ fn a_package_without_exports_takes_its_entry_fields_and_paths() {
             "p/built/index.ts",
             "p/unbuilt/index.ts",
             "p/index/index.ts",
+            "p/bundled/index.js",
+            "p/bundled/esm.js",
+            "p/bundled/esm.d.ts",
+            "p/gone/index.js",
+            "p/gone/esm.js",
+            "p/folder/lib.ts",
+            "p/folder/lib/index.js",
+            "p/folder/twin.js",
+            "p/folder/twin/index.js",
+            "p/odd/a.js",
+            "p/both/index.js",
+            "p/both/cjs.js",
+            "p/both/esm.js",
             // A file named like the package's directory.
             "p/index.ts",
         ],
         &[
             ("typed", "p/typed/a.js p/typed/b.d.ts"),
             ("typed/a.js", "p/typed/a.js p/typed/a.ts"),
+            ("typed/b.d.ts", "p/typed/b.d.ts"),
             ("main", "p/main/src/a.ts"),
             ("main/src/a", "p/main/src/a.ts"),
             ("main/lib", "p/main/lib/index.ts"),
             ("main/missing", ""),
             ("main/lib/../src/a", "p/main/src/a.ts"),
             ("main/../index/index", ""),
-            ("built", "p/built/src/a.ts"),
+            ("built", "p/built/index.ts p/built/src/a.ts"),
             ("unbuilt", "p/unbuilt/index.ts"),
+            ("bundled", "p/bundled/index.js"),
+            ("gone", "p/gone/index.js"),
+            ("both", "p/both/cjs.js"),
+            ("folder", "p/folder/lib.ts p/folder/lib/index.js"),
+            ("folder/lib", "p/folder/lib.ts p/folder/lib/index.js"),
+            ("folder/lib/", "p/folder/lib/index.js"),
+            ("folder/twin", "p/folder/twin.js"),
+            ("odd/a.js", "p/odd/a.js"),
             ("index", "p/index/index.ts"),
             ("index/", "p/index/index.ts"),
         ],

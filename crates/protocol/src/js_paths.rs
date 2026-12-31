@@ -61,11 +61,13 @@ pub struct JsPathConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_exports: Option<Vec<(String, PackageTarget)>>,
     /// The entry files a package without `exports` declares: its `typings`
-    /// and `types`, then its `main` and `module`.
+    /// and `types`, its `main`, and its `module`, which only bundlers read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_entries: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_entry: Option<String>,
     /// Patterns for the package directories of the workspace this file is the
     /// root of; one that starts with `!` leaves directories out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -301,6 +303,10 @@ pub struct PackagePaths {
     /// Targets under any condition but the other load's, such as `browser` or
     /// a project's own `source`.
     pub fallback: Vec<String>,
+    /// What Node completes with `.js` or `/index.js` in a package without
+    /// `exports`. A file found that way goes before `runtime`, which adds the
+    /// `module` that only bundlers read, and every extension.
+    pub probed: Vec<String>,
     /// Whether a path may name a directory by its index file, as in a package
     /// without `exports`. Node loads no directory through `exports` or
     /// `imports`.
@@ -820,8 +826,8 @@ pub fn refused_path(path: &str) -> bool {
         .any(|part| matches!(part, "." | "..") || part.eq_ignore_ascii_case("node_modules"))
 }
 
-/// The paths of a package without `exports`: its entry files, then its
-/// directory index, for the package itself, and any other file by its path.
+/// The paths of a package without `exports`: its entry files and its directory
+/// index, for the package itself, and any other file by its path.
 fn open_package_paths(package: &JsPathConfig, subpath: &str) -> PackagePaths {
     let dir = package.dir();
     let mut paths = PackagePaths {
@@ -829,15 +835,19 @@ fn open_package_paths(package: &JsPathConfig, subpath: &str) -> PackagePaths {
         ..PackagePaths::default()
     };
     if matches!(subpath, "" | "/") {
-        paths.runtime = package.entries.clone();
-        paths.runtime.push(String::new());
+        paths.probed = package.entries.clone();
+        paths.probed.push(String::new());
         paths.types = package.type_entries.clone();
-        paths.types.extend(paths.runtime.iter().cloned());
+        paths.types.extend(paths.probed.iter().cloned());
+        paths.runtime = package.entries.clone();
+        paths.runtime.extend(package.module_entry.clone());
+        paths.runtime.push(String::new());
     } else if lexical_join("", subpath).is_some() {
-        paths.runtime.push(subpath.to_string());
-        paths.types.push(subpath.to_string());
+        for list in [&mut paths.types, &mut paths.runtime, &mut paths.probed] {
+            list.push(subpath.to_string());
+        }
     }
-    for list in [&mut paths.types, &mut paths.runtime] {
+    for list in [&mut paths.types, &mut paths.runtime, &mut paths.probed] {
         *list = list
             .iter()
             .filter_map(|path| {
