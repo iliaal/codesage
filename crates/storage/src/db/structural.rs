@@ -1050,6 +1050,15 @@ impl Database {
         }
     }
 
+    /// Whether an indexed file lies below `dir`, a path without a trailing `/`.
+    pub fn has_files_below(&self, dir: &str) -> Result<bool> {
+        // `0` is the character after `/`.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE path > ?1 || '/' AND path < ?1 || '0')",
+        )?;
+        Ok(stmt.query_row(params![dir], |row| row.get(0))?)
+    }
+
     pub fn indexed_files_with_prefix(&self, prefix: &str) -> Result<Vec<String>> {
         let pattern = format!("{}%", escape_like(prefix));
         let mut stmt = self

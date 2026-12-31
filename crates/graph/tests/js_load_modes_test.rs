@@ -49,6 +49,16 @@ const TARGETS: &[(&str, &str, [&str; 2])] = &[
              "require": { "types": "./cjs.d.cts", "default": "./cjs.cjs" } }"#,
         ["esm.d.mts esm.js", "cjs.cjs cjs.d.cts"],
     ),
+    (
+        "mjs",
+        r#""./mod.mjs""#,
+        ["mod.d.mts mod.mjs", "mod.d.mts mod.mjs"],
+    ),
+    (
+        "old",
+        r#""./old.cjs""#,
+        ["old.cjs old.d.cts", "old.cjs old.d.cts"],
+    ),
     ("esm", r#"{ "import": "./esm.js" }"#, ["esm.js esm.ts", ""]),
     (
         "cjs",
@@ -123,6 +133,10 @@ const TARGETS: &[(&str, &str, [&str; 2])] = &[
         ["", ""],
     ),
     ("dir-empty", r#"["./bare/", "./esm.js"]"#, ["", ""]),
+    ("dir-bare-empty", r#"["./bare", "./esm.js"]"#, ["", ""]),
+    ("dir-gone", r#"["./gone/", "./esm.js"]"#, ["", ""]),
+    ("dir-deep", r#"["./deep", "./esm.js"]"#, ["", ""]),
+    ("dir-dot", r#"["./dot.js", "./esm.js"]"#, ["", ""]),
     ("dir-first", r#"["./sub/", "./esm.js"]"#, ["", ""]),
     (
         "dir-node",
@@ -152,7 +166,13 @@ const FILES: &[(&str, &str)] = &[
     ("cjs.cjs", "exports.v = 'cjs.cjs';\n"),
     ("cjs.cts", "export const v = 'cjs.cts';\n"),
     ("cjs.d.cts", "export const v: string;\n"),
+    ("mod.mjs", "export const v = 'mod.mjs';\n"),
+    ("mod.d.mts", "export const v: string;\n"),
+    ("old.cjs", "exports.v = 'old.cjs';\n"),
+    ("old.d.cts", "export const v: string;\n"),
     ("bare/x.js", "export const v = 'bare/x.js';\n"),
+    ("deep/er/x.js", "export const v = 'deep/er/x.js';\n"),
+    ("dot.js/x.js", "export const v = 'dot.js/x.js';\n"),
     ("sub/index.js", "export const v = 'sub/index.js';\n"),
 ];
 
@@ -242,6 +262,12 @@ fn project() -> tempfile::TempDir {
     dir
 }
 
+fn is_code(file: &str) -> bool {
+    [".js", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| file.ends_with(ext))
+}
+
 fn importer(spec: usize, load: usize) -> String {
     format!("in/{spec}_{load}.{}", LOADS[load].0)
 }
@@ -256,6 +282,7 @@ fn each_load_mode_takes_its_own_target_beside_the_types() {
     }
     let db = Database::open_in_memory().unwrap();
     full_index(dir.path(), &db, &[], false).unwrap();
+    let eager = file_import_pairs(&db).unwrap().eager;
     for (i, (spec, at, files)) in specifiers().enumerate() {
         for (j, (_, source, mode)) in LOADS.iter().enumerate() {
             let want: Vec<String> = files[*mode]
@@ -264,14 +291,24 @@ fn each_load_mode_takes_its_own_target_beside_the_types() {
                 .collect();
             let entry = list_dependencies(&db, &importer(i, j)).unwrap();
             assert_eq!(entry.imports, want, "{spec}: {source}");
+
+            // Only the file that runs takes part in cycles.
+            let loaded: Vec<&str> = eager
+                .iter()
+                .filter(|(from, _)| *from == importer(i, j))
+                .map(|(_, to)| to.as_str())
+                .collect();
+            let runs: Vec<&str> = want
+                .iter()
+                .filter_map(|file| file.strip_prefix("file:"))
+                .filter(|file| is_code(file))
+                .collect();
+            assert_eq!(loaded, runs, "{spec}: {source}");
         }
     }
 
-    // The other queries follow both edges; only code takes part in cycles.
+    // The other queries follow both edges.
     let user = importer(0, 0);
-    let eager = file_import_pairs(&db).unwrap().eager;
-    assert!(eager.contains(&(user.clone(), "lib.js".into())));
-    assert!(!eager.iter().any(|(_, to)| to.ends_with("lib.d.ts")));
     for path in ["lib.js", "lib.d.ts"] {
         let imported_by = list_dependencies(&db, path).unwrap().imported_by;
         assert!(imported_by.contains(&user), "{path}: {imported_by:?}");
@@ -426,6 +463,95 @@ fn every_query_follows_the_code_target_as_well_as_the_types() {
     }
 }
 
+/// A source that only gives types loads nothing, so an import back from it
+/// closes no cycle. It stands for code that isn't indexed.
+#[test]
+fn a_types_only_source_closes_no_cycle() {
+    for (target, code, runs) in [
+        (r#""./lib.js""#, true, false),
+        (r#""./lib.js""#, false, true),
+        (
+            r#"{ "types": "./lib.ts", "default": "./lib.js" }"#,
+            true,
+            false,
+        ),
+        (
+            r#"{ "types": "./lib.ts", "default": "./dist/lib.js" }"#,
+            true,
+            true,
+        ),
+        (r#"{ "types": "./lib.ts", "default": null }"#, true, false),
+        (
+            r#"{ "types": "./lib.ts", "default": "./sub" }"#,
+            true,
+            false,
+        ),
+        (r#"{ "types": "./lib.ts" }"#, true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        for at in ["", "packages/lib/"] {
+            write(
+                dir.path(),
+                &format!("{at}lib.ts"),
+                "import '#main';\nexport const v = 1;\n",
+            );
+            write(dir.path(), &format!("{at}sub/x.js"), "export {};\n");
+            if code {
+                write(dir.path(), &format!("{at}lib.js"), "export const v = 1;\n");
+            }
+        }
+        write(
+            dir.path(),
+            "package.json",
+            &format!(
+                r##"{{ "workspaces": ["packages/*"], "imports": {{ "#lib": {target}, "#main": "./main.mts",
+                    "#declared": {{ "types": "./lib.d.ts", "default": "./dist/lib.js" }} }} }}"##
+            ),
+        );
+        write(dir.path(), "lib.d.ts", "export const v: number;\n");
+        write(
+            dir.path(),
+            "packages/lib/package.json",
+            &format!(
+                r##"{{ "name": "lib", "imports": {{ "#main": "./main.mts" }}, "exports": {target} }}"##
+            ),
+        );
+        write(
+            dir.path(),
+            "main.mts",
+            "import { v } from '#lib';\nimport { v as w } from 'lib';\n\
+             import '#declared';\nexport const x = v + w;\n",
+        );
+        let db = Database::open_in_memory().unwrap();
+        full_index(dir.path(), &db, &[], false).unwrap();
+        let imports = list_dependencies(&db, "main.mts").unwrap().imports;
+        let eager = file_import_pairs(&db).unwrap().eager;
+        let mappings = db.js_import_mappings().unwrap();
+        for (spec, lib, runs) in [
+            ("#lib", "lib.ts", runs),
+            ("lib", "packages/lib/lib.ts", runs),
+            ("#declared", "lib.d.ts", false),
+        ] {
+            assert!(imports.contains(&format!("file:{lib}")), "{target}: {lib}");
+            let mapped = mappings.get("main.mts", spec).unwrap();
+            let file = mapped
+                .iter()
+                .find(|mapping| mapping.specifier == format!("./{lib}"));
+            let loads = file.unwrap().file_for.unwrap();
+            assert_eq!(
+                (loads.runs.imported, loads.types.imported),
+                (runs, !runs),
+                "{target}: {lib}"
+            );
+            assert_eq!(
+                eager.contains(&("main.mts".to_string(), lib.to_string())),
+                runs,
+                "{target}: {lib}"
+            );
+        }
+    }
+}
+
 /// A lazy load of one target leaves the other's edge as it is.
 #[test]
 fn each_edge_keeps_the_load_and_laziness_of_its_own_statement() {
@@ -537,7 +663,7 @@ fn node_loads_the_same_files() {
     let runs = |files: &str| {
         files
             .split_whitespace()
-            .filter(|file| file.ends_with(".js") || file.ends_with(".cjs"))
+            .filter(|file| is_code(file))
             .collect::<String>()
     };
     let want: Vec<String> = specifiers()

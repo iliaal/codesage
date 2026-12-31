@@ -423,16 +423,11 @@ fn refresh_js_import_mappings(db: &Database) -> Result<()> {
     let configs = db.js_path_configs()?;
     let mut rows = Vec::new();
     if !configs.maps_nothing() {
-        let indexed: HashSet<String> = db.all_file_paths()?.into_iter().collect();
+        let indexed = IndexedSet::new(db.all_file_paths()?);
         for (importer, spec, loads) in db.js_import_loads()? {
             codesage_protocol::work::checkpoint()?;
-            let mapped = crate::bundle::js_mapped_specifiers(
-                &configs,
-                &spec,
-                &importer,
-                loads,
-                &mut |path| Ok(indexed.contains(path)),
-            )?;
+            let mapped =
+                crate::bundle::js_mapped_specifiers(&configs, &spec, &importer, loads, &indexed)?;
             rows.extend(
                 mapped
                     .into_iter()
@@ -442,6 +437,39 @@ fn refresh_js_import_mappings(db: &Database) -> Result<()> {
         rows.sort();
     }
     db.replace_js_import_mappings(&rows)
+}
+
+struct IndexedSet {
+    files: HashSet<String>,
+    directories: HashSet<String>,
+}
+
+impl IndexedSet {
+    fn new(files: Vec<String>) -> Self {
+        let mut directories = HashSet::new();
+        for file in &files {
+            let mut path = file.as_str();
+            while let Some((dir, _)) = path.rsplit_once('/')
+                && directories.insert(dir.to_string())
+            {
+                path = dir;
+            }
+        }
+        Self {
+            files: files.into_iter().collect(),
+            directories,
+        }
+    }
+}
+
+impl crate::bundle::IndexedPaths for IndexedSet {
+    fn file(&self, path: &str) -> Result<bool> {
+        Ok(self.files.contains(path))
+    }
+
+    fn directory(&self, path: &str) -> Result<bool> {
+        Ok(self.directories.contains(path))
+    }
 }
 
 /// Reread the configs after a single-file pass when an indexed JS/TS file

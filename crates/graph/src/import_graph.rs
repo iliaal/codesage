@@ -56,7 +56,7 @@ pub fn file_import_pairs(db: &Database) -> Result<ImportPairs> {
             }
             for spec in aliases
                 .effective(ReferenceKind::Import, &spec, &from, Some(load))?
-                .iter()
+                .running()
             {
                 if let Some(to) = loaded_target(&spec, &from, &files) {
                     pairs.add(from.clone(), to, lazy_only);

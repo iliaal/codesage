@@ -177,6 +177,21 @@ impl JsImportLoads {
     }
 }
 
+/// The loads one file of a package specifier is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct JsFileLoads {
+    /// Those that run the file.
+    pub runs: JsImportLoads,
+    /// Those that run another file, or none, and only take types from this one.
+    pub types: JsImportLoads,
+}
+
+impl JsFileLoads {
+    pub fn contains(self, load: JsLoad) -> bool {
+        self.runs.contains(load) || self.types.contains(load)
+    }
+}
+
 /// Where a walk over a [`PackageTarget`] stands after one target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Walk {
@@ -882,7 +897,7 @@ pub struct JsImportMapping {
     /// `None` for one that `paths` or `baseUrl` maps, which takes the probing
     /// of any relative specifier. One that a `package.json` maps names one
     /// file as it stands, for these loads.
-    pub file_for: Option<JsImportLoads>,
+    pub file_for: Option<JsFileLoads>,
 }
 
 /// Bare import specifiers mapped through the configs at index time, by

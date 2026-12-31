@@ -507,7 +507,7 @@ mod tests {
         for (path, source) in [
             (
                 "package.json",
-                r##"{ "name": "app", "imports": { "#lib": { "types": "./lib.d.ts", "require": "./lib.cjs", "import": "./lib.mjs" } } }"##,
+                r##"{ "name": "app", "imports": { "#lib": { "types": "./lib.d.ts", "require": "./lib.cjs", "import": "./lib.mjs" }, "#dir": ["./sub", "./lib.mjs"], "#near": ["./su", "./lib.cjs"] } }"##,
             ),
             ("main.js", "module.exports = 1;\n"),
             ("lib.d.ts", "export declare const lib: number;\n"),
@@ -515,7 +515,9 @@ mod tests {
             ("lib.mjs", "export const lib = 1;\n"),
             ("lib.cts", "export const lib = 2;\n"),
             ("lib.mts", "export const lib = 2;\n"),
+            ("sub/x.js", "export const x = 1;\n"),
         ] {
+            std::fs::create_dir_all(root.path().join(path).parent().unwrap()).unwrap();
             std::fs::write(root.path().join(path), source).unwrap();
         }
         let path = root.path().join("index.sqlite");
@@ -556,6 +558,16 @@ mod tests {
         let pair = |to: &str| [("main.js".to_string(), to.to_string())];
         assert_eq!(pairs.eager, pair("lib.mjs"));
         assert_eq!(pairs.lazy_only, pair("lib.cjs"));
+
+        // A directory ends the search, and `su` isn't one.
+        let source = "import '#dir';\nimport '#near';\n";
+        std::fs::write(root.path().join("main.js"), source).unwrap();
+        let db = Database::open_read_only(&path).unwrap();
+        let _snapshot = db.read_snapshot().unwrap();
+        let report = cache.apply(root.path(), &db, Some(1));
+        assert_eq!(report.state, OverlayState::Overlay, "{report:?}");
+        let pairs = crate::file_import_pairs(&db).unwrap();
+        assert_eq!(pairs.eager, pair("lib.cjs"));
     }
 
     #[test]

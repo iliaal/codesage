@@ -807,7 +807,10 @@ const MIGRATIONS: &[(&str, MigrationUp)] = &[
         "breaking_0037_python_import_sites",
         migrate_0037_python_import_sites,
     ),
-    ("0038_js_import_targets", migrate_0038_js_import_targets),
+    (
+        "breaking_0038_js_import_targets",
+        migrate_0038_js_import_targets,
+    ),
 ];
 
 /// Cached prepared statements per connection. Writing one file's rows with
@@ -937,10 +940,12 @@ fn migrate_0037_python_import_sites(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// A `package.json` maps one specifier to several files, by how it is loaded
-/// and to type declarations beside code, so `mapped` joins the key. `loads` is
-/// 1 for a file an `import` leads to, 2 for `require`, 3 for both, and 0 for a
-/// specifier that `paths` or `baseUrl` maps, which still takes extension
-/// probing. The stale flag has the next index pass fill in the rest.
+/// and to type declarations beside code, so `mapped` joins the key. `loads` has
+/// bit 1 for a file an `import` runs, 2 for `require`, 4 and 8 for one that only
+/// gives them types, and is 0 for a specifier that `paths` or `baseUrl` maps,
+/// which still takes extension probing. An older binary writes rows without
+/// `loads`, which would pass for the latter kind, so this is a breaking
+/// migration. The stale flag has the next index pass fill in the rest.
 fn migrate_0038_js_import_targets(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "CREATE TABLE js_import_mappings_0038 (
@@ -2299,13 +2304,12 @@ mod tests {
             "[]"
         );
     }
-    #[test]
-    fn older_binary_refuses_an_index_with_python_import_sites() {
-        let conn = open_initialized();
+    /// What a binary without the migration `missing` reports on this index.
+    fn refusal_without(conn: &Connection, missing: &str) -> String {
         let older: Vec<&str> = MIGRATIONS
             .iter()
             .map(|(name, _)| *name)
-            .filter(|name| *name != "breaking_0037_python_import_sites")
+            .filter(|name| *name != missing)
             .collect();
         assert_eq!(older.len() + 1, MIGRATIONS.len());
         // What an older binary's `unknown_migrations` would report.
@@ -2317,11 +2321,36 @@ mod tests {
             .map(Result::unwrap)
             .filter(|name| !older.contains(&name.as_str()))
             .collect();
-        let error = refuse_breaking_unknown_migrations(&unknown)
+        refuse_breaking_unknown_migrations(&unknown)
             .unwrap_err()
-            .to_string();
+            .to_string()
+    }
+
+    #[test]
+    fn older_binary_refuses_an_index_with_python_import_sites() {
+        let error = refusal_without(&open_initialized(), "breaking_0037_python_import_sites");
         assert!(
             error.contains("breaking migration \"breaking_0037_python_import_sites\""),
+            "{error}"
+        );
+    }
+
+    /// The statement 0.68.1 writes import mappings with fails here, so that
+    /// binary must refuse the index before it gets there.
+    #[test]
+    fn older_binary_refuses_an_index_with_import_targets() {
+        let conn = open_initialized();
+        let error = conn
+            .execute(
+                "INSERT OR REPLACE INTO js_import_mappings (importer, spec, mapped) VALUES (?1, ?2, ?3)",
+                ["a.ts", "@/b", "./b"],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("NOT NULL"), "{error}");
+        let error = refusal_without(&conn, "breaking_0038_js_import_targets");
+        assert!(
+            error.contains("breaking migration \"breaking_0038_js_import_targets\""),
             "{error}"
         );
     }

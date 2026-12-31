@@ -1,11 +1,16 @@
 ## [Unreleased]
 
+### Changed
+
+- Older CodeSage versions reject `index`, `find-symbol`, `dependencies` and other commands on indexes written by this release with an “upgrade codesage or rebuild the index” error. `describe` still runs.
+
 ### Fixed
 
 - `recommend_tests` and `review_rehearsal` recognize inline Rust modules with indexed test-only cfg marks, including inner `#![cfg(test)]` and test-only `all(...)`, even when the module has no conventional test name. Local modules inside functions and out-of-line declarations do not become new inline targets; existing name and outer-attribute fallbacks remain.
 - Rust Cargo test filters retain enclosing inline module names. Supplemental indexed-only targets follow established commands instead of displacing the first suggestion, since additional cfg flags may be required.
 - `codesage dependencies`, file `impact`, `tests-for` and import cycles follow a JavaScript/TypeScript subpath import (`import { x } from '#utils/x'`) through the `imports` of the nearest `package.json`. They were left unresolved: 152 imports in Svelte and 85 in Vite. `import` and `require` follow their own conditions, as in Node, and separate `types` lead to the declaration file and the code.
 - The same queries follow a JavaScript/TypeScript import of a workspace package by name (`@acme/ui`, `@acme/ui/button`) when its `package.json` leads to an indexed file, by the same rules, for npm, Yarn, Bun and pnpm workspaces. They were left unresolved: 8,970 imports in Cal.com and 7,398 in Documenso.
+- `./x.mjs`, `./x.cjs` and `./x.jsx` in a JavaScript/TypeScript import also lead to the declaration files `x.d.mts`, `x.d.cts` and `x.d.ts`, as in TypeScript.
 - Feature mapping reads a `pnpm-workspace.yaml` whose `packages` list isn't indented, instead of guessing `packages/`, `apps/`, `extensions/` and `plugins/`.
 
 ## [0.68.1] - 2026-12-29

@@ -228,7 +228,7 @@ fn fresh_db_records_migrations_exactly_once() {
         "0035_php_names",
         "0036_refs_macro_mask",
         "breaking_0037_python_import_sites",
-        "0038_js_import_targets",
+        "breaking_0038_js_import_targets",
     ];
     for migration in expected_migrations {
         let count: i64 = conn
@@ -327,7 +327,7 @@ fn a_pre_0038_index_keeps_its_import_mappings_and_takes_a_second_target() {
          ) WITHOUT ROWID;
          DELETE FROM js_alias_state;
          INSERT INTO js_alias_state (id, stale) VALUES (1, 0);
-         DELETE FROM schema_migrations WHERE name = '0038_js_import_targets';
+         DELETE FROM schema_migrations WHERE name = 'breaking_0038_js_import_targets';
          INSERT INTO js_import_mappings VALUES ('main.ts', '#lib', './lib.d.ts');",
     )
     .unwrap();

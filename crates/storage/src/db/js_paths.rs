@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use codesage_protocol::js_paths::{
-    JsImportLoads, JsImportMapping, JsImportMappings, JsPathConfig, JsPathConfigs,
+    JsFileLoads, JsImportLoads, JsImportMapping, JsImportMappings, JsPathConfig, JsPathConfigs,
 };
 use rusqlite::params;
 
@@ -18,6 +18,32 @@ pub(super) struct JsPathMemo {
     /// Table reads performed, for tests that bound them.
     loads: usize,
     mapping_loads: usize,
+}
+
+/// The `loads` column: 1 for a file that an `import` runs, 2 for `require`,
+/// and 4 and 8 for one that only gives them types.
+fn load_bits(loads: JsFileLoads) -> i64 {
+    [
+        loads.runs.imported,
+        loads.runs.required,
+        loads.types.imported,
+        loads.types.required,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(bit, set)| i64::from(set) << bit)
+    .sum()
+}
+
+fn loads_of_bits(bits: i64) -> JsFileLoads {
+    let pair = |shift: u32| JsImportLoads {
+        imported: bits >> shift & 1 != 0,
+        required: bits >> shift & 2 != 0,
+    };
+    JsFileLoads {
+        runs: pair(0),
+        types: pair(2),
+    }
 }
 
 impl Database {
@@ -160,9 +186,7 @@ impl Database {
                 "INSERT OR REPLACE INTO js_import_mappings (importer, spec, mapped, loads) VALUES (?1, ?2, ?3, ?4)",
             )?;
             for (importer, spec, mapping) in rows {
-                let loads = mapping.file_for.map_or(0, |loads| {
-                    i64::from(loads.imported) + 2 * i64::from(loads.required)
-                });
+                let loads = mapping.file_for.map_or(0, load_bits);
                 stmt.execute(params![importer, spec, mapping.specifier, loads])?;
             }
             db.set_js_aliases_stale(false)
@@ -188,10 +212,7 @@ impl Database {
             let loads: i64 = row.get(3)?;
             let mapping = JsImportMapping {
                 specifier: row.get(2)?,
-                file_for: (loads != 0).then_some(JsImportLoads {
-                    imported: loads & 1 != 0,
-                    required: loads & 2 != 0,
-                }),
+                file_for: (loads != 0).then(|| loads_of_bits(loads)),
             };
             Ok((row.get(0)?, row.get(1)?, mapping))
         })?;
@@ -266,12 +287,16 @@ mod tests {
     #[test]
     fn import_mappings_round_trip_and_load_once_per_generation() {
         let db = Database::open_in_memory().unwrap();
-        let loads = |imported, required| Some(JsImportLoads { imported, required });
+        let pair = |imported, required| JsImportLoads { imported, required };
+        let loads = |runs, types| Some(JsFileLoads { runs, types });
+        let none = pair(false, false);
         let mappings = [
-            ("./b.d.ts", loads(true, true)),
-            ("./b.js", loads(true, false)),
-            ("./c.cjs", loads(false, true)),
+            ("./b.d.ts", loads(none, pair(true, true))),
+            ("./b.js", loads(pair(true, false), none)),
+            ("./b.ts", loads(pair(false, true), pair(true, false))),
+            ("./c.cjs", loads(pair(false, true), none)),
             ("./d", None),
+            ("./e.ts", loads(pair(true, false), pair(false, true))),
         ]
         .map(|(specifier, file_for)| JsImportMapping {
             specifier: specifier.to_string(),
