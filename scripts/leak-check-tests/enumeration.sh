@@ -290,4 +290,17 @@ done
 	git add blob
 	expect_scan 0 ''
 )
+# --all lists the tree it reads, from any directory: a file that is only staged
+# must not abort the audit of committed content.
+(
+	new_repo all-with-staged-addition
+	printf 'FORBIDDEN_TOKEN\n' >leaking.txt
+	git add leaking.txt
+	git commit -qm leak
+	printf 'clean\n' >added.txt
+	git add added.txt
+	expect_scan 1 'leaking.txt contains a forbidden pattern' --all
+	cd scripts
+	expect_scan 1 'leaking.txt contains a forbidden pattern' --all
+)
 printf 'PASS: leak-check enumeration, rename, type-change, blob, multi-match, and exit-code fixtures\n'

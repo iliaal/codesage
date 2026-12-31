@@ -128,7 +128,7 @@ list_files() {
 		git -c core.quotepath=false diff -z --name-only --no-renames --diff-filter=AMT "$range"
 		;;
 	all)
-		git -c core.quotepath=false ls-files -z
+		git -c core.quotepath=false ls-tree -r -z --name-only --full-tree "$content_ref"
 		;;
 	esac
 }
