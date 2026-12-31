@@ -32,6 +32,8 @@ Build with `--features cuda` when you want GPU. Without it, a GPU-configured pro
 
 Every bug fix and feature needs a test. Use integration tests for anything that crosses a crate boundary (parsing plus storage, indexing plus search).
 
+The integration tests of `crates/graph` are one program, because Cargo links every file directly under `tests/` separately. Put a new test file in `crates/graph/tests/integration/` and add its `mod` line to `main.rs` there; without that line it is never compiled. Run one file with `cargo test -p codesage-graph --test integration risk_test::`. A file whose tests need their own process, such as `git_environment_test.rs`, stays directly under `tests/`.
+
 Run `cargo test --workspace` before you send a pull request. Tests that need GPU are gated, so the suite passes on CPU-only machines.
 
 ## Conventions
