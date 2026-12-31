@@ -51,9 +51,12 @@ Steps:
    repair and rerun when that work is authorized, otherwise stop before release.
 
    Then check that every GitHub workflow of the commit to release is green, a
-   macOS job aside. Never rerun a macOS job that failed, was cancelled, or got
-   no machine, neither by hand nor from a script: the maintainer knows it is
-   flaky, and a release does not wait for it.
+   macOS job aside. The macOS tests run weekly, not on push: start them once
+   with `gh workflow run macos.yml --ref master`, read a real test failure
+   before releasing, and go on without them while they queue. Never rerun a
+   macOS job that failed, was cancelled, or got no machine, neither by hand nor
+   from a script: the maintainer knows it is flaky, and a release does not wait
+   for it.
 
 4. If the recipe passes, run `bash scripts/release.sh $ARGUMENTS`, inserting
    `--include-approved-prose` before the version when carrying approved prose.
