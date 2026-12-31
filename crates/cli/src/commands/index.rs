@@ -9,12 +9,12 @@ use anyhow::{Context, Result, bail, ensure};
 use codesage_embed::config::EmbeddingConfig;
 use codesage_embed::model::Embedder;
 use codesage_graph::{
-    ArtifactLookup, LazyEmbedder, SemanticFingerprint, SemanticTableState, TextEmbedder,
-    full_index, incremental_index, resolve_semantic_fingerprint, semantic_full_index,
+    ArtifactLookup, CachedEmbedder, LazyEmbedder, SemanticFingerprint, SemanticTableState,
+    TextEmbedder, full_index, incremental_index, resolve_semantic_fingerprint, semantic_full_index,
     semantic_incremental_index, semantic_table_state,
 };
 use codesage_parser::discover::build_exclude_set;
-use codesage_storage::Database;
+use codesage_storage::{Database, EmbeddingCache};
 
 use crate::util::format_bytes;
 use crate::{
@@ -519,7 +519,64 @@ pub(crate) fn cmd_index(
         switch_model,
         std::sync::Arc::new(daemon_embedder),
         resolved_fingerprint,
+        if no_semantic {
+            None
+        } else {
+            user_embedding_cache()
+        },
     )
+}
+
+/// Disk space for vectors shared by all projects, from
+/// `CODESAGE_EMBEDDING_CACHE_MB`; 0 turns the cache off.
+fn embedding_cache_mb(configured: Option<&str>) -> u64 {
+    const DEFAULT_MB: u64 = 1024;
+    match configured.map(|value| value.trim().parse::<u64>()) {
+        None => DEFAULT_MB,
+        Some(Ok(mb)) => mb.min(1 << 20),
+        Some(Err(_)) => {
+            tracing::warn!(
+                "invalid CODESAGE_EMBEDDING_CACHE_MB (want whole megabytes); using {DEFAULT_MB}"
+            );
+            DEFAULT_MB
+        }
+    }
+}
+
+/// The user's embedding cache; `None` when it is off or cannot be opened, which
+/// only means that every chunk is embedded.
+pub(crate) fn user_embedding_cache() -> Option<EmbeddingCache> {
+    let mb = embedding_cache_mb(std::env::var("CODESAGE_EMBEDDING_CACHE_MB").ok().as_deref());
+    if mb == 0 {
+        return None;
+    }
+    let path = codesage_storage::embedding_cache::default_path(
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )?;
+    EmbeddingCache::open(&path, mb << 20)
+        .inspect_err(|error| {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "embedding cache unavailable; embedding every chunk"
+            );
+        })
+        .ok()
+}
+
+/// Put `cache` in front of `embedder` for the table `db` has open. `full` passes
+/// refresh the cache without trusting it.
+pub(crate) fn with_embedding_cache(
+    embedder: Box<dyn TextEmbedder>,
+    cache: Option<EmbeddingCache>,
+    db: &Database,
+    full: bool,
+) -> Box<dyn TextEmbedder> {
+    // Without a recorded dimension no cached vector can be checked against the table.
+    match (cache, db.recorded_semantic_dim().ok().flatten()) {
+        (Some(cache), Some(dim)) => Box::new(CachedEmbedder::new(embedder, cache, dim, !full)),
+        _ => embedder,
+    }
 }
 
 /// Make `new` the project's embedding model, unless the setting changed since
@@ -566,6 +623,7 @@ fn cmd_index_at(
     switch_model: Option<&str>,
     connect_daemon: std::sync::Arc<DaemonConnector>,
     resolve_fp: fn(&Database, &EmbeddingConfig, usize) -> Result<SemanticFingerprint>,
+    embedding_cache: Option<EmbeddingCache>,
 ) -> Result<()> {
     // Lock before loading models or opening the DB. Wait for the watcher because
     // it never maps features; hooks must not stamp a skipped index as successful.
@@ -608,6 +666,7 @@ fn cmd_index_at(
     } else {
         let (db, embedder, fingerprint) =
             open_index_db_and_embedder_with(&root, full, &emb_config, connect_daemon, resolve_fp)?;
+        let embedder = with_embedding_cache(embedder, embedding_cache, &db, full);
         (db, Some((embedder, fingerprint)))
     };
 
@@ -1676,6 +1735,7 @@ mod tests {
                 Some((Box::new(Vectors { fail }) as Box<dyn TextEmbedder>, 4))
             }),
             fixed_fp,
+            None,
         )
     }
 
@@ -1799,6 +1859,7 @@ mod tests {
                 Some((Box::new(client) as Box<dyn TextEmbedder>, dim))
             }),
             test_fp,
+            None,
         )
         .expect("verbose unflagged index with TOML batch_size=257 must succeed through daemon");
         handle.join().unwrap();
@@ -1819,6 +1880,7 @@ mod tests {
             None,
             Arc::new(|_, _| None),
             test_fp,
+            None,
         )
         .expect_err("private fallback must still reject invalid TOML batch_size = 257");
         assert!(

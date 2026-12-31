@@ -306,6 +306,7 @@ dependencies = [
  "libc",
  "rayon",
  "regex",
+ "rusqlite",
  "schemars",
  "serde",
  "serde_json",
@@ -361,6 +362,7 @@ dependencies = [
  "libc",
  "rusqlite",
  "serde_json",
+ "sha2",
  "tempfile",
  "tracing",
 ]

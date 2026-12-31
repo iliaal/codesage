@@ -149,7 +149,100 @@ impl TextEmbedder for LazyEmbedder {
         self.ensure(announced)?.embed_batch(texts)
     }
 }
-use codesage_storage::{Database, SemanticAttestation};
+/// Serve texts embedded before from the user's [`EmbeddingCache`] and send only
+/// the others to `inner`. A cache that fails is dropped for the rest of the pass:
+/// it can cost time, never an index.
+pub struct CachedEmbedder {
+    inner: Box<dyn TextEmbedder>,
+    cache: Option<EmbeddingCache>,
+    dim: usize,
+    /// A full rebuild repairs vectors nobody noticed are wrong, so it writes the
+    /// cache and does not read it.
+    read: bool,
+    /// Set once the pass names the setup its vectors belong to; until then
+    /// nothing is read or written.
+    identity: Option<String>,
+}
+
+impl CachedEmbedder {
+    pub fn new(
+        inner: Box<dyn TextEmbedder>,
+        cache: EmbeddingCache,
+        dim: usize,
+        read: bool,
+    ) -> Self {
+        Self {
+            inner,
+            cache: Some(cache),
+            dim,
+            read,
+            identity: None,
+        }
+    }
+
+    fn give_up_on_cache(&mut self, action: &str, error: &anyhow::Error) {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "{action} the embedding cache failed; continuing without it"
+        );
+        self.cache = None;
+    }
+}
+
+impl TextEmbedder for CachedEmbedder {
+    fn prepare(&mut self, files_to_embed: usize) -> Result<()> {
+        self.inner.prepare(files_to_embed)
+    }
+
+    fn bind_fingerprint(&mut self, expected: &SemanticFingerprint) -> Result<()> {
+        self.inner.bind_fingerprint(expected)?;
+        self.identity = Some(expected.as_str().to_string());
+        Ok(())
+    }
+
+    fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let Some(identity) = self.identity.clone() else {
+            return self.inner.embed_batch(texts);
+        };
+        let mut vectors: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
+        if self.read
+            && let Some(cache) = &self.cache
+        {
+            match cache.get(&identity, Some(self.dim), texts) {
+                Ok(found) => vectors = found,
+                Err(error) => self.give_up_on_cache("reading", &error),
+            }
+        }
+        let missing: Vec<usize> = (0..texts.len())
+            .filter(|&index| vectors[index].is_none())
+            .collect();
+        tracing::debug!(
+            cached = texts.len() - missing.len(),
+            embedding = missing.len(),
+            "embedding cache"
+        );
+        if !missing.is_empty() {
+            let to_embed: Vec<&str> = missing.iter().map(|&index| texts[index]).collect();
+            let fresh = self.inner.embed_batch(&to_embed)?;
+            ensure!(
+                fresh.len() == to_embed.len(),
+                "embedder returned {} vectors for {} texts",
+                fresh.len(),
+                to_embed.len()
+            );
+            if let Some(cache) = &mut self.cache
+                && let Err(error) = cache.put(&identity, &to_embed, &fresh)
+            {
+                self.give_up_on_cache("writing", &error);
+            }
+            for (index, vector) in missing.into_iter().zip(fresh) {
+                vectors[index] = Some(vector);
+            }
+        }
+        Ok(vectors.into_iter().flatten().collect())
+    }
+}
+use codesage_storage::{Database, EmbeddingCache, SemanticAttestation};
 use rayon::prelude::*;
 
 use codesage_parser::discover::DiscoveryReport;
@@ -1041,6 +1134,141 @@ mod tests {
                 batches: 0,
             }) as Box<dyn TextEmbedder>)
         }))
+    }
+
+    /// Vectors that depend on the text, and a record of every text embedded.
+    struct TextVectors(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl TextEmbedder for TextVectors {
+        fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            self.0
+                .lock()
+                .unwrap()
+                .extend(texts.iter().map(|text| (*text).to_string()));
+            Ok(texts
+                .iter()
+                .map(|text| embedding(text.bytes().map(f32::from).sum::<f32>() / 7.0))
+                .collect())
+        }
+    }
+
+    /// One incremental or full pass over `root`; returns the texts it embedded.
+    fn cached_pass(
+        root: &Path,
+        db: &Database,
+        cache: &Path,
+        fingerprint: &SemanticFingerprint,
+        full: bool,
+    ) -> Vec<String> {
+        let embedded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut embedder = CachedEmbedder::new(
+            Box::new(TextVectors(embedded.clone())),
+            EmbeddingCache::open(cache, 64 << 20).unwrap(),
+            codesage_storage::db::DEFAULT_EMBEDDING_DIM,
+            !full,
+        );
+        let pass = if full {
+            semantic_full_index
+        } else {
+            semantic_incremental_index
+        };
+        pass(root, db, &mut embedder, &[], fingerprint, false).unwrap();
+        std::mem::take(&mut *embedded.lock().unwrap())
+    }
+
+    #[test]
+    fn a_moved_file_and_a_second_checkout_reuse_cached_vectors() {
+        let scratch = tempfile::tempdir().unwrap();
+        let cache = scratch.path().join("embeddings.db");
+        let write = |root: &Path, name: &str| {
+            std::fs::write(root.join(name), "fn a() {}\n").unwrap();
+        };
+        let first = tempfile::tempdir().unwrap();
+        write(first.path(), "a.rs");
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(
+            cached_pass(first.path(), &db, &cache, &test_fp(), false).len(),
+            1
+        );
+        let vectors = db.chunk_embeddings_for_file("a.rs").unwrap();
+
+        std::fs::rename(first.path().join("a.rs"), first.path().join("moved.rs")).unwrap();
+        assert!(cached_pass(first.path(), &db, &cache, &test_fp(), false).is_empty());
+        assert_eq!(db.chunk_embeddings_for_file("moved.rs").unwrap(), vectors);
+        assert!(db.chunk_embeddings_for_file("a.rs").unwrap().is_empty());
+
+        let second = tempfile::tempdir().unwrap();
+        write(second.path(), "a.rs");
+        std::fs::write(second.path().join("new.rs"), "fn new() {}\n").unwrap();
+        let other = Database::open_in_memory().unwrap();
+        assert_eq!(
+            cached_pass(second.path(), &other, &cache, &test_fp(), false),
+            ["fn new() {}\n"]
+        );
+        assert_eq!(other.chunk_embeddings_for_file("a.rs").unwrap(), vectors);
+        assert_eq!(
+            other.semantic_fingerprint().unwrap().as_deref(),
+            Some(test_fp().as_str())
+        );
+    }
+
+    #[test]
+    fn another_setup_and_a_full_rebuild_do_not_read_the_cache() {
+        let scratch = tempfile::tempdir().unwrap();
+        let cache = scratch.path().join("embeddings.db");
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.rs"), "fn a() {}\n").unwrap();
+        // A vector nobody noticed is wrong.
+        EmbeddingCache::open(&cache, 64 << 20)
+            .unwrap()
+            .put(test_fp().as_str(), &["fn a() {}\n"], &[embedding(-1.0)])
+            .unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(
+            cached_pass(root.path(), &db, &cache, &other_fp(), false).len(),
+            1
+        );
+        let db = Database::open_in_memory().unwrap();
+        assert!(cached_pass(root.path(), &db, &cache, &test_fp(), false).is_empty());
+        assert_eq!(
+            db.chunk_embeddings_for_file("a.rs").unwrap()[0].1,
+            embedding(-1.0)
+        );
+
+        assert_eq!(
+            cached_pass(root.path(), &db, &cache, &test_fp(), true).len(),
+            1
+        );
+        let repaired = db.chunk_embeddings_for_file("a.rs").unwrap();
+        assert_ne!(repaired[0].1, embedding(-1.0));
+        let db = Database::open_in_memory().unwrap();
+        assert!(cached_pass(root.path(), &db, &cache, &test_fp(), false).is_empty());
+        assert_eq!(db.chunk_embeddings_for_file("a.rs").unwrap(), repaired);
+    }
+
+    #[test]
+    fn a_broken_cache_costs_time_and_not_the_pass() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("embeddings.db");
+        let cache = EmbeddingCache::open(&path, 64 << 20).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE vectors")
+            .unwrap();
+        let embedded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut embedder = CachedEmbedder::new(
+            Box::new(TextVectors(embedded.clone())),
+            cache,
+            codesage_storage::db::DEFAULT_EMBEDDING_DIM,
+            true,
+        );
+        embedder.bind_fingerprint(&test_fp()).unwrap();
+        for _ in 0..2 {
+            let vectors = embedder.embed_batch(&["a", "b"]).unwrap();
+            assert_eq!(vectors.len(), 2);
+        }
+        assert_eq!(*embedded.lock().unwrap(), ["a", "b", "a", "b"]);
     }
 
     #[test]

@@ -23,5 +23,8 @@ tree-sitter.workspace = true
 tempfile = "3"
 jsonc-parser = { version = "0.34", features = ["preserve_order"] }
 
+[dev-dependencies]
+rusqlite.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
