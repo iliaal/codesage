@@ -35,6 +35,8 @@ fn l2_to_score(distance: f32) -> f32 {
 }
 
 const RERANK_OVERFETCH: usize = 5;
+const MORE_FILES_MIN_LIMIT: usize = 10;
+const MORE_FILES_TARGET_LIMIT: usize = 20;
 
 /// Bound deep-pagination retrieval/reranking; large explicit limits may exceed
 /// this cap. Deeper pages can return fewer or no results.
@@ -798,6 +800,14 @@ pub fn search_page_with_rerank_defaults(
 ) -> Result<SearchResults> {
     let limit = req.limit.unwrap_or(10);
     let offset = req.offset.unwrap_or(0);
+    let name_more = req.name_more_files
+        && offset == 0
+        && (MORE_FILES_MIN_LIMIT..MORE_FILES_TARGET_LIMIT).contains(&limit);
+    let rank_limit = if name_more {
+        MORE_FILES_TARGET_LIMIT
+    } else {
+        limit
+    };
     let languages = req.languages.as_deref();
     let path_patterns = req.paths.as_deref();
     let path_filter = path_patterns.map(path_globset).transpose()?;
@@ -817,12 +827,12 @@ pub fn search_page_with_rerank_defaults(
 
     let embedding_bytes = embedding_to_bytes(query_embedding);
 
-    let page_window = limit.saturating_add(offset);
+    let page_window = rank_limit.saturating_add(offset);
     // Cap the candidate pool so a deep `offset` can't balloon the cross-encoder
     // workload, while still honoring a large explicit `limit`.
     let semantic_fetch = page_window
         .saturating_mul(overfetch)
-        .min(limit.max(MAX_SEMANTIC_FETCH));
+        .min(rank_limit.max(MAX_SEMANTIC_FETCH));
 
     let (hybrid_gate, gate_error) = match hybrid_mode() {
         HybridMode::Always => (true, None),
@@ -1090,7 +1100,7 @@ pub fn search_page_with_rerank_defaults(
     apply_mention_anchor(
         &mut results,
         &req.query,
-        limit.saturating_mul(overfetch),
+        rank_limit.saturating_mul(overfetch),
         offset,
         mention_anchor_enabled(),
     );
@@ -1100,15 +1110,28 @@ pub fn search_page_with_rerank_defaults(
         "Disabled, later page, or no eligible unambiguous mention in the anchor window",
     );
 
-    apply_offset_and_limit(&mut results, offset, limit);
+    apply_offset_and_limit(&mut results, offset, rank_limit);
+
+    let mut more_files = Vec::new();
+    if name_more && results.len() > limit {
+        let tail = results.split_off(limit);
+        let mut seen: HashSet<&str> = results.iter().map(|r| r.file_path.as_str()).collect();
+        for row in &tail {
+            if seen.insert(row.file_path.as_str()) {
+                more_files.push(row.file_path.clone());
+            }
+        }
+    }
 
     let scores: Vec<f32> = results.iter().map(|r| r.score).collect();
     let cliff = relevance_cliff(&scores);
     if req.adaptive_limit && cliff.confidence == SearchConfidence::High {
         results.truncate(cliff.cut);
+        more_files.clear();
     }
     Ok(SearchResults {
         results,
+        more_files,
         lexical_fallback_reason,
         confidence: Some(cliff.confidence),
         margin_pct: Some(cliff.drop_pct),
@@ -3324,6 +3347,233 @@ mod hybrid_tests {
     }
 
     #[test]
+    fn search_page_more_files_ranks_like_limit_20_and_deduplicates_tail() {
+        let db = Database::open_in_memory().unwrap();
+        for i in 0..60usize {
+            let path = format!("d{i:02}/f{i:02}.rs");
+            let body = if i == 55 {
+                "fn item_55() { /* promoted_from_pool_20 */ }".to_string()
+            } else {
+                format!("fn item_{i:02}() {{}}")
+            };
+            db.insert_chunks(
+                &path,
+                "rust",
+                &[(&body, 1, 5, mk_embedding(i as f32 * 0.005).as_slice())],
+            )
+            .unwrap();
+        }
+        // Extra chunk in a top-10 file landing in places 11..20 (must be excluded from more_files)
+        // and two chunks from the same tail file (must be deduplicated).
+        db.insert_chunks(
+            "d00/f00.rs",
+            "rust",
+            &[(
+                "fn item_00_extra() {}",
+                20,
+                25,
+                mk_embedding(11.5 * 0.005).as_slice(),
+            )],
+        )
+        .unwrap();
+        db.insert_chunks(
+            "dup/shared.rs",
+            "rust",
+            &[
+                (
+                    "fn shared_a() {}",
+                    1,
+                    5,
+                    mk_embedding(12.25 * 0.005).as_slice(),
+                ),
+                (
+                    "fn shared_b() {}",
+                    10,
+                    15,
+                    mk_embedding(12.75 * 0.005).as_slice(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let emb = mk_embedding(0.0);
+        let mk_rerank =
+            |seen: std::sync::Arc<std::sync::atomic::AtomicUsize>| -> RerankFn<'static> {
+                Box::new(move |_q, docs| {
+                    seen.store(docs.len(), std::sync::atomic::Ordering::SeqCst);
+                    Ok(docs
+                        .iter()
+                        .map(|d| {
+                            if d.contains("promoted_from_pool_20") {
+                                10.0
+                            } else {
+                                0.0
+                            }
+                        })
+                        .collect())
+                })
+            };
+
+        let seen_20 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut req_20 = search_req("find matching item");
+        req_20.limit = Some(20);
+        let page_20 = search_page(&db, &emb, Some(mk_rerank(seen_20.clone())), &req_20).unwrap();
+        assert_eq!(page_20.results.len(), 20);
+        assert!(page_20.more_files.is_empty());
+        assert_eq!(page_20.results[0].file_path, "d55/f55.rs");
+
+        let seen_more = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut req_more = search_req("find matching item");
+        req_more.limit = None; // defaults to 10
+        req_more.name_more_files = true;
+        let page_more =
+            search_page(&db, &emb, Some(mk_rerank(seen_more.clone())), &req_more).unwrap();
+
+        assert_eq!(
+            seen_more.load(std::sync::atomic::Ordering::SeqCst),
+            seen_20.load(std::sync::atomic::Ordering::SeqCst),
+            "name_more_files must rerank the full limit-20 candidate pool"
+        );
+        assert_eq!(page_more.results.len(), 10);
+        let row_keys = |rows: &[SearchResult]| -> Vec<(String, u32, u32)> {
+            rows.iter()
+                .map(|r| (r.file_path.clone(), r.start_line, r.score.to_bits()))
+                .collect()
+        };
+        assert_eq!(
+            row_keys(&page_more.results),
+            row_keys(&page_20.results[..10])
+        );
+
+        let in_rows: HashSet<&str> = page_20.results[..10]
+            .iter()
+            .map(|r| r.file_path.as_str())
+            .collect();
+        let mut seen_tail = in_rows;
+        let expected_more: Vec<String> = page_20.results[10..20]
+            .iter()
+            .filter(|r| seen_tail.insert(r.file_path.as_str()))
+            .map(|r| r.file_path.clone())
+            .collect();
+        assert_eq!(page_more.more_files, expected_more);
+        assert!(!page_more.more_files.contains(&"d00/f00.rs".to_string()));
+        assert_eq!(
+            page_more
+                .more_files
+                .iter()
+                .filter(|p| p.as_str() == "dup/shared.rs")
+                .count(),
+            1
+        );
+
+        let page_scores: Vec<f32> = page_more.results.iter().map(|r| r.score).collect();
+        let expected_cliff = relevance_cliff(&page_scores);
+        assert_eq!(page_more.confidence, Some(expected_cliff.confidence));
+        assert_eq!(page_more.margin_pct, Some(expected_cliff.drop_pct));
+        assert_eq!(page_more.cliff_at, Some(expected_cliff.cut));
+
+        // Flag off keeps today's smaller limit-10 pool (50 docs, misses chunk 55) and no more_files.
+        let seen_off = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_off = search_req("find matching item");
+        let page_off = search_page(&db, &emb, Some(mk_rerank(seen_off.clone())), &req_off).unwrap();
+        assert_eq!(seen_off.load(std::sync::atomic::Ordering::SeqCst), 50);
+        assert!(page_off.more_files.is_empty());
+        assert!(page_off.results.iter().all(|r| r.file_path != "d55/f55.rs"));
+    }
+
+    #[test]
+    fn search_page_more_files_boundaries_anchor_window_and_adaptive_cut() {
+        let db = Database::open_in_memory().unwrap();
+        for i in 0..25usize {
+            let path = format!("d{i:02}/f{i:02}.rs");
+            let body = format!("fn worker_{i:02}() {{}}");
+            let dist = if i == 0 {
+                0.0
+            } else {
+                0.11 + (i - 1) as f32 * 0.01
+            };
+            db.insert_chunks(
+                &path,
+                "rust",
+                &[(&body, 1, 5, mk_embedding(dist).as_slice())],
+            )
+            .unwrap();
+        }
+        let emb = mk_embedding(0.0);
+
+        for (limit, offset, expected_more) in [
+            (5, 0, 0),
+            (9, 0, 0),
+            (10, 0, 10),
+            (19, 0, 1),
+            (20, 0, 0),
+            (10, 10, 0),
+        ] {
+            let mut req = search_req("locate worker");
+            req.limit = Some(limit);
+            req.offset = Some(offset);
+            req.name_more_files = true;
+            let page = search_page(&db, &emb, None, &req).unwrap();
+            assert_eq!(page.results.len(), limit, "limit={limit} offset={offset}");
+            assert_eq!(
+                page.more_files.len(),
+                expected_more,
+                "limit={limit} offset={offset}: {:?}",
+                page.more_files
+            );
+        }
+
+        // Mention anchor window expands to limit-20 when name_more_files is active.
+        let mention_query = "crash in d15/f15.rs";
+        let mut req_off = search_req(mention_query);
+        req_off.limit = Some(10);
+        let page_off = search_page(&db, &emb, None, &req_off).unwrap();
+        assert!(page_off.results.iter().all(|r| r.file_path != "d15/f15.rs"));
+
+        let mut req_on = search_req(mention_query);
+        req_on.limit = Some(10);
+        req_on.name_more_files = true;
+        let page_on = search_page(&db, &emb, None, &req_on).unwrap();
+        assert_eq!(page_on.results[1].file_path, "d15/f15.rs");
+        assert!(!page_on.more_files.contains(&"d15/f15.rs".to_string()));
+
+        // Adaptive cut clears more_files when the cliff cuts the page.
+        let rerank: RerankFn = Box::new(|_q, docs| {
+            Ok(docs
+                .iter()
+                .map(|d| {
+                    if d.contains("worker_00") || d.contains("worker_01") {
+                        10.0
+                    } else {
+                        0.0
+                    }
+                })
+                .collect())
+        });
+        let mut req_cut = search_req("locate worker");
+        req_cut.limit = Some(10);
+        req_cut.adaptive_limit = true;
+        req_cut.name_more_files = true;
+        let cut = search_page(&db, &emb, Some(rerank), &req_cut).unwrap();
+        assert_eq!(cut.confidence, Some(SearchConfidence::High));
+        assert_eq!(cut.results.len(), 2);
+        assert!(
+            cut.more_files.is_empty(),
+            "adaptive cut must clear more_files"
+        );
+
+        // A flat page with adaptive_limit does not cut and keeps more_files.
+        let mut req_flat = search_req("locate worker");
+        req_flat.limit = Some(10);
+        req_flat.adaptive_limit = true;
+        req_flat.name_more_files = true;
+        let flat = search_page(&db, &emb, None, &req_flat).unwrap();
+        assert_eq!(flat.confidence, Some(SearchConfidence::Low));
+        assert_eq!(flat.results.len(), 10);
+        assert_eq!(flat.more_files.len(), 10);
+    }
+
+    #[test]
     fn search_bm25_returns_chunks_containing_rare_literal() {
         let db = Database::open_in_memory().unwrap();
         seed_chunks(&db);
@@ -3529,6 +3779,7 @@ mod hybrid_tests {
             languages: None,
             paths: None,
             adaptive_limit: false,
+            name_more_files: false,
         }
     }
 
@@ -6154,6 +6405,7 @@ mod mention_anchor_pipeline_tests {
             languages: None,
             paths: None,
             adaptive_limit: false,
+            name_more_files: false,
         }
     }
 
@@ -6225,6 +6477,7 @@ mod explanation_tests {
             paths: None,
             adaptive_limit: false,
             explain: false,
+            name_more_files: false,
         }
     }
 

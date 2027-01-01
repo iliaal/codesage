@@ -141,6 +141,7 @@ pub fn export_context_with_rerank_defaults(
         paths: None,
         adaptive_limit: false,
         explain: false,
+        name_more_files: false,
     };
     let primary =
         search_with_rerank_defaults(db, query_embedding, rerank, rerank_defaults, &search_req)?;

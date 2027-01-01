@@ -1386,6 +1386,7 @@ fn run(cli: Cli) -> Result<()> {
                 paths: path,
                 adaptive_limit,
                 explain,
+                name_more_files: true,
             },
             json,
         ),
@@ -1832,6 +1833,7 @@ mod tests {
                     paths: None,
                     explain: false,
                     adaptive_limit: false,
+                    name_more_files: false,
                 };
                 codesage_graph::search_page(db, &query, None, &req)
             },
@@ -1928,6 +1930,7 @@ mod tests {
                     paths: None,
                     explain: false,
                     adaptive_limit: false,
+                    name_more_files: false,
                 };
                 codesage_graph::search_page(db, &query, None, &req)
             },
@@ -2247,6 +2250,7 @@ mod tests {
                 paths: None,
                 adaptive_limit: false,
                 explain: false,
+                name_more_files: false,
             };
             Ok(codesage_graph::search_page(db, query, None, &request)?.results)
         });

@@ -178,52 +178,72 @@ pub(crate) fn cmd_search(req: SearchRequest, json: bool) -> Result<()> {
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&page)?);
-    } else if page.results.is_empty() {
-        println!("No results found for '{query}'");
     } else {
-        let results = &page.results;
-        for r in results {
-            let preview: String = r.content.chars().take(120).collect();
-            let preview = preview.replace('\n', " ");
-            println!(
-                "{:.1}% {}:{}-{} ({}) {}",
-                r.score * 100.0,
-                r.file_path,
-                r.start_line,
-                r.end_line,
-                r.language,
-                preview
-            );
-            if let Some(trace) = &r.trace {
-                for entry in trace {
-                    let before = entry
-                        .before
-                        .map_or_else(|| "admitted".into(), |score| format!("{score:.6}"));
-                    println!(
-                        "  {}: {} -> {:.6} ({})",
-                        entry.stage, before, entry.after, entry.reason
-                    );
-                    if let Some(signals) = &entry.signals {
-                        println!("    {}", serde_json::to_string(signals)?);
-                    }
+        print!("{}", format_search_human(query, &page)?);
+    }
+    Ok(())
+}
+
+fn format_search_human(query: &str, page: &codesage_protocol::SearchResults) -> Result<String> {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    if page.results.is_empty() {
+        writeln!(&mut out, "No results found for '{query}'")?;
+        return Ok(out);
+    }
+    let results = &page.results;
+    for r in results {
+        let preview: String = r.content.chars().take(120).collect();
+        let preview = preview.replace('\n', " ");
+        writeln!(
+            &mut out,
+            "{:.1}% {}:{}-{} ({}) {}",
+            r.score * 100.0,
+            r.file_path,
+            r.start_line,
+            r.end_line,
+            r.language,
+            preview
+        )?;
+        if let Some(trace) = &r.trace {
+            for entry in trace {
+                let before = entry
+                    .before
+                    .map_or_else(|| "admitted".into(), |score| format!("{score:.6}"));
+                writeln!(
+                    &mut out,
+                    "  {}: {} -> {:.6} ({})",
+                    entry.stage, before, entry.after, entry.reason
+                )?;
+                if let Some(signals) = &entry.signals {
+                    writeln!(&mut out, "    {}", serde_json::to_string(signals)?)?;
                 }
             }
         }
-        // Suppress a natural single-row cliff, but explain rows removed by --adaptive-limit.
-        if results.len() < 2 && page.margin_pct == Some(0) {
-            return Ok(());
-        }
-        if let (Some(confidence), Some(margin), Some(cliff_at)) =
-            (page.confidence, page.margin_pct, page.cliff_at)
-        {
-            let label = match confidence {
-                codesage_protocol::SearchConfidence::High => "high",
-                codesage_protocol::SearchConfidence::Low => "low",
-            };
-            println!("confidence: {label} (largest drop {margin}%, cliff after row {cliff_at})");
-        }
     }
-    Ok(())
+    if !page.more_files.is_empty() {
+        writeln!(
+            &mut out,
+            "Also ranked (files only): {}",
+            page.more_files.join(", ")
+        )?;
+    }
+    // Suppress a natural single-row cliff, but explain rows removed by --adaptive-limit.
+    if !(results.len() < 2 && page.margin_pct == Some(0))
+        && let (Some(confidence), Some(margin), Some(cliff_at)) =
+            (page.confidence, page.margin_pct, page.cliff_at)
+    {
+        let label = match confidence {
+            codesage_protocol::SearchConfidence::High => "high",
+            codesage_protocol::SearchConfidence::Low => "low",
+        };
+        writeln!(
+            &mut out,
+            "confidence: {label} (largest drop {margin}%, cliff after row {cliff_at})"
+        )?;
+    }
+    Ok(out)
 }
 
 pub(crate) fn cmd_dependencies(file: &str, detail: &str, json: bool) -> Result<()> {
@@ -1160,6 +1180,58 @@ mod tests {
         assert_eq!(
             parse_search_language(Some("rust")).unwrap(),
             Some(Language::Rust)
+        );
+    }
+
+    #[test]
+    fn format_search_human_prints_more_files_including_single_row_pages() {
+        let row = |path: &str, score: f32| codesage_protocol::SearchResult {
+            file_path: path.into(),
+            language: Language::Rust,
+            content: "fn item() {}".into(),
+            start_line: 1,
+            end_line: 3,
+            score,
+            symbols: Vec::new(),
+            trace: None,
+        };
+        let single = codesage_protocol::SearchResults {
+            results: vec![row("src/a.rs", 0.9)],
+            more_files: vec!["src/b.rs".into(), "src/c.rs".into()],
+            lexical_fallback_reason: None,
+            confidence: Some(codesage_protocol::SearchConfidence::Low),
+            margin_pct: Some(0),
+            cliff_at: Some(1),
+        };
+        let single_out = format_search_human("item", &single).unwrap();
+        assert!(
+            single_out.contains("Also ranked (files only): src/b.rs, src/c.rs\n"),
+            "{single_out}"
+        );
+        assert!(!single_out.contains("confidence:"), "{single_out}");
+
+        let multi = codesage_protocol::SearchResults {
+            results: vec![row("src/a.rs", 0.9), row("src/d.rs", 0.5)],
+            more_files: vec!["src/b.rs".into(), "src/c.rs".into()],
+            lexical_fallback_reason: None,
+            confidence: Some(codesage_protocol::SearchConfidence::High),
+            margin_pct: Some(44),
+            cliff_at: Some(1),
+        };
+        let multi_out = format_search_human("item", &multi).unwrap();
+        assert!(
+            multi_out.contains("Also ranked (files only): src/b.rs, src/c.rs\nconfidence: high"),
+            "{multi_out}"
+        );
+
+        let empty_more = codesage_protocol::SearchResults {
+            more_files: Vec::new(),
+            ..single
+        };
+        assert!(
+            !format_search_human("item", &empty_more)
+                .unwrap()
+                .contains("Also ranked")
         );
     }
 

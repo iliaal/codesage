@@ -495,6 +495,7 @@ fn search_handles_private_method_names_with_hash() {
                 paths: None,
                 adaptive_limit: false,
                 explain: true,
+                name_more_files: false,
             },
         )
         .unwrap();
@@ -520,6 +521,7 @@ fn search_handles_private_method_names_with_hash() {
                 paths: None,
                 adaptive_limit: false,
                 explain: false,
+                name_more_files: false,
             },
         )
         .unwrap();

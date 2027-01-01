@@ -506,6 +506,82 @@ fn semantic_search_detail_preserves_rows_and_full_source_recovery() {
     assert!(compact_rows.iter().all(|row| row.get("content").is_none()));
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn semantic_search_more_files_survives_detail_levels_and_respects_tight_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fixture(&root);
+    {
+        let db = Database::open_for_model(
+            &root.join(".codesage/index.db"),
+            &codesage_embed::model::init_embedder().unwrap(),
+            4,
+        )
+        .unwrap();
+        for i in 0..24usize {
+            let path = format!("rank/d{i:02}/f{i:02}.rs");
+            let full_path = root.join(&path);
+            std::fs::create_dir_all(full_path.parent().unwrap()).unwrap();
+            let body = format!(
+                "pub fn ranked_item_{i:02}() {{ /* {} */ }}\n",
+                "payload ".repeat(40)
+            );
+            std::fs::write(&full_path, &body).unwrap();
+            let emb = [0.1 + i as f32 * 0.02, 0.2, 0.3, 0.4];
+            db.insert_chunks(&path, "rust", &[(&body, 1, 1, &emb)])
+                .unwrap();
+        }
+    }
+    let mut server = Server::start(Some("0.1,0.2,0.3,0.4"));
+
+    let standard = server.call(&root, "search", json!({"query": "ranked item"}));
+    assert_eq!(rows(&standard, "results", "standard search").len(), 10);
+    let expected_more = standard["more_files"]
+        .as_array()
+        .expect("default limit-10 search must emit more_files")
+        .clone();
+    assert!(!expected_more.is_empty());
+
+    for detail in ["compact", "full"] {
+        let resp = server.call(
+            &root,
+            "search",
+            json!({"query": "ranked item", "detail": detail}),
+        );
+        assert_eq!(
+            resp["more_files"],
+            json!(expected_more),
+            "more_files must survive detail={detail}: {resp}"
+        );
+    }
+
+    let tight = server.call(
+        &root,
+        "search",
+        json!({"query": "ranked item", "budget_tokens": 256}),
+    );
+    let bytes = tight.to_string().len();
+    assert!(
+        bytes <= 1024,
+        "tight search exceeded 1024 bytes: {bytes}: {tight}"
+    );
+    assert!(tight["cost"]["bytes"].as_u64().unwrap() <= 1024);
+    assert!(tight["cost"].get("budget_exceeded").is_none());
+
+    for args in [
+        json!({"query": "ranked item", "limit": 5}),
+        json!({"query": "ranked item", "limit": 20}),
+        json!({"query": "ranked item", "limit": 10, "offset": 10}),
+    ] {
+        let resp = server.call(&root, "search", args.clone());
+        assert!(
+            resp.get("more_files").is_none(),
+            "unexpected more_files for {args}: {resp}"
+        );
+    }
+}
+
 #[test]
 fn list_dependencies_distinguishes_trailing_space_file_handles() {
     let dir = tempfile::tempdir().unwrap();
