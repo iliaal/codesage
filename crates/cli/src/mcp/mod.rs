@@ -5,6 +5,7 @@ mod dispatch;
 mod edit_check;
 pub(crate) mod envelope;
 pub(crate) mod error;
+mod file_digests;
 pub(crate) mod framing;
 mod help;
 mod ledger;

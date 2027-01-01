@@ -3,9 +3,13 @@ use ort::session::Session;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokenizers::Tokenizer;
 
+use crate::config::{wants_coreml, wants_cuda};
 use crate::model::{load_onnx_session, max_seq_length};
 
 const RERANK_BATCH: usize = 32;
+/// The CPU gains nothing from a batch and pays for padding every pair to the
+/// longest one. Its scores are the same bits for any batch size.
+const CPU_RERANK_BATCH: usize = 1;
 /// Upper bound of a pin's token cap: the MiniLM cross-encoders have position
 /// embeddings for this many tokens.
 const RERANK_MAX_SEQ_LENGTH: usize = 512;
@@ -14,6 +18,7 @@ pub struct Reranker {
     session: Session,
     tokenizer: Tokenizer,
     has_token_type_ids: bool,
+    batch_size: usize,
     shape_logged: AtomicBool,
 }
 
@@ -33,13 +38,14 @@ impl Reranker {
             session,
             tokenizer,
             has_token_type_ids,
+            batch_size: rerank_batch_size(device),
             shape_logged: AtomicBool::new(false),
         })
     }
 
     pub fn score_pairs(&mut self, query: &str, documents: &[&str]) -> Result<Vec<f32>> {
         crate::model::ensure_ort_runtime_unpoisoned()?;
-        score_in_batches(documents, RERANK_BATCH, |batch| {
+        score_in_batches(documents, self.batch_size, |batch| {
             self.score_batch(query, batch)
         })
     }
@@ -98,6 +104,14 @@ impl Reranker {
             }
             extract_relevance_scores(&shape[..], logits, batch_size)
         })
+    }
+}
+
+fn rerank_batch_size(device: &str) -> usize {
+    if wants_cuda(device) || wants_coreml(device) {
+        RERANK_BATCH
+    } else {
+        CPU_RERANK_BATCH
     }
 }
 
@@ -250,7 +264,10 @@ fn extract_relevance_scores(shape: &[i64], logits: &[f32], batch_size: usize) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_relevance_scores, score_in_batches, validate_reranker_output_metadata};
+    use super::{
+        extract_relevance_scores, rerank_batch_size, score_in_batches,
+        validate_reranker_output_metadata,
+    };
     use ort::value::{Shape, SymbolicDimensions, TensorElementType, ValueType};
 
     fn tensor_type(ty: TensorElementType, dims: &[i64]) -> ValueType {
@@ -322,6 +339,27 @@ mod tests {
             err.to_string().contains("byte length") || err.to_string().contains("overflow"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn only_the_cpu_scores_pairs_one_by_one() {
+        for (device, expected) in [
+            ("cpu", 1),
+            ("CPU", 1),
+            ("gpu", 32),
+            ("cuda", 32),
+            ("coreml", 32),
+        ] {
+            assert_eq!(rerank_batch_size(device), expected, "{device}");
+        }
+        let mut sizes = Vec::new();
+        let scores = score_in_batches(&["a", "bb", "ccc"], rerank_batch_size("cpu"), |batch| {
+            sizes.push(batch.len());
+            Ok(batch.iter().map(|doc| doc.len() as f32).collect())
+        })
+        .unwrap();
+        assert_eq!(sizes, [1, 1, 1]);
+        assert_eq!(scores, [1.0, 2.0, 3.0]);
     }
 
     #[test]

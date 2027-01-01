@@ -3,6 +3,8 @@
 ### Changed
 
 - MCP `search` and `codesage search` with offset 0 and limit 10 to 19 rank to 20 rows and list deduplicated file paths from places after the page up to 20 in `more_files` (`Also ranked (files only): ...` in CLI human output). Coverage on 160 questions rose from 134 to 146, and median search time rose from about 250 to 440 ms.
+- The daemon keeps the content hash of files that did not change on disk instead of hashing every file an MCP answer names each time. Median time of a warm `search` without a reranker fell from 27.8 to 19.7 ms on a 2-core CPU without SHA instructions, with unchanged answers.
+- On CPU the reranker scores candidates one at a time instead of padding them in batches of 32, with the same scores. Median time of a warm `search` fell from 13.3 to 10.5 s on a 2-core CPU, and peak daemon memory from 2.2 GB to 370 MB.
 - `codesage index`: chunking a 10 MiB file that is one long line fell from 1.94 s to 41 ms, with unchanged chunks. The time grew with the square of the file size.
 - `codesage index` and the watcher keep embedding vectors in one cache per user and reuse them after a branch switch, in a new worktree or clone, and for a moved Rust or C file. Switching ripgrep back over 16 commits fell from 79.8 to 1.9 s on CPU (median of 10). `CODESAGE_EMBEDDING_CACHE_MB` sets its size (default 1024, 0 is off); `--full` does not read it.
 - Older CodeSage versions reject `index`, `find-symbol`, `dependencies` and other commands on indexes written by this release with an “upgrade codesage or rebuild the index” error. `describe` still runs.
