@@ -43,7 +43,15 @@ pub(super) fn receivers(
         r"(?m)^[ \t]*([A-Za-z_]\w*)(?:[ \t]*\.[ \t]*(prefix|url_prefix))?[ \t]*(?::[^=\n]+)?(?:\*\*|//|<<|>>|[+\-*/%@&|^])?=",
     )?;
     let mut assigned = BTreeSet::new();
+    let (mut depth, mut scanned) = (0, 0);
     for cap in assignments.captures_iter(source) {
+        let at = cap.get(1).expect("assignment target").start();
+        depth = bracket_depth(&source.as_bytes()[scanned..at], depth);
+        scanned = at;
+        // Inside brackets this is a keyword argument or a parameter.
+        if depth > 0 {
+            continue;
+        }
         let name = cap[1].to_string();
         if cap.get(2).is_some() || !assigned.insert(name.clone()) {
             ambiguous.insert(name);
@@ -98,7 +106,28 @@ pub(super) fn receivers(
         .collect())
 }
 
-fn keyword<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+/// Open-bracket depth after `code`, which starts and ends outside any string.
+fn bracket_depth(code: &[u8], mut depth: usize) -> usize {
+    let mut quote = None;
+    let mut escaped = false;
+    for &c in code {
+        match quote {
+            Some(_) if escaped => escaped = false,
+            Some(_) if c == b'\\' => escaped = true,
+            Some(q) if c == q || c == b'\n' => quote = None,
+            Some(_) => {}
+            None => match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            },
+        }
+    }
+    depth
+}
+
+pub(super) fn keyword<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().find_map(|arg| {
         let (key, value) = arg.split_once('=')?;
         (key.trim() == name).then(|| value.trim())
@@ -359,6 +388,61 @@ def users(): pass
 "#
             ),
             ["GET /hash#tag/users"]
+        );
+    }
+
+    #[test]
+    fn keyword_arguments_on_their_own_line_do_not_reassign_a_receiver() {
+        assert_eq!(
+            routes(
+                r#"
+from flask import Flask
+app = Flask(__name__)
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+)
+uvicorn.run(
+    app=app,
+)
+@app.route('/users')
+def users(): pass
+"#
+            ),
+            ["GET /users"]
+        );
+    }
+
+    #[test]
+    fn an_unrelated_multiline_decorator_keeps_the_pending_route() {
+        assert_eq!(
+            routes(
+                r#"
+from fastapi import FastAPI
+app = FastAPI()
+@app.get('/items')
+@cache(
+    expire=60,
+)
+async def items(): pass
+"#
+            ),
+            ["GET /items"]
+        );
+    }
+
+    #[test]
+    fn methods_is_read_from_its_own_argument() {
+        assert_eq!(
+            routes(
+                r#"
+from flask import Flask
+app = Flask(__name__)
+@app.route('/pay', endpoint='payment_methods', methods=['POST'])
+def pay(): pass
+"#
+            ),
+            ["POST /pay"]
         );
     }
 

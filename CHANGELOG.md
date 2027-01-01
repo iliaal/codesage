@@ -14,6 +14,7 @@
 - `recommend_tests` and `review_rehearsal` recognize inline Rust modules with indexed test-only cfg marks, including inner `#![cfg(test)]` and test-only `all(...)`, even when the module has no conventional test name. Local modules inside functions and out-of-line declarations do not become new inline targets; existing name and outer-attribute fallbacks remain.
 - Rust Cargo test filters retain enclosing inline module names. Supplemental indexed-only targets follow established commands instead of displacing the first suggestion, since additional cfg flags may be required.
 - `codesage dependencies`, file `impact`, `tests-for` and import cycles follow a JavaScript/TypeScript subpath import (`import { x } from '#utils/x'`) through the `imports` of the nearest `package.json`. They were left unresolved: 152 imports in Svelte and 85 in Vite.
+- `codesage map` keeps Flask and FastAPI routes when a call passes the application object as a keyword on its own line, an unrelated multi-line decorator sits above the handler, or another argument contains `methods`; a Django view wrapped in a decorator is named after the view. Single-quoted `pyproject.toml` names and scripts are read.
 
 ## [0.68.1] - 2026-12-29
 
