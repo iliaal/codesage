@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::db::embedding_from_bytes;
@@ -52,7 +52,15 @@ impl EmbeddingCache {
         let mut conn =
             Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // SQLite reports busy at once, without the busy handler, while another
+        // first open is switching the journal mode. The mode belongs to the
+        // file, so a connection that loses that race needs no switch of its own.
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(error) if error.sqlite_error_code() != Some(ErrorCode::DatabaseBusy) => {
+                return Err(error.into());
+            }
+            _ => {}
+        }
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         let version = |conn: &Connection| -> rusqlite::Result<i64> {
             conn.query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -293,6 +301,22 @@ mod tests {
             let found = cache.get("m", Some(8), &[&format!("text {row}")]).unwrap();
             assert_eq!(found, [Some(vec![row as f32; 8])]);
         }
+    }
+
+    #[test]
+    fn a_busy_journal_mode_switch_does_not_fail_the_open() {
+        let (directory, opened) = cache(LIMIT);
+        drop(opened);
+        let path = directory.path().join("c/e.db");
+        let holder = Connection::open(&path).unwrap();
+        holder
+            .pragma_update(None, "journal_mode", "DELETE")
+            .unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let cache = EmbeddingCache::open(&path, LIMIT).unwrap();
+
+        assert_eq!(cache.get("m", None, &["a"]).unwrap(), [None]);
     }
 
     #[test]

@@ -12,6 +12,7 @@
 ### Fixed
 
 - A model or ONNX Runtime file replaced while CodeSage hashes it is no longer recorded as verified under the new file's size and time.
+- Two runs that open a new embedding cache at the same moment no longer leave one of them without it (`database is locked`).
 - `scripts/leak-check.sh` reads `.git/info/leak-patterns.txt` in a linked worktree too, and scans a staged text file that replaces a binary one or is marked `-diff` or `binary`; `--all` no longer aborts when a new file is staged or when run from a subdirectory; a file with many matches or a `|` in its name no longer stops the report before the remaining files.
 - `recommend_tests` and `review_rehearsal` recognize inline Rust modules with indexed test-only cfg marks, including inner `#![cfg(test)]` and test-only `all(...)`, even when the module has no conventional test name. Local modules inside functions and out-of-line declarations do not become new inline targets; existing name and outer-attribute fallbacks remain.
 - Rust Cargo test filters retain enclosing inline module names. Supplemental indexed-only targets follow established commands instead of displacing the first suggestion, since additional cfg flags may be required.
