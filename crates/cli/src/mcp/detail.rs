@@ -517,8 +517,16 @@ pub(super) fn finish_response(
             tool,
             shortened.clone(),
         );
-        names_cut_silently =
-            plain["completeness"]["kind"] != "truncated" && plain["_meta"]["truncated"] != true;
+        names_cut_silently = true;
+        let omitted = untrimmed["more_files"].as_array().map_or(0, Vec::len);
+        let mut counted = plain.clone();
+        if count_omitted_names(&mut counted, omitted, envelope_enabled) {
+            stamp_cost(&mut counted, options, elapsed, Some(budget), notes);
+            if counted.to_string().len() + 16 <= budget {
+                plain = counted;
+                names_cut_silently = false;
+            }
+        }
         *value = plain;
     }
     let elapsed = elapsed + rendering.elapsed();
@@ -540,8 +548,9 @@ pub(super) fn finish_response(
             stamp_cost(&mut shorter, options, elapsed, Some(budget), notes);
             let fits = shorter.to_string().len() <= budget;
             // Nothing fits: a caller who asked for a budget gets the shortest answer.
-            let shortest =
-                level == Notes::Bare && options.budget_tokens.is_some() && !names_cut_silently;
+            let shortest = level == Notes::Bare
+                && options.budget_tokens.is_some()
+                && value.to_string().len() > budget;
             if fits || shortest {
                 *value = shorter;
                 names_cut_silently = false;
@@ -562,9 +571,27 @@ pub(super) fn finish_response(
     result
 }
 
+/// Add the dropped `more_files` to the counts of an answer that already lists
+/// what was trimmed. Returns false when there is no such list.
+fn count_omitted_names(value: &mut Value, omitted: usize, envelope_enabled: bool) -> bool {
+    let trimmed = if envelope_enabled {
+        "/completeness/recover/trimmed"
+    } else {
+        "/_meta/trimmed"
+    };
+    let Some(fields) = value.pointer_mut(trimmed).and_then(Value::as_array_mut) else {
+        return false;
+    };
+    fields.push(json!({"field": "/more_files", "returned": 0, "omitted": omitted}));
+    true
+}
+
 fn mark_truncated(value: &mut Value, envelope_enabled: bool) {
     if !envelope_enabled {
         value["_meta"]["truncated"] = json!(true);
+        return;
+    }
+    if value["completeness"]["kind"] == "truncated" {
         return;
     }
     value["completeness"]["kind"] = json!("truncated");
@@ -1481,6 +1508,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Cut results do not stand in for cut file names: both are counted.
+    #[test]
+    fn a_cut_search_counts_the_file_names_it_dropped() {
+        let names: Vec<_> = (0..6)
+            .map(|i| format!("crates/storage/src/db/overlay_{i}.rs"))
+            .collect();
+        let mut dropped = 0;
+        for envelope in [true, false] {
+            for pad in 0..160 {
+                let rows: Vec<_> = (0..10)
+                    .map(|i| {
+                        let path = format!("crates/graph/src/{}{i}.rs", "f".repeat(pad));
+                        let symbols: Vec<_> = (0..3)
+                            .map(|j| json!({"kind": "function", "name": format!("summary_{j}")}))
+                            .collect();
+                        json!({
+                            "handle": format!("chunk:{path}:1828-1849"),
+                            "file_path": path,
+                            "language": "rust",
+                            "start_line": 1828,
+                            "end_line": 1849,
+                            "score": 0.54 - i as f64 * 0.01,
+                            "symbols": symbols
+                        })
+                    })
+                    .collect();
+                let mut original = json!({
+                    "results": rows,
+                    "more_files": names,
+                    "confidence": "low",
+                    "margin_pct": 9,
+                    "cliff_at": 10,
+                    "tool": "search"
+                });
+                project(&mut original, Detail::Compact);
+                let answer = finish_with_budget("search", &original, "compact", 256, envelope);
+                let kept = answer["more_files"].as_array().map_or(0, Vec::len);
+                if kept == names.len() {
+                    continue;
+                }
+                dropped += 1;
+                let trimmed = if envelope {
+                    &answer["completeness"]["recover"]["trimmed"]
+                } else {
+                    &answer["_meta"]["trimmed"]
+                };
+                let omitted = trimmed.as_array().and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row["field"] == "/more_files")
+                        .map(|row| row["omitted"].clone())
+                });
+                assert_eq!(
+                    omitted,
+                    Some(json!(names.len() - kept)),
+                    "envelope={envelope} pad={pad}: {answer}"
+                );
+            }
+        }
+        assert!(dropped > 0, "the sweep must drop names");
     }
 
     /// The shape of `search "lookup symbols"` in CodeSage's own index.

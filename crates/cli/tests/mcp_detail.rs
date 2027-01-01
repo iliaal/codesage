@@ -999,7 +999,7 @@ fn first_legacy_budget_cut_discloses_counts_and_retry_without_an_envelope() {
     let result = server.call(
         root.path(),
         "find_references",
-        json!({"name":"leaf","budget_tokens":256}),
+        json!({"name":"leaf","budget_tokens":512}),
     );
     assert!(result.get("completeness").is_none(), "{result}");
     assert!(result.get("tool").is_none(), "{result}");
