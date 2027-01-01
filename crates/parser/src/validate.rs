@@ -9,16 +9,42 @@ use crate::parse::ts_language;
 /// Compile all queries and verify required captures and positional kind mappings.
 /// Aggregate failures by language and query kind for tests and `codesage doctor`.
 pub fn validate_all_queries() -> Result<()> {
+    validate_query_sources(
+        crate::extract::SYMBOL_QUERY_SOURCES,
+        crate::references::REF_QUERY_SOURCES,
+    )
+}
+
+/// Each language and the pattern count of its compiled query, or `None` if it failed to compile.
+type CompiledQueries = Vec<(Language, Option<usize>)>;
+
+fn validate_query_sources(
+    symbol_sources: &[(Language, &str)],
+    reference_sources: &[(Language, &str)],
+) -> Result<()> {
     let mut errors = Vec::new();
 
-    for &(lang, src) in crate::extract::SYMBOL_QUERY_SOURCES {
-        validate_one(lang, "symbol", src, &["name", "def"], &mut errors);
-    }
-    for &(lang, src) in crate::references::REF_QUERY_SOURCES {
-        validate_one(lang, "reference", src, &["ref"], &mut errors);
-    }
-    validate_pattern_counts(&mut errors);
-
+    // Compile each query once. Pattern checks run afterwards so their errors
+    // still follow all capture and compile errors.
+    let symbols: CompiledQueries = symbol_sources
+        .iter()
+        .map(|&(lang, src)| {
+            (
+                lang,
+                validate_one(lang, "symbol", src, &["name", "def"], &mut errors),
+            )
+        })
+        .collect();
+    let references: CompiledQueries = reference_sources
+        .iter()
+        .map(|&(lang, src)| {
+            (
+                lang,
+                validate_one(lang, "reference", src, &["ref"], &mut errors),
+            )
+        })
+        .collect();
+    validate_pattern_counts(&symbols, &references, &mut errors);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -58,8 +84,12 @@ const EXPECTED_REF_PATTERN_COUNTS: &[(Language, usize)] = &[
     (Language::Blood, 13),
 ];
 
-fn validate_pattern_counts(errors: &mut Vec<String>) {
-    for &(lang, src) in crate::extract::SYMBOL_QUERY_SOURCES {
+fn validate_pattern_counts(
+    symbols: &[(Language, Option<usize>)],
+    references: &[(Language, Option<usize>)],
+    errors: &mut Vec<String>,
+) {
+    for &(lang, actual) in symbols {
         let Some(&(_, expected)) = EXPECTED_SYMBOL_PATTERN_COUNTS
             .iter()
             .find(|(l, _)| *l == lang)
@@ -72,13 +102,13 @@ fn validate_pattern_counts(errors: &mut Vec<String>) {
         check_patterns(
             lang,
             "symbol",
-            src,
+            actual,
             expected,
             crate::extract::kind_map_for(lang),
             errors,
         );
     }
-    for &(lang, src) in crate::references::REF_QUERY_SOURCES {
+    for &(lang, actual) in references {
         let Some(&(_, expected)) = EXPECTED_REF_PATTERN_COUNTS.iter().find(|(l, _)| *l == lang)
         else {
             errors.push(format!(
@@ -89,7 +119,7 @@ fn validate_pattern_counts(errors: &mut Vec<String>) {
         check_patterns(
             lang,
             "reference",
-            src,
+            actual,
             expected,
             crate::references::ref_kind_map_for(lang),
             errors,
@@ -103,17 +133,14 @@ fn validate_pattern_counts(errors: &mut Vec<String>) {
 fn check_patterns<K>(
     lang: Language,
     kind: &str,
-    src: &str,
+    actual: Option<usize>,
     expected: usize,
     kind_map: fn(usize) -> Option<K>,
     errors: &mut Vec<String>,
 ) {
-    let ts = ts_language(lang);
-    let query = match Query::new(&ts, src) {
-        Ok(q) => q,
-        Err(_) => return, // compile failure already reported by validate_one
+    let Some(actual) = actual else {
+        return; // compile failure already reported by validate_one
     };
-    let actual = query.pattern_count();
     if actual != expected {
         errors.push(format!(
             "{lang:?} {kind} query has {actual} patterns but the count table says {expected}: \
@@ -131,23 +158,37 @@ fn check_patterns<K>(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn compile_query(lang: Language, src: &str) -> Result<Query, tree_sitter::QueryError> {
+    #[cfg(test)]
+    COMPILATIONS.with(|count| count.set(count.get() + 1));
+    Query::new(&ts_language(lang), src)
+}
+
 fn validate_one(
     lang: Language,
     kind: &str,
     src: &str,
     required_captures: &[&str],
     errors: &mut Vec<String>,
-) {
-    let ts = ts_language(lang);
-    match Query::new(&ts, src) {
+) -> Option<usize> {
+    match compile_query(lang, src) {
         Ok(query) => {
             for cap in required_captures {
                 if query.capture_index_for_name(cap).is_none() {
                     errors.push(format!("{lang:?} {kind} query missing @{cap} capture"));
                 }
             }
+            Some(query.pattern_count())
         }
-        Err(e) => errors.push(format!("{lang:?} {kind} query failed to compile: {e}")),
+        Err(e) => {
+            errors.push(format!("{lang:?} {kind} query failed to compile: {e}"));
+            None
+        }
     }
 }
 
@@ -208,6 +249,326 @@ mod tests {
     fn pattern_counts_match_the_kind_maps() {
         if let Err(e) = validate_all_queries() {
             panic!("pattern-count gate failed:\n{e:#}");
+        }
+    }
+
+    #[test]
+    fn reports_compile_capture_and_pattern_errors_in_order() {
+        let symbols = [
+            (
+                Language::Python,
+                "(function_definition name: (identifier) @name) @def",
+            ),
+            (Language::Python, "("),
+            (Language::Python, "(function_definition) @other"),
+        ];
+        let references = [
+            (Language::Python, "("),
+            (
+                Language::Python,
+                "(identifier) @name (identifier) @name (identifier) @name (identifier) @name",
+            ),
+        ];
+        let error = validate_query_sources(&symbols, &references)
+            .unwrap_err()
+            .to_string();
+        let compile_error = Query::new(&ts_language(Language::Python), "(")
+            .unwrap_err()
+            .to_string();
+        let expected = [
+            format!("Python symbol query failed to compile: {compile_error}"),
+            "Python symbol query missing @name capture".to_string(),
+            "Python symbol query missing @def capture".to_string(),
+            format!("Python reference query failed to compile: {compile_error}"),
+            "Python reference query missing @ref capture".to_string(),
+            "Python symbol query has 1 patterns but the count table says 2: update the .scm file, the kind map, and the table together".to_string(),
+            "Python symbol query has 1 patterns but the count table says 2: update the .scm file, the kind map, and the table together".to_string(),
+            "Python reference query has 4 patterns but the count table says 14: update the .scm file, the kind map, and the table together".to_string(),
+        ];
+        assert_eq!(
+            error,
+            format!(
+                "{} query validation failure(s):\n{}",
+                expected.len(),
+                expected.join("\n")
+            )
+        );
+        assert!(validate_query_sources(&[], &[]).is_ok());
+    }
+
+    #[test]
+    fn checks_every_mapped_pattern_and_distinguishes_zero_from_compile_failure() {
+        fn only_first(i: usize) -> Option<usize> {
+            (i == 0).then_some(i)
+        }
+        let mut errors = Vec::new();
+        check_patterns(Language::Python, "symbol", None, 0, only_first, &mut errors);
+        assert!(errors.is_empty());
+        check_patterns(
+            Language::Python,
+            "symbol",
+            Some(0),
+            0,
+            only_first,
+            &mut errors,
+        );
+        assert!(errors.is_empty());
+        check_patterns(
+            Language::Python,
+            "symbol",
+            Some(0),
+            1,
+            only_first,
+            &mut errors,
+        );
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("Python symbol query has 0 patterns"));
+        errors.clear();
+        check_patterns(
+            Language::Python,
+            "reference",
+            Some(3),
+            3,
+            only_first,
+            &mut errors,
+        );
+        assert_eq!(
+            errors,
+            [
+                "Python reference query pattern 1 maps to no kind (silently skipped): add a kind-map arm",
+                "Python reference query pattern 2 maps to no kind (silently skipped): add a kind-map arm",
+            ]
+        );
+        errors.clear();
+        assert_eq!(
+            validate_one(Language::Python, "symbol", "", &[], &mut errors),
+            Some(0)
+        );
+        assert_eq!(
+            validate_one(Language::Python, "symbol", "(", &[], &mut errors),
+            None
+        );
+    }
+
+    #[test]
+    fn compiles_each_query_once() {
+        COMPILATIONS.with(|count| count.set(0));
+        validate_all_queries().unwrap();
+        let expected =
+            crate::extract::SYMBOL_QUERY_SOURCES.len() + crate::references::REF_QUERY_SOURCES.len();
+        assert_eq!(COMPILATIONS.with(|count| count.get()), expected);
+
+        COMPILATIONS.with(|count| count.set(0));
+        assert!(
+            validate_query_sources(
+                &[(Language::Python, "(")],
+                &[
+                    (Language::Python, ""),
+                    (Language::Python, "(identifier) @ref")
+                ],
+            )
+            .is_err()
+        );
+        assert_eq!(COMPILATIONS.with(|count| count.get()), 3);
+    }
+
+    /// Compare with the original two-pass validator, which compiled every query twice.
+    #[test]
+    fn matches_two_pass_validation_on_modified_queries() {
+        let symbols = crate::extract::SYMBOL_QUERY_SOURCES;
+        let references = crate::references::REF_QUERY_SOURCES;
+        let normalize = |r: Result<()>| r.map_err(|e| e.to_string());
+        let mut cases = 0;
+        let mut failures = 0;
+        let mut compare = |s: &[(Language, &str)], r: &[(Language, &str)]| {
+            let current = normalize(validate_query_sources(s, r));
+            assert_eq!(current, normalize(legacy_validate_query_sources(s, r)));
+            cases += 1;
+            if current.is_err() {
+                failures += 1;
+            }
+        };
+        compare(symbols, references);
+        compare(&[], &[]);
+        // Rotate through the input classes so every language and both query groups
+        // are covered in a small number of cases.
+        for offset in 0..2 {
+            let change = |table: &[(Language, &'static str)], shift: usize| {
+                let mut changed: Vec<(Language, String)> = table
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(lang, src))| {
+                        let replacement = match (i + offset + shift) % 7 {
+                            0 => src.to_string(),
+                            1 => String::new(),
+                            2 => "   ".to_string(),
+                            3 => "(".to_string(),
+                            4 => "(_) @extra".to_string(),
+                            5 => format!("{src}\n(_) @extra"),
+                            _ => src.replace('@', "@x"),
+                        };
+                        (lang, replacement)
+                    })
+                    .collect();
+                if offset == 1 {
+                    changed.reverse();
+                }
+                changed
+            };
+            let changed_symbols = change(symbols, 0);
+            let changed_references = change(references, 3);
+            let cs: Vec<_> = changed_symbols
+                .iter()
+                .map(|(l, q)| (*l, q.as_str()))
+                .collect();
+            let cr: Vec<_> = changed_references
+                .iter()
+                .map(|(l, q)| (*l, q.as_str()))
+                .collect();
+            compare(&cs, &cr);
+        }
+        // Small queries against every language.
+        for replacement in [
+            "",
+            "   ",
+            "(",
+            "(identifier) @ref",
+            "(_) @extra",
+            "(_ @name) @def",
+        ] {
+            let s: Vec<_> = symbols
+                .iter()
+                .map(|&(lang, _)| (lang, replacement))
+                .collect();
+            let r: Vec<_> = references
+                .iter()
+                .rev()
+                .map(|&(lang, _)| (lang, replacement))
+                .collect();
+            compare(&s, &r);
+        }
+        assert_eq!(cases, 10);
+        assert!(failures > 0);
+    }
+
+    // Original two-pass implementation, retained as the differential oracle.
+    fn legacy_validate_query_sources(
+        symbol_sources: &[(Language, &str)],
+        reference_sources: &[(Language, &str)],
+    ) -> Result<()> {
+        let mut errors = Vec::new();
+        for &(lang, src) in symbol_sources {
+            legacy_validate_one(lang, "symbol", src, &["name", "def"], &mut errors);
+        }
+        for &(lang, src) in reference_sources {
+            legacy_validate_one(lang, "reference", src, &["ref"], &mut errors);
+        }
+        legacy_validate_pattern_counts(symbol_sources, reference_sources, &mut errors);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            bail!(
+                "{} query validation failure(s):\n{}",
+                errors.len(),
+                errors.join("\n")
+            )
+        }
+    }
+
+    fn legacy_validate_pattern_counts(
+        symbol_sources: &[(Language, &str)],
+        reference_sources: &[(Language, &str)],
+        errors: &mut Vec<String>,
+    ) {
+        for &(lang, src) in symbol_sources.iter() {
+            let Some(&(_, expected)) = EXPECTED_SYMBOL_PATTERN_COUNTS
+                .iter()
+                .find(|(l, _)| *l == lang)
+            else {
+                errors.push(format!(
+                    "{lang:?} symbol query missing from EXPECTED_SYMBOL_PATTERN_COUNTS"
+                ));
+                continue;
+            };
+            legacy_check_patterns(
+                lang,
+                "symbol",
+                src,
+                expected,
+                crate::extract::kind_map_for(lang),
+                errors,
+            );
+        }
+        for &(lang, src) in reference_sources.iter() {
+            let Some(&(_, expected)) = EXPECTED_REF_PATTERN_COUNTS.iter().find(|(l, _)| *l == lang)
+            else {
+                errors.push(format!(
+                    "{lang:?} reference query missing from EXPECTED_REF_PATTERN_COUNTS"
+                ));
+                continue;
+            };
+            legacy_check_patterns(
+                lang,
+                "reference",
+                src,
+                expected,
+                crate::references::ref_kind_map_for(lang),
+                errors,
+            );
+        }
+    }
+
+    /// One query's share of the positional contract: the compiled pattern count
+    /// must equal the table, and every index below it must map to a kind (a
+    /// pattern no map arm covers is silently skipped at extraction time).
+    fn legacy_check_patterns<K>(
+        lang: Language,
+        kind: &str,
+        src: &str,
+        expected: usize,
+        kind_map: fn(usize) -> Option<K>,
+        errors: &mut Vec<String>,
+    ) {
+        let ts = ts_language(lang);
+        let query = match Query::new(&ts, src) {
+            Ok(q) => q,
+            Err(_) => return, // compile failure already reported by validate_one
+        };
+        let actual = query.pattern_count();
+        if actual != expected {
+            errors.push(format!(
+                "{lang:?} {kind} query has {actual} patterns but the count table says {expected}: \
+                 update the .scm file, the kind map, and the table together"
+            ));
+            return;
+        }
+        for i in 0..actual {
+            if kind_map(i).is_none() {
+                errors.push(format!(
+                    "{lang:?} {kind} query pattern {i} maps to no kind (silently skipped): \
+                     add a kind-map arm"
+                ));
+            }
+        }
+    }
+
+    fn legacy_validate_one(
+        lang: Language,
+        kind: &str,
+        src: &str,
+        required_captures: &[&str],
+        errors: &mut Vec<String>,
+    ) {
+        let ts = ts_language(lang);
+        match Query::new(&ts, src) {
+            Ok(query) => {
+                for cap in required_captures {
+                    if query.capture_index_for_name(cap).is_none() {
+                        errors.push(format!("{lang:?} {kind} query missing @{cap} capture"));
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("{lang:?} {kind} query failed to compile: {e}")),
         }
     }
 }
