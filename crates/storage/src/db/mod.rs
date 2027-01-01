@@ -44,7 +44,8 @@ pub use semantic::{
 };
 pub use sidecar_verdicts::PathSidecarVerdicts;
 pub use structural::{
-    DefinitionSite, FingerprintInput, ImportPairs, PythonPackageProbes, StoredFingerprint,
+    DefinitionSite, FingerprintInput, ImportPairs, PathImport, PythonPackageProbes,
+    StoredFingerprint,
 };
 
 /// Reject unknown stored enums as typed conversion errors; never relabel schema skew.

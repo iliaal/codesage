@@ -1164,13 +1164,15 @@ pub fn list_dependencies_batch(db: &Database, file_paths: &[&str]) -> Result<Vec
     let all_refs = db.file_import_references()?;
     let indexed: HashSet<String> = db.all_file_paths()?.into_iter().collect();
     let aliases = crate::bundle::JsAliases::load(db)?;
-    let pairs = all_refs
-        .iter()
-        .map(|row| {
-            let spec = aliases.effective(row.kind, &row.to_name, &row.from_file)?;
-            Ok((row.from_file.clone(), spec.into_owned()))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut pairs = Vec::with_capacity(all_refs.len());
+    for row in &all_refs {
+        pairs.extend(
+            aliases
+                .of_row(row)?
+                .iter()
+                .map(|spec| (row.from_file.clone(), spec.into_owned())),
+        );
+    }
     let modules = crate::rust_modules::RustModules::from_imports(db, &pairs)?;
     let go = if file_paths.iter().any(|path| path.ends_with(".go")) {
         crate::go_modules::GoModules::load(db, indexed.iter().map(String::as_str))?

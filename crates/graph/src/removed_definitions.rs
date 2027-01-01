@@ -18,6 +18,7 @@ use codesage_features::trust_boundary::JavaTypeContext;
 use codesage_parser::detect::detect_language;
 use codesage_parser::discover::{MAX_INDEXABLE_FILE_BYTES, content_hash};
 use codesage_parser::source::read_indexable_file;
+use codesage_protocol::js_paths::JsLoad;
 use codesage_protocol::{
     FileInfo, Language, Reference, ReferenceKind, ReviewObjection, ReviewSeverity, Symbol,
     Visibility,
@@ -456,17 +457,23 @@ fn broken_caller(
             .and_then(|source| js_named_import_source(row, source))
     {
         let aliases = crate::bundle::JsAliases::load(before.0)?;
-        let specifier = aliases.effective(ReferenceKind::Import, specifier, &row.from_file)?;
-        for path in crate::bundle::path_import_candidates(&specifier, &row.from_file) {
-            if before.0.file_id_for_path(&path)?.is_some() {
-                if path == symbol.file_path {
-                    // This named binding cannot resolve through a glob source
-                    // already checked for the missing export.
-                    survivors.retain(|s| {
-                        s.file_path == row.from_file || !sources.contains(&s.file_path)
-                    });
+        // The source of an `import` statement.
+        let load = Some(JsLoad::Import);
+        for spec in aliases
+            .effective(ReferenceKind::Import, specifier, &row.from_file, load)?
+            .iter()
+        {
+            for path in crate::bundle::path_import_candidates(&spec, &row.from_file) {
+                if before.0.file_id_for_path(&path)?.is_some() {
+                    if path == symbol.file_path {
+                        // This named binding cannot resolve through a glob source
+                        // already checked for the missing export.
+                        survivors.retain(|s| {
+                            s.file_path == row.from_file || !sources.contains(&s.file_path)
+                        });
+                    }
+                    break;
                 }
-                break;
             }
         }
     }
@@ -2264,6 +2271,31 @@ mod tests {
         let objection = removed(&db, root.path(), &["lib.js"]).expect("broken named imports");
         assert_eq!(objection.severity, ReviewSeverity::High);
         assert_eq!(objection.files, ["u1.js", "u2.js"]);
+    }
+
+    #[test]
+    fn a_removed_export_behind_a_package_target_with_types_is_reported() {
+        let (root, path) = repo(&[
+            (
+                "package.json",
+                r##"{ "imports": { "#lib": { "types": "./api.d.ts", "default": "./lib.js" } } }"##,
+            ),
+            ("api.d.ts", "export declare const v: number;\n"),
+            (
+                "lib.js",
+                "export * from './b.js';\nexport function used() {}\n",
+            ),
+            ("b.js", "function used() {}\nexport function other() {}\n"),
+            (
+                "u1.js",
+                "import { other } from './b.js';\nimport { used } from '#lib';\nexport function f1() { other(); used(); }\n",
+            ),
+        ]);
+        let db = Database::open_read_only(&path).unwrap();
+        write(root.path(), "lib.js", "export * from './b.js';\n");
+        let objection = removed(&db, root.path(), &["lib.js"]).expect("broken named import");
+        assert_eq!(objection.severity, ReviewSeverity::High);
+        assert_eq!(objection.files, ["u1.js"]);
     }
 
     #[test]

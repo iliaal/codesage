@@ -502,6 +502,75 @@ mod tests {
     }
 
     #[test]
+    fn an_edited_file_takes_the_package_target_of_each_load_it_writes() {
+        let root = tempfile::tempdir().unwrap();
+        for (path, source) in [
+            (
+                "package.json",
+                r##"{ "name": "app", "imports": { "#lib": { "types": "./lib.d.ts", "require": "./lib.cjs", "import": "./lib.mjs" }, "#dir": ["./sub", "./lib.mjs"], "#near": ["./su", "./lib.cjs"] } }"##,
+            ),
+            ("main.js", "module.exports = 1;\n"),
+            ("lib.d.ts", "export declare const lib: number;\n"),
+            ("lib.cjs", "exports.lib = 1;\n"),
+            ("lib.mjs", "export const lib = 1;\n"),
+            ("lib.cts", "export const lib = 2;\n"),
+            ("lib.mts", "export const lib = 2;\n"),
+            ("sub/x.js", "export const x = 1;\n"),
+        ] {
+            std::fs::create_dir_all(root.path().join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.path().join(path), source).unwrap();
+        }
+        let path = root.path().join("index.sqlite");
+        let db = Database::open(&path).unwrap();
+        crate::full_index(root.path(), &db, &[], false).unwrap();
+        drop(db);
+        let mut cache = WorkingTreeOverlayCache::default();
+        for (source, runtime) in [
+            ("const { lib } = require('#lib');\n", "file:lib.cjs"),
+            ("import { lib } from '#lib';\n", "file:lib.mjs"),
+        ] {
+            std::fs::write(root.path().join("main.js"), source).unwrap();
+            let db = Database::open_read_only(&path).unwrap();
+            let _snapshot = db.read_snapshot().unwrap();
+            let report = cache.apply(root.path(), &db, Some(1));
+            assert_eq!(report.state, OverlayState::Overlay, "{report:?}");
+            let imports = crate::list_dependencies(&db, "main.js").unwrap().imports;
+            assert_eq!(imports.len(), 2, "{source}: {imports:?}");
+            assert!(
+                imports.iter().any(|to| to == "file:lib.d.ts"),
+                "{imports:?}"
+            );
+            assert!(
+                imports.iter().any(|to| to == runtime),
+                "{source}: {imports:?}"
+            );
+        }
+
+        // Both ways in one file, each edge with its own laziness.
+        let source =
+            "import { lib } from '#lib';\nexport const f = () => require('#lib').lib + lib;\n";
+        std::fs::write(root.path().join("main.js"), source).unwrap();
+        let db = Database::open_read_only(&path).unwrap();
+        let _snapshot = db.read_snapshot().unwrap();
+        let report = cache.apply(root.path(), &db, Some(1));
+        assert_eq!(report.state, OverlayState::Overlay, "{report:?}");
+        let pairs = crate::file_import_pairs(&db).unwrap();
+        let pair = |to: &str| [("main.js".to_string(), to.to_string())];
+        assert_eq!(pairs.eager, pair("lib.mjs"));
+        assert_eq!(pairs.lazy_only, pair("lib.cjs"));
+
+        // A directory ends the search, and `su` isn't one.
+        let source = "import '#dir';\nimport '#near';\n";
+        std::fs::write(root.path().join("main.js"), source).unwrap();
+        let db = Database::open_read_only(&path).unwrap();
+        let _snapshot = db.read_snapshot().unwrap();
+        let report = cache.apply(root.path(), &db, Some(1));
+        assert_eq!(report.state, OverlayState::Overlay, "{report:?}");
+        let pairs = crate::file_import_pairs(&db).unwrap();
+        assert_eq!(pairs.eager, pair("lib.cjs"));
+    }
+
+    #[test]
     fn edits_replace_definitions_references_and_hash_without_writing_main() {
         let (root, path) = indexed(&[(
             "src/lib.rs",

@@ -1,10 +1,12 @@
 //! Recorded `tsconfig*.json` / `jsconfig*.json` module-resolution settings
-//! and `package.json` subpath `imports`.
+//! and what `package.json` and `pnpm-workspace.yaml` files map.
 
 use std::sync::Arc;
 
 use anyhow::Result;
-use codesage_protocol::js_paths::{JsImportMappings, JsPathConfig, JsPathConfigs};
+use codesage_protocol::js_paths::{
+    JsFileLoads, JsImportLoads, JsImportMapping, JsImportMappings, JsPathConfig, JsPathConfigs,
+};
 use rusqlite::params;
 
 use super::Database;
@@ -16,6 +18,32 @@ pub(super) struct JsPathMemo {
     /// Table reads performed, for tests that bound them.
     loads: usize,
     mapping_loads: usize,
+}
+
+/// The `loads` column: 1 for a file that an `import` runs, 2 for `require`,
+/// and 4 and 8 for one that only gives them types.
+fn load_bits(loads: JsFileLoads) -> i64 {
+    [
+        loads.runs.imported,
+        loads.runs.required,
+        loads.types.imported,
+        loads.types.required,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(bit, set)| i64::from(set) << bit)
+    .sum()
+}
+
+fn loads_of_bits(bits: i64) -> JsFileLoads {
+    let pair = |shift: u32| JsImportLoads {
+        imported: bits >> shift & 1 != 0,
+        required: bits >> shift & 2 != 0,
+    };
+    JsFileLoads {
+        runs: pair(0),
+        types: pair(2),
+    }
 }
 
 impl Database {
@@ -138,9 +166,13 @@ impl Database {
         Ok(stale.unwrap_or(true))
     }
 
-    /// Replace the stored import mappings when they differ, and clear the
-    /// stale flag; see [`Self::replace_js_path_configs`].
-    pub fn replace_js_import_mappings(&self, rows: &[(String, String, String)]) -> Result<()> {
+    /// Replace the stored import mappings, sorted `(importer, specifier,
+    /// mapping)` rows, when they differ, and clear the stale flag; see
+    /// [`Self::replace_js_path_configs`].
+    pub fn replace_js_import_mappings(
+        &self,
+        rows: &[(String, String, JsImportMapping)],
+    ) -> Result<()> {
         if self.stored_js_import_mappings()? == rows {
             if self.js_aliases_stale()? {
                 self.set_js_aliases_stale(false)?;
@@ -151,10 +183,11 @@ impl Database {
         let result = self.execute_batch(|db| {
             db.conn.execute("DELETE FROM js_import_mappings", [])?;
             let mut stmt = db.conn.prepare_cached(
-                "INSERT OR REPLACE INTO js_import_mappings (importer, spec, mapped) VALUES (?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO js_import_mappings (importer, spec, mapped, loads) VALUES (?1, ?2, ?3, ?4)",
             )?;
-            for (importer, spec, mapped) in rows {
-                stmt.execute(params![importer, spec, mapped])?;
+            for (importer, spec, mapping) in rows {
+                let loads = mapping.file_for.map_or(0, load_bits);
+                stmt.execute(params![importer, spec, mapping.specifier, loads])?;
             }
             db.set_js_aliases_stale(false)
         });
@@ -162,19 +195,27 @@ impl Database {
         result
     }
 
-    fn stored_js_import_mappings(&self) -> Result<Vec<(String, String, String)>> {
-        let exists: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'js_import_mappings')",
+    fn stored_js_import_mappings(&self) -> Result<Vec<(String, String, JsImportMapping)>> {
+        let (exists, has_loads): (bool, bool) = self.conn.query_row(
+            "SELECT COUNT(*) > 0, COALESCE(MAX(name = 'loads'), 0) FROM pragma_table_info('js_import_mappings')",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if !exists {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT importer, spec, mapped FROM js_import_mappings ORDER BY importer, spec",
-        )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        let loads = if has_loads { "loads" } else { "0" };
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT importer, spec, mapped, {loads} FROM js_import_mappings ORDER BY importer, spec, mapped"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            let loads: i64 = row.get(3)?;
+            let mapping = JsImportMapping {
+                specifier: row.get(2)?,
+                file_for: (loads != 0).then(|| loads_of_bits(loads)),
+            };
+            Ok((row.get(0)?, row.get(1)?, mapping))
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -246,13 +287,30 @@ mod tests {
     #[test]
     fn import_mappings_round_trip_and_load_once_per_generation() {
         let db = Database::open_in_memory().unwrap();
-        let rows = vec![("src/a.ts".to_string(), "@/b".to_string(), "./b".to_string())];
+        let pair = |imported, required| JsImportLoads { imported, required };
+        let loads = |runs, types| Some(JsFileLoads { runs, types });
+        let none = pair(false, false);
+        let mappings = [
+            ("./b.d.ts", loads(none, pair(true, true))),
+            ("./b.js", loads(pair(true, false), none)),
+            ("./b.ts", loads(pair(false, true), pair(true, false))),
+            ("./c.cjs", loads(pair(false, true), none)),
+            ("./d", None),
+            ("./e.ts", loads(pair(true, false), pair(false, true))),
+        ]
+        .map(|(specifier, file_for)| JsImportMapping {
+            specifier: specifier.to_string(),
+            file_for,
+        });
+        let rows = mappings
+            .clone()
+            .map(|mapping| ("src/a.ts".to_string(), "@/b".to_string(), mapping));
         db.replace_js_import_mappings(&rows).unwrap();
         let before = db.js_import_mapping_loads();
         for _ in 0..10 {
             assert_eq!(
                 db.js_import_mappings().unwrap().get("src/a.ts", "@/b"),
-                Some("./b")
+                Some(&mappings[..])
             );
         }
         assert_eq!(db.js_import_mapping_loads() - before, 1);

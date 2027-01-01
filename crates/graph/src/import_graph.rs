@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Result;
 use codesage_storage::Database;
-use codesage_storage::db::ImportPairs;
+use codesage_storage::db::{ImportPairs, PathImport};
 
 use codesage_protocol::ReferenceKind;
 
-use crate::bundle::{JsAliases, resolved_path_import_candidates};
+use crate::bundle::{JsAliases, is_declaration_file, resolved_path_import_candidates};
 use crate::go_modules::GoFileHeaders;
 
 /// Every cross-file import pair, partitioned by whether any load-time
@@ -28,13 +28,19 @@ pub fn file_import_pairs(db: &Database) -> Result<ImportPairs> {
     if !path_refs.is_empty() {
         let files: HashSet<String> = db.all_file_paths()?.into_iter().collect();
         let aliases = JsAliases::load(db)?;
-        let go_modules = if path_refs.iter().any(|(from, _, _)| from.ends_with(".go")) {
+        let go_modules = if path_refs.iter().any(|import| import.from.ends_with(".go")) {
             crate::go_modules::GoModules::load(db, files.iter().map(String::as_str))?
         } else {
             crate::go_modules::GoModules::default()
         };
         let mut go_headers = GoFileHeaders::default();
-        for (from, spec, lazy_only) in path_refs {
+        for PathImport {
+            from,
+            spec,
+            load,
+            lazy_only,
+        } in path_refs
+        {
             codesage_protocol::work::checkpoint()?;
             if from.ends_with(".go") {
                 let targets = go_modules.targets(&from, &spec);
@@ -48,9 +54,13 @@ pub fn file_import_pairs(db: &Database) -> Result<ImportPairs> {
                 }
                 continue;
             }
-            let spec = aliases.effective(ReferenceKind::Import, &spec, &from)?;
-            if let Some(to) = loaded_target(&spec, &from, &files) {
-                pairs.add(from, to, lazy_only);
+            for spec in aliases
+                .effective(ReferenceKind::Import, &spec, &from, Some(load))?
+                .running()
+            {
+                if let Some(to) = loaded_target(&spec, &from, &files) {
+                    pairs.add(from.clone(), to, lazy_only);
+                }
             }
         }
     }
@@ -68,12 +78,6 @@ fn loaded_target(spec: &str, from: &str, indexed: &HashSet<String>) -> Option<St
     resolved_path_import_candidates(spec, from, indexed)
         .into_iter()
         .find(|candidate| !is_declaration_file(candidate) && indexed.contains(candidate))
-}
-
-fn is_declaration_file(path: &str) -> bool {
-    [".d.ts", ".d.mts", ".d.cts"]
-        .iter()
-        .any(|suffix| path.ends_with(suffix))
 }
 
 /// `(from, to) -> lazy_only`; a load-time directive on any route clears it.

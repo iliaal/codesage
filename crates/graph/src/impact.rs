@@ -810,7 +810,7 @@ enum FileImportShape {
     /// among `PathMatched` rows, its slot in `WalkCache::path_targets`.
     PathMatched(u32),
     /// A JavaScript/TypeScript relative specifier, or an alias stored with
-    /// its relative form; listed in `js_targets` by its joined path.
+    /// its relative forms; listed in `js_targets` by each joined path.
     JsPath,
     /// A Go import indexed by its package directory in `go_targets`.
     GoPackage,
@@ -835,8 +835,9 @@ impl FileImports {
                 codesage_parser::detect::detect_language(std::path::Path::new(&row.from_file)),
                 Some(codesage_protocol::Language::C | codesage_protocol::Language::Cpp)
             );
-            let spec = aliases.effective(row.kind, &row.to_name, &row.from_file)?;
-            let spec = spec.as_ref();
+            let specs = aliases.of_row(row)?;
+            let first = specs.iter().next();
+            let spec = first.as_deref().unwrap_or(&row.to_name);
             shapes.push(
                 if crate::python_bindings::is_python_file(db, &row.from_file)? {
                     FileImportShape::Python
@@ -874,13 +875,15 @@ impl FileImports {
                 } else if crate::bundle::is_js_importer(&row.from_file)
                     && crate::bundle::is_relative_specifier(spec)
                 {
-                    match crate::bundle::js_relative_join(spec, &row.from_file) {
-                        Some(joined) => {
+                    let mut shape = FileImportShape::NoFile;
+                    for spec in specs.iter() {
+                        if let Some(joined) = crate::bundle::js_relative_join(&spec, &row.from_file)
+                        {
                             js_targets.entry(joined).or_default().push(index);
-                            FileImportShape::JsPath
+                            shape = FileImportShape::JsPath;
                         }
-                        None => FileImportShape::NoFile,
                     }
+                    shape
                 } else if crate::bundle::import_ref_may_target_file(spec, &row.from_file) {
                     path_rows += 1;
                     FileImportShape::PathMatched(

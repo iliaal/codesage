@@ -432,7 +432,7 @@ fn package_workspace_patterns(pkg: &Value) -> Vec<String> {
 }
 
 /// Read quoted or unquoted list entries under the top-level `packages:` key.
-fn parse_pnpm_workspace(source: &str) -> Vec<String> {
+pub fn parse_pnpm_workspace(source: &str) -> Vec<String> {
     let mut patterns = Vec::new();
     let mut in_packages = false;
     let key_re = Regex::new(r"^\s*-\s*['\x22]?([^'\x22\s]+)['\x22]?\s*$").unwrap();
@@ -441,8 +441,11 @@ fn parse_pnpm_workspace(source: &str) -> Vec<String> {
             Some(i) => &raw_line[..i],
             None => raw_line,
         };
-        // Top-level key changes when the first column is non-whitespace.
-        if line.starts_with(|c: char| !c.is_whitespace() && c != '\u{FEFF}') {
+        // Top-level key changes when the first column is non-whitespace, except
+        // that a list may sit at the same indentation as its key.
+        if line.starts_with(|c: char| !c.is_whitespace() && c != '\u{FEFF}')
+            && !line.starts_with("- ")
+        {
             in_packages = line.trim_start().starts_with("packages:");
             continue;
         }
@@ -1878,6 +1881,16 @@ const App = () => (
         assert_eq!(
             api.test_command.as_deref(),
             Some("npm --prefix packages/api run test")
+        );
+    }
+
+    #[test]
+    fn pnpm_packages_may_sit_at_the_indentation_of_their_key() {
+        assert_eq!(
+            parse_pnpm_workspace(
+                "packages:\n- 'a/*'\n- '!a/b' # out\n\ncatalog:\n- c\n---\n  - d\n"
+            ),
+            ["a/*", "!a/b"]
         );
     }
 

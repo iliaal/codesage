@@ -271,14 +271,18 @@ fn resolve_site(
             }
         }
     } else {
-        let spec = indexed
-            .js_paths
-            .effective(row.kind, &row.to_name, &row.from_file)?;
-        files.extend(crate::bundle::indexed_path_import_candidates(
-            &spec,
-            &row.from_file,
-            indexed.paths,
-        ));
+        let specs = indexed.js_paths.of_row(row)?;
+        for spec in specs.iter() {
+            files.extend(crate::bundle::indexed_path_import_candidates(
+                &spec,
+                &row.from_file,
+                indexed.paths,
+            ));
+        }
+        if specs.iter().nth(1).is_some() {
+            // Type declarations and the code they describe, both proven.
+            return Ok((files, false));
+        }
         if files.is_empty()
             && let Some(global) = crate::bundle::php_global_class_name(&row.from_file, &row.to_name)
         {
