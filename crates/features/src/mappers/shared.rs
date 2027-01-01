@@ -956,6 +956,65 @@ pub struct CommentSyntax {
     pub template_literals: bool,
 }
 
+/// Whether a `/` following `before` starts a JS regex literal instead of
+/// dividing. Undecided cases such as `)` count as division, and `<` does too
+/// so that JSX closing tags stay code.
+fn js_regex_may_start(before: &str) -> bool {
+    let before = before.trim_end();
+    let Some(last) = before.chars().next_back() else {
+        return true;
+    };
+    // A shebang line starts with a path.
+    if before.ends_with("#!") {
+        return false;
+    }
+    if "(,=:[!&|?{;".contains(last) {
+        return true;
+    }
+    if last == '>' {
+        return before.ends_with("=>");
+    }
+    let head = before.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+    !head.ends_with('.')
+        && matches!(
+            &before[head.len()..],
+            "return"
+                | "typeof"
+                | "case"
+                | "throw"
+                | "yield"
+                | "await"
+                | "delete"
+                | "void"
+                | "in"
+                | "of"
+                | "new"
+                | "instanceof"
+                | "else"
+                | "do"
+        )
+}
+
+/// Characters between the opening `/` of a regex literal and its closing one,
+/// or `None` when the line ends first.
+fn js_regex_body_len(rest: impl Iterator<Item = char>) -> Option<usize> {
+    let (mut class, mut escaped) = (false, false);
+    for (len, c) in rest.enumerate() {
+        match c {
+            '\n' => return None,
+            // JSX text such as `path: /{slug}`, not a pattern.
+            '{' if len == 0 => return None,
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '[' => class = true,
+            ']' => class = false,
+            '/' if !class => return Some(len),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Replace stripped characters with spaces and preserve newlines for regex
 /// scans. A multibyte character becomes one space, so byte offsets can change.
 pub fn strip_comments(input: &str, syntax: CommentSyntax) -> String {
@@ -963,7 +1022,11 @@ pub fn strip_comments(input: &str, syntax: CommentSyntax) -> String {
         Code,
         LineComment,
         BlockComment,
-        Str { quote: char, template: bool },
+        Str {
+            quote: char,
+            template: bool,
+            multiline: bool,
+        },
     }
 
     let mut out = String::with_capacity(input.len());
@@ -986,14 +1049,27 @@ pub fn strip_comments(input: &str, syntax: CommentSyntax) -> String {
                     out.push(' ');
                     state = State::LineComment;
                 }
+                // `template_literals` marks JS, the one syntax with regex literals.
+                '/' if syntax.template_literals && js_regex_may_start(&out) => {
+                    out.push('/');
+                    if let Some(len) = js_regex_body_len(chars.clone()) {
+                        let keep = syntax.strings == StringMode::Preserve;
+                        out.extend(chars.by_ref().take(len).map(|c| if keep { c } else { ' ' }));
+                        out.extend(chars.next());
+                    }
+                }
                 '`' if syntax.template_literals => {
                     out.push('`');
                     state = State::Str {
                         quote: '`',
                         template: true,
+                        multiline: true,
                     };
                 }
                 '"' | '\'' => {
+                    // Only a JSX attribute string, which follows `=`, may span
+                    // lines in JS.
+                    let multiline = !syntax.template_literals || out.trim_end().ends_with('=');
                     out.push(if syntax.strings == StringMode::Blank {
                         ' '
                     } else {
@@ -1002,6 +1078,7 @@ pub fn strip_comments(input: &str, syntax: CommentSyntax) -> String {
                     state = State::Str {
                         quote: ch,
                         template: false,
+                        multiline,
                     };
                 }
                 _ => out.push(ch),
@@ -1023,7 +1100,11 @@ pub fn strip_comments(input: &str, syntax: CommentSyntax) -> String {
                     out.push(if ch == '\n' { '\n' } else { ' ' });
                 }
             }
-            State::Str { quote, template } => {
+            State::Str {
+                quote,
+                template,
+                multiline,
+            } => {
                 let blank = template || syntax.strings != StringMode::Preserve;
                 if ch == '\\' {
                     out.push(if blank { ' ' } else { '\\' });
@@ -1042,6 +1123,10 @@ pub fn strip_comments(input: &str, syntax: CommentSyntax) -> String {
                     } else {
                         ch
                     });
+                    state = State::Code;
+                } else if ch == '\n' && !multiline {
+                    // The quote was text, such as an apostrophe in JSX.
+                    out.push('\n');
                     state = State::Code;
                 } else {
                     out.push(if !blank {
@@ -1389,6 +1474,15 @@ mod tests {
             "string body must be blanked so the ctor scan can't false-match"
         );
         assert_eq!(out.matches('"').count(), 2, "delimiters preserved");
+    }
+
+    #[test]
+    fn strip_comments_keeps_the_code_after_a_js_quote_that_opens_no_string() {
+        for first in ["s.replace(/'/g, \"\");", "const note = <p>Don't</p>;"] {
+            let src = format!("{first}\nconst app = express();\n");
+            let out = strip_comments(&src, JS_STRIP_STRINGS);
+            assert!(out.contains("const app = express();"), "{out:?}");
+        }
     }
 
     #[test]
