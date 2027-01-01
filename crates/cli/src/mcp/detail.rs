@@ -472,6 +472,13 @@ pub(super) fn finish_response(
     } else {
         BTreeSet::new()
     };
+    let without_names = (tool == "search" && value.get("more_files").is_some()).then(|| {
+        let mut plain = value.clone();
+        if let Some(map) = plain.as_object_mut() {
+            map.remove("more_files");
+        }
+        (plain, shortened.clone())
+    });
     stamp_cost(value, options, elapsed, Some(budget), notes);
     trim_to_budget(
         value,
@@ -481,6 +488,21 @@ pub(super) fn finish_response(
         tool,
         shortened,
     );
+    // Even the note about omitted names costs bytes: names never cost a fitting answer its budget.
+    if let Some((mut plain, shortened)) = without_names
+        && value.to_string().len() > budget
+    {
+        stamp_cost(&mut plain, options, elapsed, Some(budget), notes);
+        trim_to_budget(
+            &mut plain,
+            budget,
+            retry.as_ref(),
+            envelope_enabled,
+            tool,
+            shortened,
+        );
+        *value = plain;
+    }
     stamp_cost(
         value,
         options,
@@ -1057,6 +1079,69 @@ mod tests {
                 more_files,
                 "more_files dropped at detail={}",
                 detail.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_more_files_never_push_a_fitting_answer_over_budget() {
+        for envelope in [true, false] {
+            let mut fitting = 0;
+            for pad in 0..900 {
+                let answer = |more_files: Option<Value>| {
+                    let mut value = json!({
+                        "results": [{
+                            "handle": format!("chunk:src/{}.rs:1-5", "f".repeat(pad)),
+                            "file_path": "src/f.rs",
+                            "language": "rust",
+                            "start_line": 1,
+                            "end_line": 5,
+                            "score": 0.9
+                        }, {
+                            "handle": "chunk:src/g.rs:1-5",
+                            "file_path": "src/g.rs",
+                            "language": "rust",
+                            "start_line": 1,
+                            "end_line": 5,
+                            "score": 0.8
+                        }],
+                        "confidence": "low",
+                        "margin_pct": 1,
+                        "cliff_at": 1,
+                        "tool": "search"
+                    });
+                    if let Some(names) = more_files {
+                        value["more_files"] = names;
+                    }
+                    let args = json!({"project": "/p", "query": "q", "budget_tokens": 256})
+                        .as_object()
+                        .unwrap()
+                        .clone();
+                    finish(
+                        CallToolResult::structured(value),
+                        "search",
+                        &args,
+                        Duration::from_millis(5),
+                        32_000,
+                        envelope,
+                    )
+                    .structured_content
+                    .unwrap()
+                    .to_string()
+                    .len()
+                };
+                if answer(None) <= 1024 {
+                    fitting += 1;
+                    let bytes = answer(Some(json!(["src/a.rs", "src/b.rs"])));
+                    assert!(
+                        bytes <= 1024,
+                        "envelope={envelope} pad={pad}: {bytes} bytes"
+                    );
+                }
+            }
+            assert!(
+                (1..900).contains(&fitting),
+                "sweep must cross the budget: {fitting}"
             );
         }
     }
