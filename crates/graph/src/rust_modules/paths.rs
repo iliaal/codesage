@@ -1035,7 +1035,8 @@ impl RustScope<'_> {
             .ok()??;
             toml::from_str(std::str::from_utf8(&source.bytes).ok()?).ok()
         };
-        let manifest = if self.paths.manifests.len() < MAX_MANIFESTS {
+        // A directory without a manifest is remembered, but does not count.
+        let manifest = if self.paths.manifests.values().flatten().count() < MAX_MANIFESTS {
             read().map(Arc::new)
         } else {
             None
@@ -1737,5 +1738,32 @@ impl ReceiverScope for RustScope<'_> {
     fn undeclared_result(&self, owner: &Receiver, name: &str) -> Option<Receiver> {
         // `#[derive(Clone, Default)]` leaves no method to read.
         matches!(name, "clone" | "default").then(|| owner.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directories_without_a_manifest_leave_room_for_manifests() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("late")).unwrap();
+        std::fs::write(dir.path().join("late/Cargo.toml"), "[package]\n").unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let mut paths = RustPaths {
+            root: Some(dir.path().to_path_buf()),
+            prepared: true,
+            ..RustPaths::default()
+        };
+        let modules = HashMap::new();
+        let mut scope = RustScope {
+            paths: &mut paths,
+            modules: &modules,
+        };
+        for empty in 0..MAX_MANIFESTS {
+            assert!(scope.manifest(&db, &format!("empty{empty}")).is_none());
+        }
+        assert!(scope.manifest(&db, "late").is_some());
     }
 }

@@ -213,9 +213,10 @@ fn pyproject_project_name(pyproject: Option<&str>) -> Option<String> {
     let raw = pyproject?;
     let body = strip_line_comments(raw, '#');
     let project_body = extract_section(&body, "project")?;
-    let re = Regex::new(r#"(?m)^\s*name\s*=\s*"([^"]+)""#).ok()?;
+    let re = Regex::new(r#"(?m)^\s*name\s*=\s*(?:"([^"]+)"|'([^']+)')"#).ok()?;
     re.captures(&project_body)
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+        .and_then(|c| c.get(1).or_else(|| c.get(2)))
+        .map(|m| m.as_str().to_string())
 }
 
 fn pyproject_scripts(ctx: &MapperContext, pyproject: Option<&str>) -> Result<Vec<FeatureSeed>> {
@@ -256,7 +257,7 @@ fn pyproject_scripts_section(
     let Some(scripts_body) = extract_section(&body, section) else {
         return Ok(out);
     };
-    let line_re = Regex::new(r#"(?m)^\s*([A-Za-z_][\w\-]*)\s*=\s*"([^"]+)""#)?;
+    let line_re = Regex::new(r#"(?m)^\s*([A-Za-z_][\w\-]*)\s*=\s*(?:"([^"]+)"|'([^']+)')"#)?;
     for cap in line_re.captures_iter(&scripts_body) {
         let name = cap
             .get(1)
@@ -264,6 +265,7 @@ fn pyproject_scripts_section(
             .unwrap_or_default();
         let target = cap
             .get(2)
+            .or_else(|| cap.get(3))
             .map(|m| m.as_str().to_string())
             .unwrap_or_default();
         if name.is_empty() {
@@ -660,8 +662,14 @@ fn emit_python_routes_for(
 
     let mut pending: Vec<PendingDecorator> = Vec::new();
     let mut buf: Option<(String, i32)> = None;
+    // Parentheses still open in an unrelated decorator below a pending route.
+    let mut other_depth = 0i32;
 
     for line in source.split('\n') {
+        if other_depth > 0 {
+            other_depth += paren_delta(line);
+            continue;
+        }
         if let Some((accum, depth)) = buf.as_mut() {
             accum.push(' ');
             accum.push_str(line.trim());
@@ -708,11 +716,12 @@ fn emit_python_routes_for(
             continue;
         }
         let trimmed = line.trim_start();
-        if !pending.is_empty()
-            && !trimmed.is_empty()
-            && !trimmed.starts_with('@')
-            && !trimmed.starts_with('#')
-        {
+        if pending.is_empty() || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('@') {
+            other_depth = paren_delta(line);
+        } else {
             pending.clear();
         }
     }
@@ -753,12 +762,12 @@ fn parse_decorator(
         .strip_prefix("path")
         .and_then(|s| s.trim_start().strip_prefix('='));
     let path = prefixes::string_literal(path_arg.unwrap_or(first))?;
-    let rest = args.get(1..).unwrap_or_default().join(",");
+    let rest = args.get(1..).unwrap_or_default();
     let methods = match method_token.as_str() {
         // Flask `route` defaults to GET when no `methods=` kwarg is supplied.
-        "route" => parse_methods_kwarg(&rest).unwrap_or_else(|| vec!["GET".to_string()]),
+        "route" => parse_methods_kwarg(rest).unwrap_or_else(|| vec!["GET".to_string()]),
         // Require explicit parseable methods for api_route; do not infer a method set.
-        "api_route" => parse_methods_kwarg(&rest)?,
+        "api_route" => parse_methods_kwarg(rest)?,
         verb => vec![verb.to_uppercase()],
     };
     if methods.is_empty() {
@@ -769,57 +778,16 @@ fn parse_decorator(
 }
 
 /// Parse `methods=[...]`, `methods=(...)`, or `methods={...}` out of a
-/// decorator argument tail. Quoted method tokens are extracted and
+/// decorator's arguments. Quoted method tokens are extracted and
 /// upper-cased. Returns `None` when the kwarg is absent or the literal
 /// can't be matched (e.g. `methods=ALLOWED_METHODS` referencing a name).
-fn parse_methods_kwarg(args: &str) -> Option<Vec<String>> {
-    let idx = args.find("methods")?;
-    let tail = args[idx + "methods".len()..].trim_start();
-    let tail = tail.strip_prefix('=')?.trim_start();
-    let opener = tail.chars().next()?;
-    let closer = match opener {
-        '[' => ']',
-        '(' => ')',
-        '{' => '}',
-        _ => return None,
-    };
-    let chars: Vec<char> = tail.chars().collect();
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut end = None;
-    for (i, &c) in chars.iter().enumerate() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        if c == '"' || c == '\'' {
-            quote = Some(c);
-            continue;
-        }
-        if c == opener {
-            depth += 1;
-            continue;
-        }
-        if c == closer {
-            depth -= 1;
-            if depth == 0 {
-                end = Some(i);
-                break;
-            }
-        }
-    }
-    let end = end?;
-    let inner: String = chars[1..end].iter().collect();
+fn parse_methods_kwarg(args: &[String]) -> Option<Vec<String>> {
+    let value = prefixes::keyword(args, "methods")?;
+    let end = find_balanced_close(value.as_bytes(), 0)?;
+    let inner = &value[1..end];
     let token_re = Regex::new(r#"['"]\s*([A-Za-z]+)\s*['"]"#).ok()?;
     let mut methods: Vec<String> = token_re
-        .captures_iter(&inner)
+        .captures_iter(inner)
         .filter_map(|c| c.get(1).map(|m| m.as_str().to_uppercase()))
         .collect();
     if methods.is_empty() {
@@ -1045,9 +1013,22 @@ fn convert_django_named_groups(s: &str) -> String {
     out
 }
 
-/// Map views.foo to foo and Class.as_view() to Class. Invalid identifiers and
+/// Map views.foo to foo, Class.as_view() to Class and a wrapper call such as
+/// login_required(views.foo) to its first argument. Invalid identifiers and
 /// attribute URLconf mounts (e.g. admin.site.urls) produce no handler symbol.
 fn django_view_symbol(raw: &str) -> Option<String> {
+    if let Some(mut open) = raw.find('(')
+        && !raw[..open].trim_end().ends_with(".as_view")
+    {
+        let mut close = find_balanced_close(raw.as_bytes(), open)?;
+        // `cache_page(60)(views.foo)` wraps the view in the last call.
+        while raw[close + 1..].trim_start().starts_with('(') {
+            open = close + 1 + raw[close + 1..].find('(')?;
+            close = find_balanced_close(raw.as_bytes(), open)?;
+        }
+        let args = split_top_level_args(&raw[open + 1..close]);
+        return django_view_symbol(args.first()?);
+    }
     let head = raw.split('(').next().unwrap_or(raw).trim();
     if !head.contains("()") && head.ends_with(".urls") && head.matches('.').count() >= 1 {
         return None;
@@ -2367,6 +2348,25 @@ urlpatterns = [
             .map(&MapperContext::for_root(dir.path()))
             .unwrap();
         assert!(!seeds.iter().any(|s| s.source == "django-route"));
+    }
+
+    #[test]
+    fn single_quoted_pyproject_scripts_recognized() {
+        let dir = tempdir().unwrap();
+        write(
+            dir.path(),
+            "pyproject.toml",
+            "[project.scripts]\nacme = 'acme.cli:main'\n[tool.poetry.scripts]\nother = 'acme.other:main'\n",
+        );
+        let seeds = PythonMapper
+            .map(&MapperContext::for_root(dir.path()))
+            .unwrap();
+        let mut commands: Vec<_> = seeds
+            .iter()
+            .filter_map(|s| s.entry_command.as_deref())
+            .collect();
+        commands.sort_unstable();
+        assert_eq!(commands, ["acme", "other"]);
     }
 
     #[test]

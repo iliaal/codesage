@@ -298,6 +298,20 @@ mod tests {
     }
 
     #[test]
+    fn a_wrapped_view_keeps_the_view_as_its_symbol() {
+        let seeds = map(&[(
+            "urls.py",
+            "from django.urls import path\nurlpatterns = [\n    path('a/', login_required(views.dashboard)),\n    path('b/', csrf_exempt(GraphQLView.as_view())),\n    path('c/', cache_page(60 * 15)(views.report)),\n]\n",
+        )]);
+        let mut symbols: Vec<_> = seeds
+            .iter()
+            .filter_map(|seed| seed.entry_symbol.as_deref())
+            .collect();
+        symbols.sort_unstable();
+        assert_eq!(symbols, ["GraphQLView", "dashboard", "report"]);
+    }
+
+    #[test]
     fn urls_route_source_matches_the_unfiltered_regex() {
         let import_re = urls_import_regex().unwrap();
         let leads = ["", " ", "\t", "x", "# ", "\"\"\"\n", "'''", "é "];

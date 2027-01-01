@@ -229,6 +229,8 @@ pub(crate) struct DaemonEmbedder {
     private: Option<Box<dyn TextEmbedder>>,
     /// Reopen before the next retry or batch, including after private fallback.
     session_lost: bool,
+    /// A full reconnect window passed unanswered, so later batches try once.
+    reconnect_gave_up: bool,
     /// Consecutive batches that exhausted their retries on a saturated daemon.
     busy_batches: u32,
     /// The daemon kept timing out or stayed saturated; embed the rest privately.
@@ -337,6 +339,7 @@ impl DaemonEmbedder {
             private_init: None,
             private: None,
             session_lost: false,
+            reconnect_gave_up: false,
             busy_batches: 0,
             bypass_daemon: false,
         };
@@ -437,13 +440,18 @@ impl DaemonEmbedder {
         let mut last_error: Option<anyhow::Error> = None;
         loop {
             if self.session_lost {
-                let reopened = reopen_session(
-                    &self.rt,
-                    &self.socket,
-                    policy
-                        .reconnect_timeout
-                        .min(left().saturating_sub(policy.min_attempt)),
-                );
+                let window = policy
+                    .reconnect_timeout
+                    .min(left().saturating_sub(policy.min_attempt));
+                // Without another wait for the socket, a replacement that has
+                // appeared since is still picked up.
+                let reopened = if self.reconnect_gave_up {
+                    open_session(&self.rt, &self.socket, CONNECT_TIMEOUT.min(window))
+                } else {
+                    reopen_session(&self.rt, &self.socket, window)
+                };
+                self.reconnect_gave_up = reopened.is_err()
+                    && (self.reconnect_gave_up || window == policy.reconnect_timeout);
                 match reopened {
                     Ok(session) => {
                         let old = std::mem::replace(&mut self.session, session);
@@ -2382,6 +2390,28 @@ pub(crate) mod tests {
             drop(client);
             replacement.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_daemon_that_stays_absent_is_waited_for_once() {
+        let (_dir, socket, stopped) = spawn_restarting_fake(false, None, Duration::ZERO);
+        let mut client = DaemonEmbedder::connect_to(&socket, "/p", "m")
+            .unwrap()
+            .with_private_fallback(Box::new(|| {
+                Ok(Box::new(FakePrivate::new(4)) as Box<dyn TextEmbedder>)
+            }));
+        patient_retries(&mut client);
+        client.retry.reconnect_timeout = Duration::from_secs(2);
+        client.bind_fingerprint(&fp_a()).unwrap();
+        client.embed_batch(&["ab"]).unwrap();
+        stopped.join().unwrap();
+        let started = Instant::now();
+        client.embed_batch(&["ab"]).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the reconnect window was waited out again: {elapsed:?}"
+        );
     }
 
     #[test]

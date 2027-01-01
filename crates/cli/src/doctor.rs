@@ -1,6 +1,6 @@
 pub(crate) mod docs;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Result;
 use codesage_storage::Database;
@@ -299,7 +299,6 @@ fn check_cuda(project: Option<&Path>) -> Check {
 }
 
 fn check_models(project: Option<&Path>) -> Check {
-    let cache = hf_cache_dir();
     let (embed_model, rerank_model, device): (String, Option<String>, String) = project
         .and_then(|root| {
             let c = load_project_config(root).ok()?;
@@ -346,11 +345,10 @@ fn check_models(project: Option<&Path>) -> Check {
         return Check::new("models", Status::Fail, format!("{error:#}"));
     }
 
-    let embed_present = model_in_cache(&cache, &embed_model);
+    let embed_present = codesage_embed::model::model_files_cached(&embed_model, &device);
     let rerank_present = rerank_model
         .as_ref()
-        .map(|m| model_in_cache(&cache, m))
-        .unwrap_or(true);
+        .is_none_or(|m| codesage_embed::model::model_files_cached(m, &device));
 
     let status = if embed_present && rerank_present {
         Status::Pass
@@ -407,7 +405,8 @@ fn check_hooks(root: &Path) -> Check {
     let mut unparseable: Vec<&str> = Vec::new();
     for name in REQUIRED_HOOKS {
         let p = hooks_dir.join(name);
-        match std::fs::read_to_string(&p) {
+        // A hook may be a compiled program, so it is not read as UTF-8.
+        match std::fs::read(&p).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()) {
             Ok(body) if body.contains("codesage install-hooks") => {
                 installed.push(*name);
                 match hook_embedded_binary(&body) {
@@ -423,7 +422,8 @@ fn check_hooks(root: &Path) -> Check {
             }
             // Foreign hooks require chaining; reinstalling will not overwrite them.
             Ok(_) => foreign.push(*name),
-            Err(_) => missing.push(*name),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(*name),
+            Err(_) => foreign.push(*name),
         }
     }
 
@@ -1072,6 +1072,11 @@ fn check_mcp_output(out: &std::process::Output) -> Check {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let registered = stdout.lines().any(|l| {
         let l = l.trim_start();
+        // A plugin's server is listed as `plugin:<plugin>:<server>:`.
+        let l = l
+            .strip_prefix("plugin:")
+            .and_then(|rest| rest.split_once(':'))
+            .map_or(l, |(_, server)| server);
         l.starts_with("codesage:") || l.starts_with("codesage ")
     });
     if registered {
@@ -1087,28 +1092,12 @@ fn check_mcp_output(out: &std::process::Output) -> Check {
 
 use crate::util::git_common_dir;
 
-/// Match hf-hub 0.5.0 Cache::from_env: HF_HOME/hub or ~/.cache/huggingface/hub.
-/// HUGGINGFACE_HUB_CACHE is ignored by the loader and must not affect this verdict.
-fn hf_cache_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("HF_HOME") {
-        return PathBuf::from(p).join("hub");
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".cache/huggingface/hub");
-    }
-    PathBuf::from(".cache/huggingface/hub")
-}
-
-fn model_in_cache(cache: &Path, model: &str) -> bool {
-    let dir = cache.join(format!("models--{}", model.replace('/', "--")));
-    dir.is_dir()
-}
-
 use crate::util::format_bytes;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// A live process whose command line is hook-shaped, exactly as git
     /// invokes a hook: `sh .git/hooks/post-commit` relative to the root.
@@ -1823,6 +1812,22 @@ mod tests {
     }
 
     #[test]
+    fn check_hooks_reports_a_binary_hook_as_foreign() {
+        let dir = init_git_repo();
+        let hooks = dir.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(hooks.join("post-commit"), b"\x7fELF\xff\xfe").unwrap();
+
+        let check = check_hooks(dir.path());
+
+        assert!(
+            check.message.contains("foreign=[post-commit]"),
+            "{}",
+            check.message
+        );
+    }
+
+    #[test]
     fn check_hooks_distinguishes_foreign_hook_from_missing() {
         let dir = init_git_repo();
         write_hook_body(
@@ -1978,6 +1983,63 @@ mod tests {
         assert!(
             check.message.contains("index --full"),
             "mismatch must name the rebuild: {}",
+            check.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_mcp_output_finds_a_plugin_registration() {
+        use std::os::unix::process::ExitStatusExt;
+        let listed = |stdout: &str| {
+            check_mcp_output(&std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: stdout.into(),
+                stderr: Vec::new(),
+            })
+        };
+        let plugin = listed("plugin:codesage-tools:codesage: codesage mcp - ✓ Connected\n");
+        assert_eq!(plugin.status, Status::Pass, "{}", plugin.message);
+        let other = listed("plugin:codesage:other: other mcp - ✓ Connected\n");
+        assert_eq!(other.status, Status::Warn, "{}", other.message);
+    }
+
+    #[test]
+    fn check_models_does_not_count_an_empty_cache_directory() {
+        const CHILD: &str = "CODESAGE_TEST_DOCTOR_EMPTY_CACHE_CHILD";
+        let Some(project) = std::env::var_os(CHILD) else {
+            let dir = init_codesage_project();
+            std::fs::write(
+                dir.path().join(PROJECT_DIR).join("config.toml"),
+                "[project]\nname = \"p\"\n\n[embedding]\n\
+                 model = \"sentence-transformers/all-MiniLM-L6-v2\"\ndevice = \"cpu\"\n",
+            )
+            .unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let repo = "hub/models--sentence-transformers--all-MiniLM-L6-v2";
+            std::fs::create_dir_all(home.path().join(repo)).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "doctor::tests::check_models_does_not_count_an_empty_cache_directory",
+                    "--nocapture",
+                ])
+                .env(CHILD, dir.path())
+                .env("HF_HOME", home.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        let check = check_models(Some(Path::new(&project)));
+        assert!(
+            check.message.contains("all-MiniLM-L6-v2: MISSING"),
+            "{}",
             check.message
         );
     }

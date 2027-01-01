@@ -6,6 +6,7 @@
 - `codesage index`: chunking a 10 MiB file that is one long line fell from 1.94 s to 41 ms, with unchanged chunks. The time grew with the square of the file size.
 - `codesage index` and the watcher keep embedding vectors in one cache per user and reuse them after a branch switch, in a new worktree or clone, and for a moved Rust or C file. Switching ripgrep back over 16 commits fell from 79.8 to 1.9 s on CPU (median of 10). `CODESAGE_EMBEDDING_CACHE_MB` sets its size (default 1024, 0 is off); `--full` does not read it.
 - The daemon keeps what it parsed of Rust source files between requests, up to 64 MB. On the CodeSage repository, the median of repeated `impact_analysis` for one function fell from 2.12 to 0.55 s (10 interleaved runs on a busy 20-thread machine).
+- `codesage doctor`: compiles each embedded tree-sitter query once instead of twice, with unchanged results and diagnostics. Outside a project, median time fell from 485.1 to 261.2 ms (-46.2% time, 11 interleaved runs).
 
 ### Fixed
 
@@ -16,6 +17,14 @@
 - `codesage dependencies`, file `impact`, `tests-for` and import cycles follow a JavaScript/TypeScript subpath import (`import { x } from '#utils/x'`) through the `imports` of the nearest `package.json`. They were left unresolved: 152 imports in Svelte and 85 in Vite. `import` and `require` follow their own conditions, as in Node, and separate `types` lead to the declaration file and the code.
 - The same queries follow a JavaScript/TypeScript import of a workspace package by name (`@acme/ui`, `@acme/ui/button`) when its `package.json` leads to an indexed file, by the same rules, for npm, Yarn, Bun and pnpm workspaces. They were left unresolved: 8,970 imports in Cal.com and 7,398 in Documenso.
 - Feature mapping reads a `pnpm-workspace.yaml` whose `packages` list isn't indented, instead of guessing `packages/`, `apps/`, `extensions/` and `plugins/`.
+- `codesage map` keeps Flask and FastAPI routes when a call passes the application object as a keyword on its own line, an unrelated multi-line decorator sits above the handler, or another argument contains `methods`; a Django view wrapped in a decorator is named after the view. Single-quoted `pyproject.toml` names and scripts are read.
+- `codesage map` finds Rust binary modules and MCP servers when the project path is relative or goes through a symlinked parent directory, and reads single-quoted `Cargo.toml` package names and workspace members.
+- `codesage map` no longer loses JavaScript and TypeScript code after a quote inside a regex literal such as `/'/g`, or after an apostrophe in JSX text.
+- Rust import resolution no longer reports an answer as capped because of time the request spent elsewhere, or ignores a `Cargo.toml` after looking through 256 directories without one.
+- `codesage index` waits once for a stopped daemon instead of 15 seconds before every later batch.
+- `codesage mcp` keeps waiting for a daemon that another session is starting after a crash, and two sessions can no longer both take over a dead start lock. `codesage daemon stop` no longer cuts off a reply that is still being sent.
+- `codesage index` and `git-index` no longer panic on a very large `--lock-wait`.
+- `codesage doctor` recognizes the plugin's MCP registration, reports a model as cached only when its files are there, and lists a non-UTF-8 hook as foreign instead of missing.
 
 ## [0.68.1] - 2026-12-29
 

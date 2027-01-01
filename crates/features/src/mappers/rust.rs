@@ -238,17 +238,20 @@ fn binary_owned_files(ctx: &MapperContext, pkg_dir: &Path, entry: &Path) -> Vec<
         if !is_safe_file(ctx.root, &file) {
             continue;
         }
-        let Ok(file) = file.canonicalize() else {
+        let Ok(real) = file.canonicalize() else {
             continue;
         };
-        let relative = rel_path(&root, &file);
-        if ctx.excluded(&relative) || !visited.insert((file.clone(), use_parent)) {
+        let relative = rel_path(&root, &real);
+        if ctx.excluded(&relative) || !visited.insert((real, use_parent)) {
             continue;
         }
         if !is_entry {
             owned.insert(relative.clone());
         }
-        let Some(source) = ctx.read_source_file(&ctx.root.join(&relative)) else {
+        // Module candidates must stay under `ctx.root` as it was given, or
+        // `is_safe_file` rejects them behind a relative or symlinked root.
+        let file = ctx.root.join(&relative);
+        let Some(source) = ctx.read_source_file(&file) else {
             continue;
         };
         if !may_declare_external_module(&source) {
@@ -415,10 +418,10 @@ fn read_package_name(ctx: &MapperContext, manifest_path: &Path) -> Option<String
         .map(|m| m.start())
         .unwrap_or(rest.len());
     let body = &rest[..next_section];
-    let name_re = Regex::new(r#"(?m)^\s*name\s*=\s*"([^"]+)""#).ok()?;
-    name_re
-        .captures(body)?
-        .get(1)
+    let name_re = Regex::new(r#"(?m)^\s*name\s*=\s*(?:"([^"]+)"|'([^']+)')"#).ok()?;
+    let name = name_re.captures(body)?;
+    name.get(1)
+        .or_else(|| name.get(2))
         .map(|m| m.as_str().to_string())
 }
 
@@ -445,10 +448,10 @@ fn cargo_workspace_members(ctx: &MapperContext, manifest: &Path) -> Result<Vec<S
         return Ok(Vec::new());
     };
     let inside = members_match.get(1).map(|m| m.as_str()).unwrap_or("");
-    let string_re = Regex::new(r#""([^"]+)""#)?;
+    let string_re = Regex::new(r#""([^"]+)"|'([^']+)'"#)?;
     let mut out = Vec::new();
     for cap in string_re.captures_iter(inside) {
-        if let Some(v) = cap.get(1) {
+        if let Some(v) = cap.get(1).or_else(|| cap.get(2)) {
             let raw_member = v.as_str();
             if raw_member.contains('*') || raw_member.contains('?') {
                 // The dedicated crates_dir walk already covers `crates/*`.
