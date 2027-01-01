@@ -960,6 +960,8 @@ impl ExternalCrates {
         self.deadline = Some(start + RESOLUTION_BUDGET.saturating_sub(self.elapsed));
         let result = self.resolve_inner(db, caller, spelling);
         self.elapsed += start.elapsed();
+        // Later reads outside a resolve are not timed against this one.
+        self.deadline = None;
         if self.elapsed > *RESOLUTION_BUDGET {
             self.capped = true;
         }
@@ -3184,6 +3186,21 @@ mod tests {
             first.definitions["reused_surface_old"][0].file_path,
             "src/a.rs"
         );
+    }
+
+    #[test]
+    fn a_resolve_does_not_leave_its_deadline_for_later_reads() {
+        let db = Database::open_in_memory().unwrap();
+        let context = super::super::Module {
+            root_file: "src/lib.rs".to_string(),
+            root_dir: "src/".to_string(),
+            path: Vec::new(),
+        };
+        let modules = HashMap::from([("src/lib.rs".to_string(), vec![context])]);
+        let mut crates = ExternalCrates::new(&db, &modules);
+        crates.root = Some(PathBuf::new());
+        crates.resolve(&db, "src/lib.rs", "other::thing").unwrap();
+        assert_eq!(crates.deadline, None);
     }
 
     #[test]

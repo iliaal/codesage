@@ -17,6 +17,7 @@
 - `codesage map` keeps Flask and FastAPI routes when a call passes the application object as a keyword on its own line, an unrelated multi-line decorator sits above the handler, or another argument contains `methods`; a Django view wrapped in a decorator is named after the view. Single-quoted `pyproject.toml` names and scripts are read.
 - `codesage map` finds Rust binary modules and MCP servers when the project path is relative or goes through a symlinked parent directory, and reads single-quoted `Cargo.toml` package names and workspace members.
 - `codesage map` no longer loses JavaScript and TypeScript code after a quote inside a regex literal such as `/'/g`, or after an apostrophe in JSX text.
+- Rust import resolution no longer reports an answer as capped because of time the request spent elsewhere, or ignores a `Cargo.toml` after looking through 256 directories without one.
 
 ## [0.68.1] - 2026-12-29
 
