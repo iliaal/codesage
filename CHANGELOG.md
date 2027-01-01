@@ -21,6 +21,7 @@
 - `codesage index` waits once for a stopped daemon instead of 15 seconds before every later batch.
 - `codesage mcp` keeps waiting for a daemon that another session is starting after a crash, and two sessions can no longer both take over a dead start lock. `codesage daemon stop` no longer cuts off a reply that is still being sent.
 - `codesage index` and `git-index` no longer panic on a very large `--lock-wait`.
+- `codesage doctor` recognizes the plugin's MCP registration, reports a model as cached only when its files are there, and lists a non-UTF-8 hook as foreign instead of missing.
 
 ## [0.68.1] - 2026-12-29
 

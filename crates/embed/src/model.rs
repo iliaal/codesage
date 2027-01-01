@@ -2957,6 +2957,27 @@ pub fn resolve_model_artifacts(model: &str, device: &str) -> Result<ModelArtifac
     )
 }
 
+/// Whether the local cache holds the tokenizer, the graph and any weights file
+/// that a load of `model` on `device` opens. Never touches the network.
+pub fn model_files_cached(model: &str, device: &str) -> bool {
+    let allow_any = allow_any_model_from_env();
+    let expectation = sidecar_expectation(model, allow_any);
+    let weights_required = matches!(expectation, SidecarExpectation::Required);
+    hf_cache_root_from_env()
+        .zip(load_graph(model, allow_any, device).ok())
+        .and_then(|(hub_root, graph)| {
+            cached_model_artifacts_in_hub(
+                &hub_root,
+                load_repo(model, allow_any),
+                load_revision(model, allow_any),
+                graph,
+                expectation,
+                None,
+            )
+        })
+        .is_some_and(|found| !weights_required || found.onnx_data.is_some())
+}
+
 /// The artifacts for `model` already present in the local hf-hub cache, at
 /// the revision a load would open. Never touches the network: `None` when
 /// the model is not allowlisted or the tokenizer or the graph is not cached
