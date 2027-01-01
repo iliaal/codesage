@@ -17,7 +17,7 @@ mod unix {
     use std::{
         ffi::{OsStr, OsString},
         fs::{self, OpenOptions},
-        io::{self, Write},
+        io::{self, Read, Write},
         os::unix::{
             ffi::{OsStrExt, OsStringExt},
             fs::{MetadataExt, PermissionsExt},
@@ -842,7 +842,13 @@ mod unix {
             cx: &mut TaskContext<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+            let this = self.get_mut();
+            let r = Pin::new(&mut this.inner).poll_write(cx, buf);
+            // A reply still being written keeps shutdown from seeing a quiet daemon.
+            if matches!(r, Poll::Ready(Ok(written)) if written > 0) {
+                *lock_clock(&this.daemon_last_byte) = Instant::now();
+            }
+            r
         }
 
         fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -940,14 +946,15 @@ mod unix {
         }
 
         // Reclaim a start lock only after its holder dies; live holders may still be starting.
-        for attempt in 0..3 {
+        // A wait round ends early on a dead daemon's pid file, so the wait for a live
+        // holder is bounded by time, not by rounds.
+        let started = Instant::now();
+        let mut reclaims = 0;
+        loop {
             match StartLock::try_acquire(&paths.lock)? {
                 Some(_lock) => {
-                    if attempt > 0 {
-                        tracing::warn!(
-                            attempt = attempt + 1,
-                            "acquired daemon start lock after recovery"
-                        );
+                    if reclaims > 0 {
+                        tracing::warn!(reclaims, "acquired daemon start lock after recovery");
                     }
                     remove_stale_socket(paths).await?;
                     let mut child = spawn_daemon(paths)?;
@@ -965,30 +972,31 @@ mod unix {
                         Err(wait_err) => {
                             // Never unlink a live holder's lock: competing shims could both become starters.
                             match clean_stale_lock(&paths.lock)? {
-                                LockCleanup::HolderDead => {
+                                LockCleanup::HolderDead if reclaims < 3 => {
+                                    reclaims += 1;
                                     tracing::warn!(
-                                        attempt = attempt + 1,
+                                        reclaims,
                                         lock = %paths.lock.display(),
                                         "daemon lock holder appears dead; reclaiming"
                                     );
-                                    continue;
                                 }
+                                LockCleanup::HolderDead => break,
                                 LockCleanup::HolderAlive => {
-                                    if attempt + 1 == 3 {
+                                    if started.elapsed() >= SPAWNER_WAIT_CAP {
                                         bail!(
                                             "codesage MCP daemon did not become ready at {} \
                                              within {:?} (lock holder still alive); \
                                              see {} for daemon-side errors: {}",
                                             paths.socket.display(),
-                                            START_TIMEOUT,
+                                            SPAWNER_WAIT_CAP,
                                             paths.log.display(),
                                             wait_err
                                         );
                                     }
                                     tracing::debug!(
-                                        attempt = attempt + 1,
                                         "daemon lock holder still alive; waiting for socket"
                                     );
+                                    sleep(RETRY_DELAY).await;
                                 }
                             }
                         }
@@ -1055,24 +1063,35 @@ mod unix {
 
     /// Retain a live holder's lock; remove dead or malformed records so acquisition can retry.
     fn clean_stale_lock(lock_path: &Path) -> Result<LockCleanup> {
-        let contents = match fs::read_to_string(lock_path) {
-            Ok(s) => s,
+        let mut record = match OpenOptions::new().read(true).write(true).open(lock_path) {
+            Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Ok(LockCleanup::HolderDead);
             }
-            Err(e) => return Err(e).with_context(|| format!("reading {}", lock_path.display())),
+            Err(e) => return Err(e).with_context(|| format!("opening {}", lock_path.display())),
         };
-        let pid: i32 = match contents.trim().parse() {
-            Ok(p) if p > 0 => p,
-            _ => {
-                let _ = fs::remove_file(lock_path);
-                return Ok(LockCleanup::HolderDead);
-            }
-        };
-        if pid_alive(pid) {
+        // Reclaimers take turns on the record itself: one that read a dead holder
+        // must not unlink the lock a faster one has since created.
+        record
+            .lock()
+            .with_context(|| format!("locking {}", lock_path.display()))?;
+        let mut contents = String::new();
+        record
+            .read_to_string(&mut contents)
+            .with_context(|| format!("reading {}", lock_path.display()))?;
+        if contents
+            .trim()
+            .parse()
+            .is_ok_and(|pid| pid > 0 && pid_alive(pid))
+        {
             return Ok(LockCleanup::HolderAlive);
         }
-        let _ = fs::remove_file(lock_path);
+        let held = record.metadata()?;
+        if fs::metadata(lock_path)
+            .is_ok_and(|now| now.dev() == held.dev() && now.ino() == held.ino())
+        {
+            let _ = fs::remove_file(lock_path);
+        }
         Ok(LockCleanup::HolderDead)
     }
 
@@ -1859,6 +1878,22 @@ mod unix {
         }
 
         #[tokio::test]
+        async fn sending_a_reply_counts_as_daemon_activity() {
+            let (stream, _peer) = UnixStream::pair().unwrap();
+            let daemon_last_byte = Arc::new(Mutex::new(Instant::now()));
+            let mut tracked = ActivityStream {
+                inner: stream,
+                last_activity: Arc::new(Mutex::new(Instant::now())),
+                daemon_last_byte: daemon_last_byte.clone(),
+                cancellation: CancellationToken::new(),
+            };
+            let before = Instant::now();
+            std::thread::sleep(Duration::from_millis(2));
+            tracked.write_all(b"reply").await.unwrap();
+            assert!(*lock_clock(&daemon_last_byte) > before);
+        }
+
+        #[tokio::test]
         async fn empty_read_does_not_cancel_live_transport() {
             use tokio::io::AsyncReadExt;
 
@@ -2195,6 +2230,46 @@ mod unix {
                 LockCleanup::HolderDead
             ));
             assert!(!lock_path.exists());
+        }
+
+        #[test]
+        fn clean_stale_lock_keeps_a_lock_replaced_while_it_waited() {
+            let dir = tempfile::tempdir().unwrap();
+            let lock_path = dir.path().join("daemon.lock");
+            fs::write(&lock_path, "2147483646").unwrap();
+            // Another reclaimer has the dead record locked and is about to replace it.
+            let other = fs::File::open(&lock_path).unwrap();
+            other.lock().unwrap();
+            let waiter = std::thread::spawn({
+                let lock_path = lock_path.clone();
+                move || clean_stale_lock(&lock_path).map(|_| ())
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(lock_path.exists(), "removed without taking its turn");
+            fs::remove_file(&lock_path).unwrap();
+            fs::write(&lock_path, std::process::id().to_string()).unwrap();
+            drop(other);
+            waiter.join().unwrap().unwrap();
+            assert!(lock_path.exists(), "the new holder's lock was removed");
+        }
+
+        #[tokio::test]
+        async fn a_waiter_outlasts_a_dead_daemons_pid_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = test_daemon_paths(dir.path());
+            // A live starter holds the lock; the previous daemon's pid file remains.
+            let _lock = StartLock::try_acquire(&paths.lock).unwrap().unwrap();
+            fs::write(&paths.pid, "pid=2147483646\n").unwrap();
+            let socket = paths.socket.clone();
+            let binder = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(900));
+                std::os::unix::net::UnixListener::bind(&socket).unwrap()
+            });
+
+            let connected = ensure_daemon(&paths).await;
+
+            let _listener = binder.join().unwrap();
+            connected.unwrap();
         }
 
         #[test]
