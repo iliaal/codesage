@@ -51,16 +51,19 @@ pub fn try_acquire(project_root: &Path) -> Result<LockOutcome> {
 /// Wait for watcher contention so commit hooks can refresh history and feature maps.
 /// Zero wait is a single non-blocking attempt.
 pub fn acquire_with_wait(project_root: &Path, wait: Duration) -> Result<LockOutcome> {
-    let deadline = Instant::now() + wait;
+    // A wait past what `Instant` can hold has no deadline.
+    let deadline = Instant::now().checked_add(wait);
     loop {
         match try_acquire(project_root)? {
             LockOutcome::Acquired(lock) => return Ok(LockOutcome::Acquired(lock)),
             LockOutcome::AlreadyHeld => {
-                let now = Instant::now();
-                if now >= deadline {
+                let left = deadline.map_or(POLL_INTERVAL, |at| {
+                    at.saturating_duration_since(Instant::now())
+                });
+                if left.is_zero() {
                     return Ok(LockOutcome::AlreadyHeld);
                 }
-                std::thread::sleep(POLL_INTERVAL.min(deadline - now));
+                std::thread::sleep(POLL_INTERVAL.min(left));
             }
         }
     }
@@ -194,6 +197,27 @@ mod tests {
                 panic!("holder released within the window; wait should have acquired")
             }
         }
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn acquire_with_wait_accepts_the_largest_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".codesage")).unwrap();
+        let first = match try_acquire(tmp.path()).unwrap() {
+            LockOutcome::Acquired(l) => l,
+            LockOutcome::AlreadyHeld => unreachable!(),
+        };
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(first);
+        });
+
+        let wait = Duration::from_secs(u64::MAX);
+        assert!(matches!(
+            acquire_with_wait(tmp.path(), wait).unwrap(),
+            LockOutcome::Acquired(_)
+        ));
         holder.join().unwrap();
     }
 

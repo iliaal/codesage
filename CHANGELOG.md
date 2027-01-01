@@ -20,6 +20,7 @@
 - Rust import resolution no longer reports an answer as capped because of time the request spent elsewhere, or ignores a `Cargo.toml` after looking through 256 directories without one.
 - `codesage index` waits once for a stopped daemon instead of 15 seconds before every later batch.
 - `codesage mcp` keeps waiting for a daemon that another session is starting after a crash, and two sessions can no longer both take over a dead start lock. `codesage daemon stop` no longer cuts off a reply that is still being sent.
+- `codesage index` and `git-index` no longer panic on a very large `--lock-wait`.
 
 ## [0.68.1] - 2026-12-29
 
