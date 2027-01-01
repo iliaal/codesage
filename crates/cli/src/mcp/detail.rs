@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
@@ -171,7 +171,7 @@ pub(super) fn advertise(tool: &str, schema: &mut Value) {
     });
     schema["properties"]["budget_tokens"] = json!({
         "type": "integer", "minimum": MIN_BUDGET_TOKENS,
-        "description": "Requested response budget (4 serialized UTF-8 bytes per approximate token), capped by the server's tool budget. Evidence and at least one result are preserved; cost.budget_exceeded discloses an irreducible response."
+        "description": "Requested response budget (4 serialized UTF-8 bytes per approximate token), capped by the server's tool budget. When rows and source alone cannot be trimmed enough, follow-ups, candidates, and retry arguments go before hits. At least one result is preserved; cost.budget_exceeded discloses an irreducible response."
     });
     for alias in ["verbose", "summary_only"] {
         if let Some(property) = schema["properties"].get_mut(alias) {
@@ -404,6 +404,19 @@ pub(super) struct FinishContext<'a> {
     pub project: Option<&'a Path>,
 }
 
+/// How much an answer says besides its hits. The later levels are for answers
+/// that would otherwise exceed the budget: notes go before hits do.
+#[derive(Clone, Copy, PartialEq)]
+enum Notes {
+    Full,
+    /// No follow-ups, retry arguments, prose, or names of omitted rows, and one
+    /// candidate of an ambiguous target. The counts of what was left out stay.
+    Brief,
+    /// Also no candidate next to a hit, one reason per row, one count per row
+    /// for the arrays inside it, and no source text.
+    Bare,
+}
+
 pub(super) fn finish_response(
     mut result: CallToolResult,
     tool: &str,
@@ -472,14 +485,10 @@ pub(super) fn finish_response(
     } else {
         BTreeSet::new()
     };
-    let without_names = (tool == "search" && value.get("more_files").is_some()).then(|| {
-        let mut plain = value.clone();
-        if let Some(map) = plain.as_object_mut() {
-            map.remove("more_files");
-        }
-        (plain, shortened.clone())
-    });
     stamp_cost(value, options, elapsed, Some(budget), notes);
+    // The final stamp can add digits to `ms`, so an answer just under the budget counts too.
+    let untrimmed =
+        (value.to_string().len() + 16 > budget).then(|| (value.clone(), shortened.clone()));
     trim_to_budget(
         value,
         budget,
@@ -489,9 +498,16 @@ pub(super) fn finish_response(
         shortened,
     );
     // Even the note about omitted names costs bytes: names never cost a fitting answer its budget.
-    if let Some((mut plain, shortened)) = without_names
+    let mut names_cut_silently = false;
+    if tool == "search"
         && value.to_string().len() > budget
+        && let Some((untrimmed, shortened)) = &untrimmed
+        && untrimmed.get("more_files").is_some()
     {
+        let mut plain = untrimmed.clone();
+        if let Some(map) = plain.as_object_mut() {
+            map.remove("more_files");
+        }
         stamp_cost(&mut plain, options, elapsed, Some(budget), notes);
         trim_to_budget(
             &mut plain,
@@ -499,19 +515,62 @@ pub(super) fn finish_response(
             retry.as_ref(),
             envelope_enabled,
             tool,
-            shortened,
+            shortened.clone(),
         );
+        names_cut_silently =
+            plain["completeness"]["kind"] != "truncated" && plain["_meta"]["truncated"] != true;
         *value = plain;
     }
-    stamp_cost(
-        value,
-        options,
-        elapsed + rendering.elapsed(),
-        Some(budget),
-        notes,
-    );
+    let elapsed = elapsed + rendering.elapsed();
+    stamp_cost(value, options, elapsed, Some(budget), notes);
+    if (names_cut_silently || value.to_string().len() > budget)
+        && let Some((untrimmed, shortened)) = untrimmed
+    {
+        for level in [Notes::Brief, Notes::Bare] {
+            let mut shorter = untrimmed.clone();
+            trim_with_notes(
+                &mut shorter,
+                budget,
+                None,
+                envelope_enabled,
+                tool,
+                shortened.clone(),
+                level,
+            );
+            stamp_cost(&mut shorter, options, elapsed, Some(budget), notes);
+            let fits = shorter.to_string().len() <= budget;
+            // Nothing fits: a caller who asked for a budget gets the shortest answer.
+            let shortest =
+                level == Notes::Bare && options.budget_tokens.is_some() && !names_cut_silently;
+            if fits || shortest {
+                *value = shorter;
+                names_cut_silently = false;
+                break;
+            }
+        }
+    }
+    if names_cut_silently {
+        // No room for a count: the bare fact still fits unless the hits fill the budget.
+        let mut marked = value.clone();
+        mark_truncated(&mut marked, envelope_enabled);
+        stamp_cost(&mut marked, options, elapsed, Some(budget), notes);
+        if marked.to_string().len() <= budget {
+            *value = marked;
+        }
+    }
     super::render::rerender_json_text(&mut result);
     result
+}
+
+fn mark_truncated(value: &mut Value, envelope_enabled: bool) {
+    if !envelope_enabled {
+        value["_meta"]["truncated"] = json!(true);
+        return;
+    }
+    value["completeness"]["kind"] = json!("truncated");
+    if let Some(Value::Array(kinds)) = value["completeness"].get_mut("kinds") {
+        kinds.insert(0, json!("truncated"));
+    }
 }
 
 fn stamp_cost(
@@ -607,11 +666,46 @@ fn shorten_sources(
         if excess.is_none_or(|remaining| remaining == 0) {
             break;
         }
-        let Some(next) = largest_source(value, "") else {
+        let Some(next) = largest_source(value, "", 256) else {
             break;
         };
         path = next;
     }
+}
+
+/// Cut the parts of an answer that are not hits. Returns how many entries each
+/// array lost.
+fn shed_notes(
+    value: &mut Value,
+    notes: Notes,
+    shortened: &mut BTreeSet<String>,
+) -> BTreeMap<String, usize> {
+    let has_hit = value["results"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty());
+    // Without a hit the candidates are the answer.
+    let candidates = usize::from(notes != Notes::Bare || !has_hit);
+    let mut removed = BTreeMap::new();
+    for (path, kept) in [
+        ("/next", 0),
+        ("/notes", 0),
+        ("/target/resolved", candidates),
+    ] {
+        if let Some(rows) = value.pointer_mut(path).and_then(Value::as_array_mut)
+            && rows.len() > kept
+        {
+            removed.insert(path.to_owned(), rows.len() - kept);
+            rows.truncate(kept);
+        }
+    }
+    if let Some(Value::String(note)) = value.get_mut("note")
+        && note.len() > 128
+    {
+        let end = note.floor_char_boundary(64);
+        *note = format!("{}\n…[truncated by MCP budget]", &note[..end]);
+        shortened.insert("/note".into());
+    }
+    removed
 }
 
 fn trim_to_budget(
@@ -620,16 +714,47 @@ fn trim_to_budget(
     retry: Option<&Value>,
     envelope_enabled: bool,
     tool: &str,
-    mut shortened: BTreeSet<String>,
+    shortened: BTreeSet<String>,
 ) {
-    let mut removed = std::collections::BTreeMap::<String, usize>::new();
-    let mut omitted_handles = std::collections::BTreeMap::<String, Vec<Value>>::new();
-    let mut needs_disclosure = !shortened.is_empty();
+    trim_with_notes(
+        value,
+        budget,
+        retry,
+        envelope_enabled,
+        tool,
+        shortened,
+        Notes::Full,
+    );
+}
+
+fn trim_with_notes(
+    value: &mut Value,
+    budget: usize,
+    retry: Option<&Value>,
+    envelope_enabled: bool,
+    tool: &str,
+    mut shortened: BTreeSet<String>,
+    notes: Notes,
+) {
+    let brief = notes != Notes::Full;
+    let mut removed = if brief {
+        shed_notes(value, notes, &mut shortened)
+    } else {
+        BTreeMap::new()
+    };
+    let mut omitted_handles = BTreeMap::<String, Vec<Value>>::new();
+    let mut needs_disclosure = !shortened.is_empty() || !removed.is_empty();
     let prior = value.get("completeness").cloned();
-    let legacy_meta = value
+    let mut legacy_meta = value
         .get("_meta")
         .cloned()
         .or_else(|| (!envelope_enabled).then(|| json!({"truncated":true})));
+    if brief && let Some(Value::Object(meta)) = &mut legacy_meta {
+        meta.remove("hint");
+        if let Some(Value::Array(files)) = meta.remove("dropped_files") {
+            meta.entry("dropped_count").or_insert(json!(files.len()));
+        }
+    }
     let mut legacy_counts = legacy_meta
         .as_ref()
         .map(legacy_array_counts)
@@ -640,7 +765,7 @@ fn trim_to_budget(
             if !needs_disclosure {
                 break;
             }
-        } else if let Some(path) = largest_source(value, "") {
+        } else if let Some(path) = largest_source(value, "", 256) {
             // References can share long snippets. Account for each changed JSON string
             // while batching reductions, then check the refreshed disclosure and payload.
             let batch_excess = (tool == "find_references").then_some(excess);
@@ -670,7 +795,7 @@ fn trim_to_budget(
                 map.remove("more_files");
             }
             *removed.entry(path).or_default() += 1;
-        } else if let Some(path) = largest_rows(value, "") {
+        } else if let Some(path) = largest_rows(value, "", notes == Notes::Bare) {
             let rows = value
                 .pointer_mut(&path)
                 .and_then(Value::as_array_mut)
@@ -709,7 +834,7 @@ fn trim_to_budget(
                 let dropped_prefix = format!("/results/{}/", rows.len());
                 shortened.retain(|path| !path.starts_with(&dropped_prefix));
             }
-            if protected_rows(&path) {
+            if protected_rows(&path) && !brief {
                 let identity = ["handle", "file_path", "file", "path", "directory", "name"]
                     .iter()
                     .find_map(|key| dropped.get(*key).and_then(Value::as_str))
@@ -723,6 +848,15 @@ fn trim_to_budget(
                 }
             }
             *removed.entry(path).or_default() += 1;
+        } else if notes == Notes::Bare
+            && let Some(path) = largest_source(value, "", 0)
+        {
+            if let Some((row, field)) = path.rsplit_once('/')
+                && let Some(Value::Object(row)) = value.pointer_mut(row)
+            {
+                row.remove(field);
+            }
+            shortened.insert(path);
         } else if !needs_disclosure {
             break;
         }
@@ -774,12 +908,23 @@ fn trim_to_budget(
                         .unwrap_or(original.len() as u64);
                     meta["dropped_count"] = json!(previous + new_dropped as u64);
                 }
-                meta["dropped_files"] =
-                    json!(original.into_iter().chain(named).collect::<Vec<_>>());
+                if !brief {
+                    meta["dropped_files"] =
+                        json!(original.into_iter().chain(named).collect::<Vec<_>>());
+                }
             }
             value["_meta"] = meta;
         }
-        let fields: Vec<_> = removed
+        if brief {
+            // What was cut inside a row that was dropped later went with the row.
+            let in_answer = |path: &str| {
+                path.rsplit_once('/')
+                    .is_some_and(|(row, _)| value.pointer(row).is_some())
+            };
+            removed.retain(|path, _| in_answer(path));
+            shortened.retain(|path| in_answer(path));
+        }
+        let mut fields: Vec<_> = removed
             .iter()
             .map(|(path, omitted)| {
                 let returned = value
@@ -797,6 +942,9 @@ fn trim_to_budget(
                 field
             })
             .collect();
+        if notes == Notes::Bare {
+            fields = counts_by_row(fields);
+        }
         if !envelope_enabled {
             value["_meta"]["truncated"] = json!(true);
             value["_meta"]["trimmed"] = json!(fields);
@@ -818,8 +966,11 @@ fn trim_to_budget(
             value["completeness"]["recover"]["arguments"] = retry["arguments"].clone();
         }
         if let Some(prior) = &prior {
-            value["completeness"]["prior"] = prior.clone();
-            if prior.pointer("/recover/returned").is_some()
+            if !brief {
+                value["completeness"]["prior"] = prior.clone();
+            }
+            if !brief
+                && prior.pointer("/recover/returned").is_some()
                 && let Some(returned) = value.pointer("/_meta/returned").cloned()
             {
                 if let (Some(offset), Some(previous), Some(current)) = (
@@ -848,6 +999,28 @@ fn trim_to_budget(
             value["completeness"]["kinds"] = json!(kinds);
         }
     }
+}
+
+/// Add up the counts of arrays below one row or section, such as
+/// `/results/0/symbols` and `/results/0/tags`, under that row's pointer.
+fn counts_by_row(fields: Vec<Value>) -> Vec<Value> {
+    let mut merged = BTreeMap::<String, [u64; 2]>::new();
+    for field in &fields {
+        let path = field["field"].as_str().unwrap_or_default();
+        let row = path
+            .match_indices('/')
+            .nth(2)
+            .map_or(path, |(end, _)| &path[..end]);
+        let counts = merged.entry(row.to_owned()).or_default();
+        counts[0] += field["returned"].as_u64().unwrap_or(0);
+        counts[1] += field["omitted"].as_u64().unwrap_or(0);
+    }
+    merged
+        .into_iter()
+        .map(|(path, [returned, omitted])| {
+            json!({"field": path, "returned": returned, "omitted": omitted})
+        })
+        .collect()
 }
 
 fn protected_rows(path: &str) -> bool {
@@ -904,8 +1077,9 @@ fn legacy_array_counts(meta: &Value) -> Vec<(String, String, usize)> {
     fields
 }
 
-fn largest_source(value: &Value, path: &str) -> Option<String> {
-    fn candidates(value: &Value, path: &str, best: &mut Option<(usize, String)>) {
+/// The longest source text of more than `over` bytes.
+fn largest_source(value: &Value, path: &str, over: usize) -> Option<String> {
+    fn candidates(value: &Value, path: &str, over: usize, best: &mut Option<(usize, String)>) {
         match value {
             Value::Object(map) => {
                 for (key, child) in map {
@@ -926,30 +1100,32 @@ fn largest_source(value: &Value, path: &str) -> Option<String> {
                     }
                     let pointer = format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"));
                     if matches!(key.as_str(), "content" | "snippet")
-                        && let Some(text) = child.as_str().filter(|text| text.len() > 256)
+                        && let Some(text) = child.as_str().filter(|text| text.len() > over)
                         && best.as_ref().is_none_or(|(size, _)| *size < text.len())
                     {
                         *best = Some((text.len(), pointer));
                     } else {
-                        candidates(child, &pointer, best);
+                        candidates(child, &pointer, over, best);
                     }
                 }
             }
             Value::Array(rows) => {
                 for (i, row) in rows.iter().enumerate() {
-                    candidates(row, &format!("{path}/{i}"), best);
+                    candidates(row, &format!("{path}/{i}"), over, best);
                 }
             }
             _ => {}
         }
     }
     let mut best = None;
-    candidates(value, path, &mut best);
+    candidates(value, path, over, &mut best);
     best.map(|(_, path)| path)
 }
 
-fn largest_rows(value: &Value, path: &str) -> Option<String> {
-    fn candidates(value: &Value, path: &str, best: &mut Option<(usize, String)>) {
+/// The largest array that can lose a row. `row_notes` adds the explanations
+/// inside a row, which otherwise count as evidence.
+fn largest_rows(value: &Value, path: &str, row_notes: bool) -> Option<String> {
+    fn candidates(value: &Value, path: &str, row_notes: bool, best: &mut Option<(usize, String)>) {
         match value {
             Value::Object(map) => {
                 for (key, child) in map {
@@ -964,21 +1140,19 @@ fn largest_rows(value: &Value, path: &str) -> Option<String> {
                             | "recover"
                             | "expand"
                             | "arguments"
-                            | "evidence"
-                            | "notes"
                             | "warnings"
                             | "limitations"
                             | "kinds"
-                            | "reasons"
                             | "cycle_files"
                             | "more_files"
                             | "trace"
                             | "stages"
-                    ) {
+                    ) || (!row_notes && matches!(key.as_str(), "evidence" | "notes" | "reasons"))
+                    {
                         continue;
                     }
                     let escaped = key.replace('~', "~0").replace('/', "~1");
-                    candidates(child, &format!("{path}/{escaped}"), best);
+                    candidates(child, &format!("{path}/{escaped}"), row_notes, best);
                 }
             }
             Value::Array(rows)
@@ -994,14 +1168,14 @@ fn largest_rows(value: &Value, path: &str) -> Option<String> {
             }
             Value::Array(rows) => {
                 for (i, row) in rows.iter().enumerate() {
-                    candidates(row, &format!("{path}/{i}"), best);
+                    candidates(row, &format!("{path}/{i}"), row_notes, best);
                 }
             }
             _ => {}
         }
     }
     let mut best = None;
-    candidates(value, path, &mut best);
+    candidates(value, path, row_notes, &mut best);
     best.map(|(_, path)| path)
 }
 
@@ -1143,6 +1317,291 @@ mod tests {
                 (1..900).contains(&fitting),
                 "sweep must cross the budget: {fitting}"
             );
+        }
+    }
+
+    /// One answer per payload shape, each with more notes than a 256-token budget holds.
+    fn answers_with_notes() -> Vec<(&'static str, &'static str, Value)> {
+        let next = json!([{
+            "tool": "bundle",
+            "arguments": {"project": "/home/user/work/project", "target": "file:src/f0.rs"},
+            "why": "Inspect the leading match in source context"
+        }]);
+        let candidates: Vec<_> = (0..20)
+            .map(|i| json!({"handle": format!("sym:src/f{i}.rs#Type{i}::new"), "via": "unique"}))
+            .collect();
+        let files: Vec<_> = (0..40)
+            .map(|i| json!({"path": format!("crates/some_crate/src/module/file_{i}.rs")}))
+            .collect();
+        vec![
+            (
+                "search",
+                "results",
+                json!({
+                    "results": (0..10).map(|i| json!({
+                        "handle": format!("chunk:src/f{i}.rs:1-40"),
+                        "file_path": format!("src/f{i}.rs"),
+                        "language": "rust",
+                        "start_line": 1,
+                        "end_line": 40,
+                        "score": 0.9 - i as f64 * 0.01,
+                        "symbols": [{"name": "item", "kind": "function"}, {"name": "other", "kind": "function"}],
+                        "content": format!("fn item_{i}() {{ {} }}", "body(); ".repeat(60))
+                    })).collect::<Vec<_>>(),
+                    "more_files": ["src/g0.rs", "src/g1.rs"],
+                    "confidence": "low",
+                    "margin_pct": 1,
+                    "cliff_at": 10,
+                    "next": next
+                }),
+            ),
+            (
+                "find_references",
+                "results",
+                json!({
+                    "results": (0..30).map(|i| json!({
+                        "from": format!("sym:src/f{i}.rs#caller"), "kind": "call", "line": i
+                    })).collect::<Vec<_>>(),
+                    "target": {"ambiguous": true, "candidates_total": 20, "resolved": candidates},
+                    "note": format!("20 definitions share the name: {}", "sym:src/f.rs#Type::new, ".repeat(30)),
+                    "completeness": {"kind": "floor", "kinds": ["floor"], "recover": {"reason": "name_based_edges"}},
+                    "next": next
+                }),
+            ),
+            (
+                "features",
+                "results",
+                json!({
+                    "results": [{"feature_id": "feat_1", "files": files, "tags": ["a", "b", "c"]}],
+                    "next": next
+                }),
+            ),
+            (
+                "impact_analysis",
+                "results",
+                json!({
+                    "results": (0..30).map(|i| json!({
+                        "handle": format!("file:src/f{i}.rs"),
+                        "reasons": (0..14).map(|line| json!({
+                            "kind": "type_hint", "line": line, "via_symbol": "SomeTypeName"
+                        })).collect::<Vec<_>>()
+                    })).collect::<Vec<_>>(),
+                    "next": next
+                }),
+            ),
+            (
+                "recommend_tests",
+                "primary",
+                json!({
+                    "primary": (0..40).map(|i| format!("tests/test_{i}.rs")).collect::<Vec<_>>(),
+                    "notes": (0..4).map(|i| format!("{i} {}", "lower bound ".repeat(12))).collect::<Vec<_>>(),
+                    "next": next
+                }),
+            ),
+        ]
+    }
+
+    fn finish_with_budget(
+        tool: &str,
+        value: &Value,
+        detail: &str,
+        budget: usize,
+        envelope: bool,
+    ) -> Value {
+        let arguments = json!({
+            "project": "/home/user/work/project", "query": "lookup symbols",
+            "detail": detail, "budget_tokens": budget
+        });
+        finish(
+            CallToolResult::structured(value.clone()),
+            tool,
+            arguments.as_object().unwrap(),
+            Duration::from_millis(5),
+            32_000,
+            envelope,
+        )
+        .structured_content
+        .unwrap()
+    }
+
+    #[test]
+    fn small_budgets_hold_by_giving_up_notes_before_hits() {
+        for (tool, hits, original) in answers_with_notes() {
+            for envelope in [true, false] {
+                for detail in ["compact", "standard", "full"] {
+                    for budget in [256, 272, 320, 400, 512, 768, 1024] {
+                        let mut projected = original.clone();
+                        project(&mut projected, Detail::parse(detail).unwrap());
+                        let answer = finish_with_budget(tool, &projected, detail, budget, envelope);
+                        let bytes = answer.to_string().len();
+                        let case = format!("{tool} {detail} {budget} envelope={envelope}");
+                        assert!(bytes <= budget * 4, "{case}: {bytes} bytes: {answer}");
+                        assert_eq!(answer["cost"]["bytes"], bytes, "{case}");
+                        assert!(answer["cost"].get("budget_exceeded").is_none(), "{case}");
+
+                        // Hits stay in order, and everything that went missing is announced.
+                        let kept = answer[hits].as_array().unwrap();
+                        let all = projected[hits].as_array().unwrap();
+                        assert!(!kept.is_empty(), "{case}");
+                        for (kept, original) in kept.iter().zip(all) {
+                            for id in ["handle", "from", "feature_id"] {
+                                assert_eq!(kept.get(id), original.get(id), "{case}");
+                            }
+                        }
+                        let recovery = if envelope {
+                            &answer["completeness"]["recover"]
+                        } else {
+                            &answer["_meta"]
+                        };
+                        let announced = |field: &str| {
+                            recovery["trimmed"]
+                                .as_array()
+                                .is_some_and(|rows| rows.iter().any(|row| row["field"] == field))
+                        };
+                        if kept.len() < all.len() {
+                            assert!(announced(&format!("/{hits}")), "{case}: {answer}");
+                        }
+                        for (pointer, field) in [
+                            ("/next", "/next"),
+                            ("/notes", "/notes"),
+                            ("/more_files", "/more_files"),
+                            ("/target/resolved", "/target/resolved"),
+                        ] {
+                            let len = |value: &Value| {
+                                value
+                                    .pointer(pointer)
+                                    .and_then(Value::as_array)
+                                    .map_or(0, Vec::len)
+                            };
+                            if len(&answer) < len(&projected) {
+                                assert!(announced(field), "{case}: {field}: {answer}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The shape of `search "lookup symbols"` in CodeSage's own index.
+    #[test]
+    fn a_standard_search_keeps_a_256_token_budget() {
+        let rows: Vec<_> = (0..10)
+            .map(|i| {
+                let path = format!("crates/graph/src/impact_{i}.rs");
+                let symbols: Vec<_> = (0..3)
+                    .map(|j| {
+                        json!({
+                            "kind": "function",
+                            "name": format!("build_impact_summary_{j}"),
+                            "qualified_name": format!("build_impact_summary_{j}")
+                        })
+                    })
+                    .collect();
+                json!({
+                    "handle": format!("chunk:{path}:1828-1849"),
+                    "file_path": path,
+                    "language": "rust",
+                    "start_line": 1828,
+                    "end_line": 1849,
+                    "score": 0.54 - i as f64 * 0.01,
+                    "symbols": symbols,
+                    "content": "    .map(|(category, count)| CategoryCount { category, count })\n".repeat(12)
+                })
+            })
+            .collect();
+        let original = json!({
+            "results": rows,
+            "more_files": ["crates/storage/src/db/overlay.rs", "crates/parser/src/validate.rs"],
+            "confidence": "low",
+            "margin_pct": 9,
+            "cliff_at": 10,
+            "index": {"generation": 243191908939406u64, "head": "9a010e2872d9"},
+            "next": [{
+                "tool": "bundle",
+                "arguments": {
+                    "project": "/home/user/work/project",
+                    "target": "file:crates/graph/src/impact_0.rs"
+                },
+                "why": "Inspect the leading match in source context"
+            }],
+            "tool": "search"
+        });
+        for envelope in [true, false] {
+            let answer = finish_with_budget("search", &original, "standard", 256, envelope);
+            let bytes = answer.to_string().len();
+            assert!(
+                bytes <= 1024,
+                "envelope={envelope}: {bytes} bytes: {answer}"
+            );
+            assert_eq!(
+                answer["results"][0]["handle"],
+                original["results"][0]["handle"]
+            );
+            let recovery = if envelope {
+                &answer["completeness"]["recover"]
+            } else {
+                &answer["_meta"]
+            };
+            for field in ["/results", "/more_files", "/next"] {
+                assert!(
+                    recovery["trimmed"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["field"] == field),
+                    "{field} went missing silently: {answer}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn notes_stay_whole_when_trimming_rows_and_source_is_enough() {
+        let (tool, hits, original) = answers_with_notes().remove(0);
+        let answer = finish_with_budget(tool, &original, "standard", 640, true);
+        assert_eq!(answer["next"], original["next"]);
+        assert_eq!(answer["completeness"]["recover"]["tool"], tool);
+        assert_eq!(
+            answer["completeness"]["recover"]["arguments"]["query"],
+            "lookup symbols"
+        );
+        assert!(answer[hits].as_array().unwrap().len() > 1);
+    }
+
+    #[test]
+    fn an_irreducible_row_is_still_returned_and_disclosed() {
+        let original =
+            json!({"results": [{"handle": "sym:a.rs#a", "signature": "x".repeat(2000)}]});
+        for envelope in [true, false] {
+            let answer = finish_with_budget("find_symbol", &original, "standard", 256, envelope);
+            assert_eq!(answer["results"], original["results"]);
+            assert_eq!(answer["cost"]["budget_exceeded"], true);
+        }
+    }
+
+    #[test]
+    fn file_names_are_never_cut_from_a_search_answer_silently() {
+        for envelope in [true, false] {
+            for pad in 0..1000 {
+                let value = json!({
+                    "results": [
+                        {"handle": format!("chunk:src/{}.rs:1-5", "f".repeat(pad)), "score": 0.9},
+                        {"handle": "chunk:src/g.rs:1-5", "score": 0.8}
+                    ],
+                    "more_files": ["src/a.rs", "src/b.rs"]
+                });
+                let answer = finish_with_budget("search", &value, "standard", 256, envelope);
+                // The shortest mark takes 40 bytes; hits that fill the budget keep them.
+                if answer.to_string().len() > 1024 - 40
+                    || answer["more_files"] == value["more_files"]
+                {
+                    continue;
+                }
+                let truncated = answer["completeness"]["kind"] == "truncated"
+                    || answer["_meta"]["truncated"] == true;
+                assert!(truncated, "envelope={envelope} pad={pad}: {answer}");
+            }
         }
     }
 

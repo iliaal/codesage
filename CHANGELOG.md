@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- MCP answers with a small `budget_tokens` keep to it where only notes were too much: follow-up calls, retry arguments and candidate lists are cut before hits, and `completeness` says so. A `search` with 256 tokens could answer with 1,341 bytes instead of at most 1,024. A single row or card larger than the budget is still returned whole with `cost.budget_exceeded`.
 - A model or ONNX Runtime file replaced while CodeSage hashes it is no longer recorded as verified under the new file's size and time.
 - Two runs that open a new embedding cache at the same moment no longer leave one of them without it (`database is locked`).
 - `scripts/leak-check.sh` reads `.git/info/leak-patterns.txt` in a linked worktree too, and scans a staged text file that replaces a binary one or is marked `-diff` or `binary`; `--all` no longer aborts when a new file is staged or when run from a subdirectory; a file with many matches or a `|` in its name no longer stops the report before the remaining files.

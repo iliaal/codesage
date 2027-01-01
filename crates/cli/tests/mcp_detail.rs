@@ -577,17 +577,18 @@ fn full_reference_budget_trim_identifies_retained_shortened_snippets() {
         assert_eq!(original.len(), 5);
         original.sort_by_key(|row| row["is_test"] == true);
 
-        for (budget, exceeded) in [(600, false), (256, true)] {
+        for (budget, one_row) in [(600, false), (256, true)] {
             let result = call_full_references(&mut server, root.path(), budget);
-            assert_reference_budget(&result, budget, exceeded);
+            assert_reference_budget(&result, budget, false);
             let rows = result["results"].as_array().unwrap();
             let recovery = reference_budget_recovery(&result, legacy);
-            assert_eq!(
-                recovery["trimmed"],
-                json!([{"field":"/results", "returned":rows.len(), "omitted":original.len() - rows.len()}])
+            let results = json!({"field":"/results", "returned":rows.len(), "omitted":original.len() - rows.len()});
+            assert!(
+                recovery["trimmed"].as_array().unwrap().contains(&results),
+                "{recovery}"
             );
             let shortened = assert_shortened_reference_snippets(&result, recovery, &original);
-            if exceeded {
+            if one_row {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(shortened, 0);
             } else {
@@ -1088,5 +1089,53 @@ fn request_diagnostics_include_final_rendering_in_default_and_legacy_modes() {
         assert!(
             request["wall_ms"].as_u64().unwrap() + 1 >= contract["cost"]["ms"].as_u64().unwrap()
         );
+    }
+}
+
+#[test]
+fn every_tool_keeps_a_small_budget_or_says_that_it_cannot() {
+    let root = tempfile::tempdir().unwrap();
+    fixture(root.path());
+    let file = "src/lib.rs";
+    // A lone row or card can be larger than 256 tokens; the rest must fit at every budget.
+    let calls = [
+        ("find_references", json!({"name":"leaf"}), true),
+        ("find_similar", json!({"target":"leaf"}), true),
+        ("list_dependencies", json!({"target":file}), true),
+        ("impact_analysis", json!({"target":"leaf"}), true),
+        ("find_coupling", json!({"target":file}), true),
+        ("recommend_tests", json!({"targets":[file]}), true),
+        (
+            "trace_call_path",
+            json!({"from":"caller","to":"leaf"}),
+            true,
+        ),
+        ("find_symbol", json!({"target":"leaf"}), true),
+        ("features", json!({}), true),
+        ("describe", json!({"target":file}), false),
+        ("bundle", json!({"target":"sym:src/lib.rs#leaf"}), false),
+        ("assess_risk", json!({"targets":[file]}), false),
+        ("project_overview", json!({}), false),
+    ];
+    for legacy in [false, true] {
+        let mut server = Server::start_mode(legacy);
+        for (tool, arguments, always_fits) in &calls {
+            for detail in ["compact", "standard", "full"] {
+                for budget in [256, 320, 512, 1024] {
+                    let mut arguments = arguments.clone();
+                    arguments["detail"] = json!(detail);
+                    arguments["budget_tokens"] = json!(budget);
+                    let answer = server.call(root.path(), tool, arguments);
+                    let over = answer.to_string().len() > budget * 4;
+                    let case = format!("legacy={legacy} {tool} {detail} {budget}: {answer}");
+                    assert!(!(over && *always_fits), "{case}");
+                    assert_eq!(
+                        over,
+                        answer["cost"].get("budget_exceeded").is_some(),
+                        "{case}"
+                    );
+                }
+            }
+        }
     }
 }
