@@ -40,6 +40,7 @@ mod is_test_attribute_test;
 mod java_boundaries_test;
 mod js_directory_import_test;
 mod js_load_modes_test;
+mod js_node_paths_test;
 mod js_package_imports_test;
 mod js_path_alias_test;
 mod js_private_method_test;

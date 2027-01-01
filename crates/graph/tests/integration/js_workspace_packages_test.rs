@@ -363,8 +363,14 @@ fn add(dir: &Path, db: &Database, path: &str, language: Language) {
     index_files(dir, db, &[info], false).unwrap();
 }
 
+/// Removes the file and the directories it leaves empty.
 fn remove(dir: &Path, db: &Database, path: &str) {
     std::fs::remove_file(dir.join(path)).unwrap();
+    for parent in Path::new(path).ancestors().skip(1) {
+        if std::fs::remove_dir(dir.join(parent)).is_err() {
+            break;
+        }
+    }
     remove_files_with_source(dir, db, &[path.into()]).unwrap();
 }
 

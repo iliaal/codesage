@@ -501,6 +501,40 @@ mod tests {
         );
     }
 
+    /// Which directories without indexed files there are comes from the pass.
+    #[test]
+    fn an_edited_file_keeps_to_the_directories_the_last_pass_saw() {
+        let imports = "require('a');\nrequire('a/proxy');\n";
+        let (root, path) = indexed(&[
+            ("main.js", imports),
+            ("p/a/dot.ts", "export const v = 1;\n"),
+            ("p/a/run.js", "exports.v = 1;\n"),
+        ]);
+        for (path, source) in [
+            ("package.json", r#"{ "workspaces": ["p/*"] }"#),
+            ("p/a/package.json", r#"{ "name": "a", "main": "./dot.js" }"#),
+            ("p/a/dot.js/readme.md", "x"),
+            ("p/a/proxy/package.json", r#"{ "main": "../run.js" }"#),
+        ] {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        crate::incremental_index(root.path(), &db, &[], false).unwrap();
+        let before = crate::list_dependencies(&db, "main.js").unwrap().imports;
+        assert_eq!(before, ["file:p/a/run.js"]);
+        drop(db);
+
+        std::fs::write(root.path().join("main.js"), format!("{imports}f();\n")).unwrap();
+        let db = Database::open_read_only(&path).unwrap();
+        let _snapshot = db.read_snapshot().unwrap();
+        let report = WorkingTreeOverlayCache::default().apply(root.path(), &db, Some(1));
+        assert_eq!(report.state, OverlayState::Overlay, "{report:?}");
+        let after = crate::list_dependencies(&db, "main.js").unwrap().imports;
+        assert_eq!(after, before);
+    }
+
     #[test]
     fn an_edited_file_takes_the_package_target_of_each_load_it_writes() {
         let root = tempfile::tempdir().unwrap();

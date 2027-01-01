@@ -11,6 +11,15 @@ use rusqlite::params;
 
 use super::Database;
 
+/// What a pass found on disk at a path that a package target or specifier
+/// names and no indexed file settles.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JsPathProbe {
+    pub directory: bool,
+    /// The `package.json` there, `None` when the pass didn't look for it.
+    pub manifest: Option<Option<JsPathConfig>>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct JsPathMemo {
     cached: Option<((u64, u64, i64), Arc<JsPathConfigs>)>,
@@ -44,6 +53,14 @@ fn loads_of_bits(bits: i64) -> JsFileLoads {
         runs: pair(0),
         types: pair(2),
     }
+}
+
+fn probe_of_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JsPathProbe> {
+    let manifest: Option<String> = row.get(2)?;
+    Ok(JsPathProbe {
+        directory: row.get(1)?,
+        manifest: manifest.map(|record| serde_json::from_str(&record).ok()),
+    })
 }
 
 impl Database {
@@ -193,6 +210,53 @@ impl Database {
         });
         self.js_path_memo.borrow_mut().mappings = None;
         result
+    }
+
+    /// Replace the stored probes, sorted by path, when they differ. Like
+    /// [`Self::replace_js_path_configs`], a change marks the mappings stale.
+    pub fn replace_js_path_probes(&self, probes: &[(String, JsPathProbe)]) -> Result<()> {
+        if self.js_path_probes()? == probes {
+            return Ok(());
+        }
+        self.execute_batch(|db| {
+            db.conn.execute("DELETE FROM js_path_probes", [])?;
+            let mut stmt = db.conn.prepare_cached(
+                "INSERT INTO js_path_probes (path, directory, manifest) VALUES (?1, ?2, ?3)",
+            )?;
+            for (path, probe) in probes {
+                let manifest = match &probe.manifest {
+                    Some(Some(record)) => Some(serde_json::to_string(record)?),
+                    Some(None) => Some(String::new()),
+                    None => None,
+                };
+                stmt.execute(params![path, probe.directory, manifest])?;
+            }
+            db.set_js_aliases_stale(true)
+        })
+    }
+
+    /// The stored probes by path. An index written before the table existed
+    /// has none.
+    pub fn js_path_probes(&self) -> Result<Vec<(String, JsPathProbe)>> {
+        if !self.table_exists("js_path_probes")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT path, directory, manifest FROM js_path_probes ORDER BY path")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, probe_of_row(row)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn js_path_probe(&self, path: &str) -> Result<Option<JsPathProbe>> {
+        use rusqlite::OptionalExtension;
+        if !self.table_exists("js_path_probes")? {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT path, directory, manifest FROM js_path_probes WHERE path = ?1",
+        )?;
+        Ok(stmt.query_row([path], probe_of_row).optional()?)
     }
 
     fn stored_js_import_mappings(&self) -> Result<Vec<(String, String, JsImportMapping)>> {

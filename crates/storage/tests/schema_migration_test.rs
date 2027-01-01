@@ -229,6 +229,7 @@ fn fresh_db_records_migrations_exactly_once() {
         "0036_refs_macro_mask",
         "breaking_0037_python_import_sites",
         "breaking_0038_js_import_targets",
+        "0039_js_path_probes",
     ];
     for migration in expected_migrations {
         let count: i64 = conn

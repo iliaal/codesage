@@ -19,6 +19,7 @@ use codesage_protocol::js_paths::{
     CONFIG_DIR, JsPathConfig, PACKAGE_MANIFEST, PNPM_WORKSPACE, PackageTarget, is_config_file_name,
     lexical_join, parent_dir, refused_path,
 };
+use codesage_storage::JsPathProbe;
 use jsonc_parser::{JsonObject, JsonValue, ParseOptions};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -343,6 +344,29 @@ impl ConfigReader {
     }
 }
 
+/// The paths of the project on disk, for package targets that no indexed file
+/// settles.
+pub(crate) struct Disk(ConfigReader);
+
+impl Disk {
+    pub(crate) fn new(root: &Path) -> Self {
+        Self(ConfigReader::new(root))
+    }
+
+    /// Whether `path` is a directory, and with `manifest` its `package.json`.
+    pub(crate) fn probe(&self, path: &str, manifest: bool) -> JsPathProbe {
+        let directory = self.0.root.join(path).is_dir();
+        let manifest = manifest.then(|| {
+            let path = join(path, PACKAGE_MANIFEST);
+            directory.then(|| self.0.parse(&path, package))?
+        });
+        JsPathProbe {
+            directory,
+            manifest,
+        }
+    }
+}
+
 fn package(manifest: &JsonObject<'_>) -> JsPathConfig {
     let workspaces = match manifest.get("workspaces") {
         Some(JsonValue::Array(patterns)) => Some(patterns),
@@ -353,6 +377,8 @@ fn package(manifest: &JsonObject<'_>) -> JsPathConfig {
         fields
             .iter()
             .filter_map(|field| manifest.get_string(field))
+            // Node and TypeScript take an empty one for none.
+            .filter(|entry| !entry.is_empty())
             .map(ToString::to_string)
             .collect()
     };
