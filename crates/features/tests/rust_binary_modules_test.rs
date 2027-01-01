@@ -188,3 +188,33 @@ fn module_cycles_and_paths_outside_project_do_not_expand_ownership() {
     assert_eq!(binary[0].entry_path, "src/main.rs");
     assert!(db.features_for_file("../outside.rs").unwrap().is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_root_keeps_declared_modules() {
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("real/app");
+    write(&real, "Cargo.toml", "[package]\nname = \"app\"\n");
+    write(&real, "src/main.rs", "mod worker; fn main() {}");
+    write(&real, "src/worker.rs", "pub fn run() {}");
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(dir.path().join("real"), &link).unwrap();
+    let root = link.join("app");
+    let db = Database::open_in_memory().unwrap();
+    map_features(&root, &db, &[]).unwrap();
+    assert_eq!(db.features_for_file("src/worker.rs").unwrap().len(), 1);
+}
+
+#[test]
+fn single_quoted_workspace_members_and_package_names_are_read() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write(root, "Cargo.toml", "[workspace]\nmembers = ['tools']\n");
+    write(root, "tools/Cargo.toml", "[package]\nname = 'app'\n");
+    write(root, "tools/src/main.rs", "fn main() {}");
+    let db = Database::open_in_memory().unwrap();
+    map_features(root, &db, &[]).unwrap();
+    let binary = db.features_for_file("tools/src/main.rs").unwrap();
+    assert_eq!(binary.len(), 1);
+    assert!(binary[0].title.contains("app"), "{}", binary[0].title);
+}

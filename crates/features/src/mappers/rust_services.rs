@@ -287,10 +287,18 @@ struct Origin {
 const EXTERNAL_RMCP: &str = "$external_rmcp";
 
 fn root_namespace_uncertain(ctx: &MapperContext, path: &Path) -> bool {
-    if !is_safe_file(ctx.root, path) || !ctx.allowed(&rel_path(ctx.root, path)) {
+    // `path` is canonical; the checks below are relative to `ctx.root` as given.
+    let Ok(root) = ctx.root.canonicalize() else {
+        return true;
+    };
+    let Ok(relative) = path.strip_prefix(root) else {
+        return true;
+    };
+    let path = ctx.root.join(relative);
+    if !is_safe_file(ctx.root, &path) || !ctx.allowed(&rel_path(ctx.root, &path)) {
         return true;
     }
-    let Some(source) = ctx.read_source_file(path) else {
+    let Some(source) = ctx.read_source_file(&path) else {
         return true;
     };
     let Ok(tree) = codesage_parser::parse::parse_file(source.as_bytes(), Language::Rust) else {
@@ -814,6 +822,33 @@ mod tests {
         assert_eq!(service.language, Language::Rust);
         assert_eq!(service.confidence, FeatureConfidence::High);
         assert_eq!(service.context_files[0].path, "Cargo.toml");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_service_is_found_behind_a_symlinked_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("real/tools");
+        write(
+            &real,
+            "Cargo.toml",
+            "[package]\nname = \"tools\"\nedition = \"2024\"\n",
+        );
+        write(
+            &real,
+            "src/lib.rs",
+            "use rmcp::ServerHandler; struct Server; impl ServerHandler for Server {}",
+        );
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(directory.path().join("real"), &link).unwrap();
+        let root = link.join("tools");
+        let services = RustMapper
+            .map(&MapperContext::for_root(&root))
+            .unwrap()
+            .into_iter()
+            .filter(|seed| seed.kind == FeatureKind::Service)
+            .count();
+        assert_eq!(services, 1);
     }
 
     #[test]
