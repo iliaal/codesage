@@ -1,6 +1,8 @@
 //! Imports of a workspace package by name resolve like relative specifiers.
 
-use codesage_graph::{full_index, incremental_index, index_files, list_dependencies};
+use codesage_graph::{
+    full_index, incremental_index, index_files, list_dependencies, remove_files_with_source,
+};
 use codesage_parser::discover::content_hash;
 use codesage_protocol::{FileInfo, Language};
 use codesage_storage::Database;
@@ -305,6 +307,127 @@ fn only_members_of_a_workspace_around_the_importer_resolve() {
     ] {
         assert!(imports(&db, file).is_empty(), "{file}");
     }
+}
+
+/// Node loads `path` and `fs/promises` from itself, whatever is installed.
+#[test]
+fn nodes_own_modules_come_before_a_package_of_their_name() {
+    check(
+        &[
+            ("package.json", r#"{ "workspaces": ["p/*"] }"#),
+            ("p/path/package.json", r#"{ "name": "path" }"#),
+            (
+                "p/fs/package.json",
+                r#"{ "name": "fs", "exports": { ".": "./index.js", "./promises": "./promises.js", "./extra": "./extra.js" } }"#,
+            ),
+            ("p/events/package.json", r#"{ "name": "events" }"#),
+            ("p/test/package.json", r#"{ "name": "test" }"#),
+        ],
+        &[
+            "p/path/index.js",
+            "p/path/posix.js",
+            "p/path/extra.js",
+            "p/fs/index.js",
+            "p/fs/promises.js",
+            "p/fs/extra.js",
+            "p/events/index.js",
+            "p/test/index.js",
+        ],
+        &[
+            ("path", ""),
+            ("path/posix", ""),
+            ("path/posix.js", "p/path/posix.js"),
+            ("path/extra", "p/path/extra.js"),
+            ("fs", ""),
+            ("fs/promises", ""),
+            ("fs/extra", "p/fs/extra.js"),
+            ("events", ""),
+            // The usual way to ask for the package.
+            ("events/", "p/events/index.js"),
+            // Built in only as `node:test`.
+            ("test", "p/test/index.js"),
+            ("node:test", ""),
+        ],
+    );
+}
+
+fn add(dir: &Path, db: &Database, path: &str, language: Language) {
+    let source = "export const v = 1;\n";
+    write(dir, &[(path, source)]);
+    let info = FileInfo {
+        path: path.into(),
+        language,
+        content_hash: content_hash(source.as_bytes()),
+        is_test: false,
+    };
+    index_files(dir, db, &[info], false).unwrap();
+}
+
+fn remove(dir: &Path, db: &Database, path: &str) {
+    std::fs::remove_file(dir.join(path)).unwrap();
+    remove_files_with_source(dir, db, &[path.into()]).unwrap();
+}
+
+/// A file of any language makes its parents directories, which `exports` and
+/// `imports` don't load.
+#[test]
+fn a_single_file_pass_sees_a_directory_come_and_go() {
+    let main = format!("{}import '#own';\n", importing("a"));
+    let (dir, db) = index_tree(&[
+        (
+            "package.json",
+            r##"{ "workspaces": ["p/*"], "imports": { "#own": "./own.js" } }"##,
+        ),
+        (
+            "p/a/package.json",
+            r#"{ "name": "a", "exports": "./dot.js" }"#,
+        ),
+        ("p/a/dot.ts", "export const v = 1;\n"),
+        ("own.ts", "export const v = 1;\n"),
+        ("main.ts", &main),
+    ]);
+    let (dir, both) = (dir.path(), ["file:own.ts", "file:p/a/dot.ts"]);
+    assert_eq!(imports(&db, "main.ts"), both);
+    add(dir, &db, "p/a/dot.js/deep/tool.py", Language::Python);
+    assert_eq!(imports(&db, "main.ts"), ["file:own.ts"]);
+    add(dir, &db, "own.js/lib.rs", Language::Rust);
+    assert!(imports(&db, "main.ts").is_empty());
+    remove(dir, &db, "p/a/dot.js/deep/tool.py");
+    assert_eq!(imports(&db, "main.ts"), ["file:p/a/dot.ts"]);
+    remove(dir, &db, "own.js/lib.rs");
+    assert_eq!(imports(&db, "main.ts"), both);
+}
+
+/// A full index reads no `package.json` away from JavaScript and TypeScript,
+/// but it does read a `tsconfig.json` there that another one references.
+#[test]
+fn a_package_without_js_files_left_frees_its_name() {
+    let (dir, db) = index_tree(&[
+        (
+            "app/tsconfig.json",
+            r#"{ "files": [], "references": [{ "path": "../cfg" }] }"#,
+        ),
+        (
+            "cfg/tsconfig.json",
+            r#"{ "include": ["../app"], "compilerOptions": { "paths": { "@/*": ["../app/*"] } } }"#,
+        ),
+        ("app/v.ts", "export const v = 1;\n"),
+        ("app/main.ts", &importing("@/v")),
+        ("package.json", r#"{ "workspaces": ["p/*"] }"#),
+        ("p/a/package.json", r#"{ "name": "a" }"#),
+        ("p/a/index.ts", "export const v = 1;\n"),
+        ("p/b/package.json", r#"{ "name": "a" }"#),
+        ("p/b/index.ts", "export const v = 1;\n"),
+        ("p/b/tool.py", "x = 1\n"),
+        ("main.ts", &importing("a")),
+    ]);
+    let dir = dir.path();
+    assert!(imports(&db, "main.ts").is_empty(), "two share the name");
+    remove(dir, &db, "p/b/index.ts");
+    assert_eq!(imports(&db, "main.ts"), ["file:p/a/index.ts"]);
+    assert_eq!(imports(&db, "app/main.ts"), ["file:app/v.ts"]);
+    add(dir, &db, "p/b/src/new.ts", Language::TypeScript);
+    assert!(imports(&db, "main.ts").is_empty());
 }
 
 #[test]

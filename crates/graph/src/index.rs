@@ -420,6 +420,7 @@ fn is_js_language(language: Language) -> bool {
 /// results, so queries resolve an alias with one lookup. Runs after every pass
 /// that can change the configs, the import rows, or the file set.
 fn refresh_js_import_mappings(db: &Database) -> Result<()> {
+    forget_emptied_js_packages(db)?;
     let configs = db.js_path_configs()?;
     let mut rows = Vec::new();
     if !configs.maps_nothing() {
@@ -437,6 +438,36 @@ fn refresh_js_import_mappings(db: &Database) -> Result<()> {
         rows.sort();
     }
     db.replace_js_import_mappings(&rows)
+}
+
+/// Drop the package files of directories that no longer hold a JS/TS file, at
+/// any depth: a full index doesn't read them, and such a package could still
+/// share a name with another workspace member.
+fn forget_emptied_js_packages(db: &Database) -> Result<()> {
+    let configs = db.js_path_configs()?;
+    if !configs
+        .configs()
+        .iter()
+        .any(|config| crate::js_config::is_package_file(&config.path))
+    {
+        return Ok(());
+    }
+    let files = db.all_files_with_id_and_language()?;
+    let dirs = crate::js_config::enclosing_dirs(
+        files
+            .iter()
+            .filter(|(_, _, language)| is_js_language(*language))
+            .map(|(_, path, _)| path.as_str()),
+    );
+    let (kept, emptied): (Vec<_>, Vec<_>) = configs.configs().iter().partition(|config| {
+        !crate::js_config::is_package_file(&config.path)
+            || dirs.contains(codesage_protocol::js_paths::parent_dir(&config.path))
+    });
+    if !emptied.is_empty() {
+        let kept: Vec<_> = kept.into_iter().cloned().collect();
+        db.replace_js_path_configs(&kept)?;
+    }
+    Ok(())
 }
 
 struct IndexedSet {
@@ -861,13 +892,17 @@ pub fn index_files(
             JavaTypeContext::default()
         }
     };
-    let js_touched = file_refs.iter().any(|file| is_js_language(file.language));
+    // A new file of any language can make a path a directory, where a `#` or a
+    // package specifier then leads nowhere.
+    let js_touched = file_refs
+        .iter()
+        .any(|file| is_js_language(file.language) || !known_paths.contains(&file.path));
     if js_touched {
         db.mark_js_aliases_stale()?;
     }
     parse_and_write(root, db, &file_refs, &mut stats, &java_context, false)?;
-    // Only JS/TS rows and files feed the alias mappings; a pass over other
-    // languages keeps them unless an earlier pass left them stale.
+    // Only JS/TS rows and the file set feed the alias mappings; an edit to a
+    // file of another language keeps them unless an earlier pass left them stale.
     let valid_owned: Vec<FileInfo> = file_refs.iter().map(|f| (*f).clone()).collect();
     if refresh_js_path_configs_for(root, db, &valid_owned)?
         || js_touched
@@ -945,8 +980,12 @@ pub fn remove_files(db: &Database, paths: &[String]) -> Result<usize> {
         mark_header_context_stale(db)?;
     }
     // A removed JS/TS file can leave an alias to fall through to a later
-    // substitution or stay unresolved.
-    let js_removed = paths.iter().any(|path| is_js_path(path));
+    // substitution or stay unresolved, and the last file of any language below
+    // a path leaves it free to name the file beside it.
+    let mut js_removed = false;
+    for path in paths {
+        js_removed = js_removed || is_js_path(path) || db.file_id_for_path(path)?.is_some();
+    }
     if js_removed {
         db.mark_js_aliases_stale()?;
     }

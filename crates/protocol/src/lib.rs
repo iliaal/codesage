@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod describe;
 pub mod handle;
+mod js_builtins;
 pub mod js_paths;
 pub mod php;
 pub mod python;

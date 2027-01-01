@@ -713,9 +713,10 @@ impl JsPathConfigs {
 
     /// The targets `name` or `name/subpath` names through the `exports` of a
     /// workspace package: a member of the nearest workspace around the
-    /// importer that has one of that name.
+    /// importer that has one of that name. Node's own modules come before any
+    /// package.
     fn workspace_paths(&self, specifier: &str, importer: &str, load: JsLoad) -> PackagePaths {
-        if self.workspaces.is_empty() {
+        if self.workspaces.is_empty() || crate::js_builtins::is_node_builtin(specifier) {
             return PackagePaths::default();
         }
         let scope = match specifier.split_once('/') {

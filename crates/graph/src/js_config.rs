@@ -103,7 +103,7 @@ pub(crate) fn read_js_path_configs<'a>(
     out
 }
 
-fn is_package_file(path: &str) -> bool {
+pub(crate) fn is_package_file(path: &str) -> bool {
     matches!(
         path.rsplit('/').next(),
         Some(PACKAGE_MANIFEST | PNPM_WORKSPACE)
