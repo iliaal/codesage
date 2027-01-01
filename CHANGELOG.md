@@ -18,6 +18,7 @@
 - `codesage map` finds Rust binary modules and MCP servers when the project path is relative or goes through a symlinked parent directory, and reads single-quoted `Cargo.toml` package names and workspace members.
 - `codesage map` no longer loses JavaScript and TypeScript code after a quote inside a regex literal such as `/'/g`, or after an apostrophe in JSX text.
 - Rust import resolution no longer reports an answer as capped because of time the request spent elsewhere, or ignores a `Cargo.toml` after looking through 256 directories without one.
+- `codesage index` waits once for a stopped daemon instead of 15 seconds before every later batch.
 
 ## [0.68.1] - 2026-12-29
 
