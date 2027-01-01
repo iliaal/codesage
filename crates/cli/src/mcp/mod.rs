@@ -626,7 +626,7 @@ impl CodeSageServer {
 
     #[tool(
         name = "search",
-        description = "Locate code by behavior or intent using embeddings and optional reranking. Use find_symbol for known definitions or find_references for known uses. Path filtering has approximate recall. Ranking confidence describes score separation, not correctness or proof of absence.",
+        description = "Locate code by behavior or intent using embeddings and optional reranking. Use find_symbol for known definitions or find_references for known uses. Path filtering has approximate recall. Ranking confidence describes score separation, not correctness or proof of absence. First pages of 10 to 19 rows list further ranked paths in more_files.",
         output_schema = schema_for_type::<SearchResults>()
     )]
     async fn search_tool(&self, Parameters(params): Parameters<SearchParams>) -> CallToolResult {
@@ -646,6 +646,7 @@ impl CodeSageServer {
                 paths: params.paths,
                 adaptive_limit: params.adaptive_limit.unwrap_or(false),
                 explain: params.explain.unwrap_or(false),
+                name_more_files: true,
             };
             let query_for_embed = req.query.clone();
             // Offset and zero-limit requests cannot establish absence from the corpus.

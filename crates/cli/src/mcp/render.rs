@@ -426,6 +426,7 @@ const PATH_KEYS: &[&str] = &[
     // the changed file a reachable test resolves to carry no handle.
     "entry_path",
     "via",
+    "more_files",
 ];
 
 /// Staleness checking is on by default; `CODESAGE_STALENESS_CHECK` set to a
@@ -677,12 +678,18 @@ fn element_identifier(item: &serde_json::Value) -> Option<String> {
 
 /// Trim oversized arrays and disclose truncation. Protected arrays can force budget overshoot.
 fn cap_to_budget_with(
-    value: serde_json::Value,
+    mut value: serde_json::Value,
     kind: &str,
     budget_chars: usize,
 ) -> serde_json::Value {
     if kind == "describe" {
         return cap_describe(value, budget_chars);
+    }
+    if kind == "search"
+        && has_empty_results(&value)
+        && let Some(map) = value.as_object_mut()
+    {
+        map.remove("more_files");
     }
     let approx_tokens_budget = budget_chars / MCP_CHARS_PER_TOKEN;
     let hint = budget_hint(kind);
@@ -729,7 +736,7 @@ fn cap_to_budget_with(
                 if meta.is_some() && current_len <= budget_chars {
                     break;
                 }
-                let Some((key, key_len, protected)) = largest_trimmable_array(&map, &trimmed)
+                let Some((key, key_len, protected)) = largest_trimmable_array(&map, &trimmed, kind)
                 else {
                     break;
                 };
@@ -743,6 +750,31 @@ fn cap_to_budget_with(
                 let total = items.len();
                 let other_chars = current_len.saturating_sub(key_len);
                 let remaining = budget_chars.saturating_sub(other_chars);
+                if kind == "search" && key == "more_files" {
+                    let kept = truncate_optional_array(items, remaining);
+                    let returned = kept.len();
+                    if !kept.is_empty() {
+                        map.insert(key.clone(), serde_json::Value::Array(kept));
+                    }
+                    trimmed.push(key.clone());
+                    if returned == total {
+                        continue;
+                    }
+                    if meta.is_some() {
+                        also_truncated.push(format!("{key} ({returned}/{total})"));
+                        continue;
+                    }
+                    meta = Some(serde_json::json!({
+                        "truncated": true,
+                        "kind": kind,
+                        "field": key,
+                        "total_results": total,
+                        "returned": returned,
+                        "approx_tokens_budget": approx_tokens_budget,
+                        "hint": hint,
+                    }));
+                    continue;
+                }
                 let reference_results = kind == "find_references" && key == "results";
                 // The prefix cap charges rows without the array brackets and commas.
                 if reference_results && key_len.saturating_sub(total + 1) > remaining {
@@ -754,11 +786,36 @@ fn cap_to_budget_with(
                 } else {
                     Vec::new()
                 };
-                let (kept, nested) = truncate_array_reporting(items, remaining);
+                let (mut kept, nested) = truncate_array_reporting(items, remaining);
+                let search_results = kind == "search" && key == "results";
+                if search_results {
+                    if kept.is_empty() {
+                        map.remove("more_files");
+                    } else if map.contains_key("more_files") {
+                        let kept_len = serde_json::to_string(&kept).map(|s| s.len()).unwrap_or(0);
+                        if kept_len > remaining {
+                            if kept.len() == 1 {
+                                shrink_content_field(&mut kept[0], remaining.saturating_sub(2));
+                            } else if let Some(last) = kept.last_mut() {
+                                let last_len =
+                                    serde_json::to_string(last).map(|s| s.len()).unwrap_or(0);
+                                let over = kept_len - remaining;
+                                if last_len > over {
+                                    shrink_content_field(last, last_len - over);
+                                }
+                            }
+                        }
+                    }
+                }
                 let returned = kept.len();
+                let new_key_len = serde_json::to_string(&kept).map(|s| s.len()).unwrap_or(0);
                 map.insert(key.clone(), serde_json::Value::Array(kept));
                 trimmed.push(key.clone());
-                if reference_results && returned == total && nested.is_none() {
+                if (reference_results || search_results)
+                    && returned == total
+                    && nested.is_none()
+                    && new_key_len == key_len
+                {
                     continue;
                 }
                 if let Some(nested) = nested {
@@ -795,6 +852,14 @@ fn cap_to_budget_with(
                     }
                 }
                 meta = Some(first);
+            }
+            if kind == "search"
+                && map
+                    .get("results")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(Vec::is_empty)
+            {
+                map.remove("more_files");
             }
             if let Some(mut meta) = meta {
                 if !also_truncated.is_empty() {
@@ -897,12 +962,16 @@ fn budget_hint(kind: &str) -> &'static str {
 
 /// Largest top-level array in `map` that is not already in `skip`, as
 /// `(key, serialized_len, is_protected)`. Unprotected arrays win outright;
-/// a protected one is returned only when no unprotected array is left.
+/// for `search`, `more_files` is trimmed only after `results`, without
+/// bypassing the budget; a protected one is returned only when nothing else
+/// is left.
 fn largest_trimmable_array(
     map: &serde_json::Map<String, serde_json::Value>,
     skip: &[String],
+    kind: &str,
 ) -> Option<(String, usize, bool)> {
     let mut open: Option<(String, usize)> = None;
+    let mut secondary: Option<(String, usize)> = None;
     let mut protected: Option<(String, usize)> = None;
     for (k, v) in map {
         if matches!(k.as_str(), "_meta" | "next") || skip.iter().any(|s| s == k) {
@@ -914,6 +983,8 @@ fn largest_trimmable_array(
         let len = serde_json::to_string(arr).map(|s| s.len()).unwrap_or(0);
         let slot = if PROTECTED_TRUNCATION_KEYS.contains(&k.as_str()) {
             &mut protected
+        } else if kind == "search" && k == "more_files" {
+            &mut secondary
         } else {
             &mut open
         };
@@ -921,11 +992,33 @@ fn largest_trimmable_array(
             *slot = Some((k.clone(), len));
         }
     }
-    match (open, protected) {
-        (Some((k, len)), _) => Some((k, len, false)),
-        (None, Some((k, len))) => Some((k, len, true)),
-        (None, None) => None,
+    match (open, secondary, protected) {
+        (Some((k, len)), _, _) => Some((k, len, false)),
+        (None, Some((k, len)), _) => Some((k, len, false)),
+        (None, None, Some((k, len))) => Some((k, len, true)),
+        (None, None, None) => None,
     }
+}
+
+/// Keep the longest prefix of an optional array (such as `search.more_files`)
+/// whose serialized JSON fits in `budget_chars`. May return empty so the field
+/// never pushes a response over budget.
+fn truncate_optional_array(
+    items: Vec<serde_json::Value>,
+    budget_chars: usize,
+) -> Vec<serde_json::Value> {
+    let mut kept = Vec::new();
+    let mut used = 2;
+    for item in items {
+        let sep = usize::from(!kept.is_empty());
+        let s = serde_json::to_string(&item).map(|s| s.len()).unwrap_or(0);
+        if used + sep + s > budget_chars {
+            break;
+        }
+        used += sep + s;
+        kept.push(item);
+    }
+    kept
 }
 
 /// Disclose truncation inside a surviving element, not just dropped top-level rows.
@@ -1024,7 +1117,7 @@ fn shrink_largest_nested_array(
     } else {
         Vec::new()
     };
-    let (key, key_len, protected) = largest_trimmable_array(map, &skip)?;
+    let (key, key_len, protected) = largest_trimmable_array(map, &skip, "")?;
     let item_len = serde_json::to_string(&*map).map(|s| s.len()).unwrap_or(0);
     let remaining = budget_chars.saturating_sub(item_len.saturating_sub(key_len));
     let serde_json::Value::Array(entries) = map.remove(&key)? else {
@@ -1271,6 +1364,7 @@ mod tests {
             paths: None,
             adaptive_limit: false,
             explain: false,
+            name_more_files: false,
         };
         let plain = codesage_graph::search_page(&db, &embedding, None, &request).unwrap();
         request.explain = true;
@@ -1461,6 +1555,78 @@ mod tests {
         let hint = meta["hint"].as_str().unwrap();
         assert!(hint.contains("offset"), "{hint}");
         assert_eq!(obj["confidence"], json!("low"), "scalar fields survive");
+    }
+
+    #[test]
+    fn cap_search_keeps_more_files_over_source_drops_on_empty_and_respects_budget() {
+        let more_files = json!(
+            (10..15)
+                .map(|i| format!("src/extra_{i}.rs"))
+                .collect::<Vec<_>>()
+        );
+        // Source text is trimmed before more_files.
+        let rows: Vec<Value> = (0..10)
+            .map(|i| {
+                json!({
+                    "file_path": format!("src/f{i}.rs"),
+                    "content": fat_string(4_500),
+                    "score": 0.9 - i as f64 * 0.01,
+                })
+            })
+            .collect();
+        let trimmed = cap_to_budget_with(
+            json!({"results": rows, "more_files": more_files}),
+            "search",
+            MCP_BUDGET_CHARS,
+        );
+        assert_eq!(trimmed["more_files"], more_files);
+        assert_eq!(trimmed["_meta"]["field"], "results");
+        assert_eq!(
+            trimmed["_meta"]["returned"],
+            trimmed["results"].as_array().unwrap().len()
+        );
+        assert!(trimmed["_meta"].get("also_truncated_fields").is_none());
+
+        // An empty page after dropping an oversized trace carries no more_files.
+        let empty = cap_to_budget_with(
+            json!({
+                "results": [{
+                    "file_path": "src/a.rs",
+                    "content": "fn a() {}",
+                    "score": 1.0,
+                    "trace": [{"stage": "dense", "before": null, "after": 1.0, "reason": fat_string(MCP_BUDGET_CHARS)}]
+                }],
+                "more_files": more_files,
+            }),
+            "search",
+            MCP_BUDGET_CHARS,
+        );
+        assert!(empty["results"].as_array().unwrap().is_empty());
+        assert!(empty.get("more_files").is_none());
+
+        // When only more_files overflows a tight budget, it trims down to fit without falsely marking results truncated.
+        let tight = cap_to_budget_with(
+            json!({
+                "results": [{"file_path": "src/a.rs", "score": 1.0}],
+                "more_files": (10..20).map(|i| format!("src/very_long_module_path/file_{i}.rs")).collect::<Vec<_>>(),
+            }),
+            "search",
+            180,
+        );
+        assert_eq!(tight["results"].as_array().unwrap().len(), 1);
+        assert_eq!(tight["_meta"]["field"], "more_files");
+        assert_eq!(tight["_meta"]["total_results"], 10);
+        let kept_more = tight
+            .get("more_files")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        assert_eq!(tight["_meta"]["returned"], kept_more);
+        if let Some(arr) = tight.get("more_files") {
+            assert!(!arr.as_array().unwrap().is_empty());
+        }
+        let mut without_meta = tight.clone();
+        without_meta.as_object_mut().unwrap().remove("_meta");
+        assert!(serde_json::to_string(&without_meta).unwrap().len() <= 180);
     }
 
     #[test]

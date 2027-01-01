@@ -87,6 +87,7 @@ impl Kind {
 #[derive(Default)]
 pub(super) struct Signals {
     kinds: Vec<Kind>,
+    truncated_field: Option<String>,
     total_results: Option<u64>,
     returned: Option<u64>,
     clamps: Vec<Value>,
@@ -167,6 +168,11 @@ fn scan_object_at(map: &Map<String, Value>, depth: usize, out: &mut Signals) {
                 if is_true(child) =>
             {
                 out.mark(Kind::Bounded);
+            }
+            "_meta" => {
+                if let Some(field) = child.get("field").and_then(Value::as_str) {
+                    out.truncated_field.get_or_insert_with(|| field.to_owned());
+                }
             }
             "truncated" | "reachable_capped" if is_true(child) => {
                 out.mark(Kind::Truncated);
@@ -313,6 +319,10 @@ fn recover(
                 out.insert("returned".into(), json!(returned));
             }
             if offset_paged(tool)
+                && signals
+                    .truncated_field
+                    .as_deref()
+                    .is_none_or(|field| field == "results")
                 && let Some(returned) = signals.returned
                 && returned > 0
             {
@@ -1226,6 +1236,7 @@ mod tests {
                         paths: None,
                         adaptive_limit: false,
                         explain,
+                        name_more_files: false,
                     };
                     let page =
                         codesage_graph::search_page(&db, &embedding, None, &request).unwrap();
@@ -1502,6 +1513,33 @@ mod tests {
         let recover = &unpaged["completeness"]["recover"];
         assert_eq!(recover["total"], 69);
         assert!(recover.get("arguments").is_none());
+    }
+
+    #[test]
+    fn truncated_more_files_does_not_fabricate_results_offset_recovery() {
+        let payload = json!({
+            "results": [{"file_path": "src/a.rs"}],
+            "more_files": ["src/f10.rs", "src/f11.rs"],
+            "_meta": {
+                "truncated": true,
+                "field": "more_files",
+                "total_results": 8,
+                "returned": 2
+            }
+        });
+        let enveloped = envelope_of(
+            payload,
+            "search",
+            json!({"project": "/p", "query": "q", "offset": 0, "limit": 10}),
+        );
+        let recover = &enveloped["completeness"]["recover"];
+        assert_eq!(enveloped["completeness"]["kind"], "truncated");
+        assert_eq!(recover["total"], 8);
+        assert_eq!(recover["returned"], 2);
+        assert!(
+            recover.get("arguments").is_none(),
+            "more_files truncation must not advance results offset: {recover}"
+        );
     }
 
     #[test]

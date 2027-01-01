@@ -2,9 +2,10 @@
 
 ### Changed
 
-- Older CodeSage versions reject `index`, `find-symbol`, `dependencies` and other commands on indexes written by this release with an “upgrade codesage or rebuild the index” error. `describe` still runs.
+- MCP `search` and `codesage search` with offset 0 and limit 10 to 19 rank to 20 rows and list deduplicated file paths from places after the page up to 20 in `more_files` (`Also ranked (files only): ...` in CLI human output). Coverage on 160 questions rose from 134 to 146, and median search time rose from about 250 to 440 ms.
 - `codesage index`: chunking a 10 MiB file that is one long line fell from 1.94 s to 41 ms, with unchanged chunks. The time grew with the square of the file size.
 - `codesage index` and the watcher keep embedding vectors in one cache per user and reuse them after a branch switch, in a new worktree or clone, and for a moved Rust or C file. Switching ripgrep back over 16 commits fell from 79.8 to 1.9 s on CPU (median of 10). `CODESAGE_EMBEDDING_CACHE_MB` sets its size (default 1024, 0 is off); `--full` does not read it.
+- Older CodeSage versions reject `index`, `find-symbol`, `dependencies` and other commands on indexes written by this release with an “upgrade codesage or rebuild the index” error. `describe` still runs.
 - The daemon keeps what it parsed of Rust source files between requests, up to 64 MB. On the CodeSage repository, the median of repeated `impact_analysis` for one function fell from 2.12 to 0.55 s (10 interleaved runs on a busy 20-thread machine).
 - `codesage doctor`: compiles each embedded tree-sitter query once instead of twice, with unchanged results and diagnostics. Outside a project, median time fell from 485.1 to 261.2 ms (-46.2% time, 11 interleaved runs).
 

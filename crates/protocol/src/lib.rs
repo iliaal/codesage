@@ -1012,6 +1012,11 @@ pub struct SearchRequest {
     /// Include score provenance and per-stage explanations without changing ranking.
     #[serde(default)]
     pub explain: bool,
+    /// When true, and `offset` is 0 with `limit` in 10..20, rank as for limit 20
+    /// and return deduplicated files from rows after `limit` up to place 20 in
+    /// `SearchResults::more_files`.
+    #[serde(default)]
+    pub name_more_files: bool,
 }
 
 /// Ranking-flatness signal on a `search` page. `High` means the returned
@@ -2687,6 +2692,10 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SearchResults {
     pub results: Vec<SearchResult>,
+    /// The files ranked after the rows of this page, up to place 20, best first,
+    /// without files that already have a row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_files: Vec<String>,
     /// BM25 lookup failed and the page retained dense candidates. Present
     /// even when the page is empty; absent for a successful lookup with no hits.
     #[serde(default, skip_serializing_if = "Option::is_none")]

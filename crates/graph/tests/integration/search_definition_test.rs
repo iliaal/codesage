@@ -101,6 +101,7 @@ fn admitted_definitions_respect_restrictions_and_pagination() {
         paths: None,
         adaptive_limit: false,
         explain: true,
+        name_more_files: false,
     };
     let unrestricted = search(&db, &near, None, &request).unwrap();
     assert_eq!(unrestricted.len(), 1);

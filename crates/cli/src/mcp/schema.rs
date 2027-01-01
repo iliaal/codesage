@@ -650,15 +650,20 @@ mod tests {
         );
 
         let search = schema("search");
-        for key in ["confidence", "margin_pct", "cliff_at"] {
+        for key in ["confidence", "margin_pct", "cliff_at", "more_files"] {
             assert!(
                 search["properties"].get(key).is_some(),
                 "search schema must describe `{key}`"
             );
         }
+        assert_eq!(search["properties"]["more_files"]["type"], json!("array"));
+        assert_eq!(
+            search["properties"]["more_files"]["items"]["type"],
+            json!("string")
+        );
         let search_required = search["required"].as_array().expect("required array");
         assert!(search_required.iter().any(|r| r == "results"));
-        for key in ["confidence", "margin_pct", "cliff_at"] {
+        for key in ["confidence", "margin_pct", "cliff_at", "more_files"] {
             assert!(
                 !search_required.iter().any(|r| r == key),
                 "`{key}` is optional on the wire"

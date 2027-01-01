@@ -472,6 +472,13 @@ pub(super) fn finish_response(
     } else {
         BTreeSet::new()
     };
+    let without_names = (tool == "search" && value.get("more_files").is_some()).then(|| {
+        let mut plain = value.clone();
+        if let Some(map) = plain.as_object_mut() {
+            map.remove("more_files");
+        }
+        (plain, shortened.clone())
+    });
     stamp_cost(value, options, elapsed, Some(budget), notes);
     trim_to_budget(
         value,
@@ -481,6 +488,21 @@ pub(super) fn finish_response(
         tool,
         shortened,
     );
+    // Even the note about omitted names costs bytes: names never cost a fitting answer its budget.
+    if let Some((mut plain, shortened)) = without_names
+        && value.to_string().len() > budget
+    {
+        stamp_cost(&mut plain, options, elapsed, Some(budget), notes);
+        trim_to_budget(
+            &mut plain,
+            budget,
+            retry.as_ref(),
+            envelope_enabled,
+            tool,
+            shortened,
+        );
+        *value = plain;
+    }
     stamp_cost(
         value,
         options,
@@ -623,6 +645,31 @@ fn trim_to_budget(
             // while batching reductions, then check the refreshed disclosure and payload.
             let batch_excess = (tool == "find_references").then_some(excess);
             shorten_sources(value, path, &mut shortened, batch_excess);
+        } else if tool == "search"
+            && has_nonempty_more_files(value)
+            && let Some(path) = drop_last_search_content(value)
+        {
+            shortened.insert(path);
+        } else if tool == "search" && has_nonempty_more_files(value) {
+            let path = "/more_files".to_string();
+            if !envelope_enabled
+                && !legacy_counts
+                    .iter()
+                    .any(|(_, existing, _)| *existing == path)
+            {
+                let original = value["more_files"].as_array().map_or(0, Vec::len);
+                legacy_counts.push(("more_files".into(), path.clone(), original));
+            }
+            let rows = value["more_files"]
+                .as_array_mut()
+                .expect("selected nonempty more_files");
+            rows.pop();
+            if rows.is_empty()
+                && let Some(map) = value.as_object_mut()
+            {
+                map.remove("more_files");
+            }
+            *removed.entry(path).or_default() += 1;
         } else if let Some(path) = largest_rows(value, "") {
             let rows = value
                 .pointer_mut(&path)
@@ -643,10 +690,22 @@ fn trim_to_budget(
                     .map(|part| part.replace("~1", "/").replace("~0", "~"))
                     .collect::<Vec<_>>()
                     .join(".");
-                legacy_counts.push((label, path.clone(), rows.len()));
+                if path == "/results"
+                    && legacy_meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("field"))
+                        .is_none()
+                    && legacy_counts
+                        .first()
+                        .is_some_and(|(_, existing, _)| existing == "/more_files")
+                {
+                    legacy_counts.insert(0, (label, path.clone(), rows.len()));
+                } else {
+                    legacy_counts.push((label, path.clone(), rows.len()));
+                }
             }
             let dropped = rows.pop().expect("selected nonempty array");
-            if reference_rows && !shortened.is_empty() {
+            if path == "/results" && !shortened.is_empty() {
                 let dropped_prefix = format!("/results/{}/", rows.len());
                 shortened.retain(|path| !path.starts_with(&dropped_prefix));
             }
@@ -795,6 +854,27 @@ fn protected_rows(path: &str) -> bool {
     path.ends_with("/files") || path.ends_with("/clustered_directories")
 }
 
+fn has_nonempty_more_files(value: &Value) -> bool {
+    value
+        .get("more_files")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty())
+}
+
+/// Remove `content` from the lowest-ranked `search` row that still carries
+/// source text so `more_files` survives ahead of source text under a tight budget.
+fn drop_last_search_content(value: &mut Value) -> Option<String> {
+    let rows = value.get_mut("results")?.as_array_mut()?;
+    for (index, row) in rows.iter_mut().enumerate().rev() {
+        if let Some(map) = row.as_object_mut()
+            && map.remove("content").is_some()
+        {
+            return Some(format!("/results/{index}/content"));
+        }
+    }
+    None
+}
+
 fn legacy_array_counts(meta: &Value) -> Vec<(String, String, usize)> {
     fn pointer(field: &str) -> String {
         field
@@ -891,6 +971,7 @@ fn largest_rows(value: &Value, path: &str) -> Option<String> {
                             | "kinds"
                             | "reasons"
                             | "cycle_files"
+                            | "more_files"
                             | "trace"
                             | "stages"
                     ) {
@@ -969,6 +1050,233 @@ mod tests {
                 .iter()
                 .all(|row| row.get("content").is_none())
         );
+    }
+
+    #[test]
+    fn search_more_files_survives_every_detail_level() {
+        let more_files = json!(["src/f10.rs", "src/f11.rs", "src/f12.rs"]);
+        let original = json!({
+            "confidence": "high",
+            "cliff_at": 2,
+            "margin_pct": 60,
+            "more_files": more_files,
+            "results": (0..10).map(|i| json!({
+                "handle": format!("chunk:src/f{i}.rs:1-3"),
+                "file_path": format!("src/f{i}.rs"),
+                "language": "rust",
+                "start_line": 1,
+                "end_line": 3,
+                "score": 1.0 - i as f64 / 20.0,
+                "content": format!("fn item_{i}() {{}}")
+            })).collect::<Vec<_>>()
+        });
+        for detail in [Detail::Compact, Detail::Standard, Detail::Full] {
+            let mut projected = original.clone();
+            project_search(&mut projected, detail);
+            project(&mut projected, detail);
+            assert_eq!(
+                projected["more_files"],
+                more_files,
+                "more_files dropped at detail={}",
+                detail.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_more_files_never_push_a_fitting_answer_over_budget() {
+        for envelope in [true, false] {
+            let mut fitting = 0;
+            for pad in 0..900 {
+                let answer = |more_files: Option<Value>| {
+                    let mut value = json!({
+                        "results": [{
+                            "handle": format!("chunk:src/{}.rs:1-5", "f".repeat(pad)),
+                            "file_path": "src/f.rs",
+                            "language": "rust",
+                            "start_line": 1,
+                            "end_line": 5,
+                            "score": 0.9
+                        }, {
+                            "handle": "chunk:src/g.rs:1-5",
+                            "file_path": "src/g.rs",
+                            "language": "rust",
+                            "start_line": 1,
+                            "end_line": 5,
+                            "score": 0.8
+                        }],
+                        "confidence": "low",
+                        "margin_pct": 1,
+                        "cliff_at": 1,
+                        "tool": "search"
+                    });
+                    if let Some(names) = more_files {
+                        value["more_files"] = names;
+                    }
+                    let args = json!({"project": "/p", "query": "q", "budget_tokens": 256})
+                        .as_object()
+                        .unwrap()
+                        .clone();
+                    finish(
+                        CallToolResult::structured(value),
+                        "search",
+                        &args,
+                        Duration::from_millis(5),
+                        32_000,
+                        envelope,
+                    )
+                    .structured_content
+                    .unwrap()
+                    .to_string()
+                    .len()
+                };
+                if answer(None) <= 1024 {
+                    fitting += 1;
+                    let bytes = answer(Some(json!(["src/a.rs", "src/b.rs"])));
+                    assert!(
+                        bytes <= 1024,
+                        "envelope={envelope} pad={pad}: {bytes} bytes"
+                    );
+                }
+            }
+            assert!(
+                (1..900).contains(&fitting),
+                "sweep must cross the budget: {fitting}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_budget_keeps_more_files_over_source_and_never_exceeds_budget() {
+        let more_files = json!(
+            (10..20)
+                .map(|i| format!("src/extra/file_{i}.rs"))
+                .collect::<Vec<_>>()
+        );
+        let rows: Vec<_> = (0..10)
+            .map(|i| {
+                json!({
+                    "handle": format!("chunk:src/f{i}.rs:1-40"),
+                    "file_path": format!("src/f{i}.rs"),
+                    "language": "rust",
+                    "start_line": 1,
+                    "end_line": 40,
+                    "score": 0.9 - i as f64 * 0.01,
+                    "content": format!("fn item_{i}() {{ {} }}", "body(); ".repeat(80))
+                })
+            })
+            .collect();
+
+        // Moderate budget: source text shrinks/drops so every row and more_files entry survives.
+        let moderate_args = json!({"project": "/p", "query": "q", "budget_tokens": 640})
+            .as_object()
+            .unwrap()
+            .clone();
+        let moderate = finish(
+            CallToolResult::structured(json!({
+                "results": rows,
+                "more_files": more_files,
+                "confidence": "low",
+                "margin_pct": 1,
+                "cliff_at": 10,
+                "tool": "search"
+            })),
+            "search",
+            &moderate_args,
+            Duration::from_millis(5),
+            32_000,
+            true,
+        );
+        let moderate_payload = moderate.structured_content.unwrap();
+        assert!(moderate_payload.to_string().len() <= 640 * 4);
+        assert!(moderate_payload["cost"].get("budget_exceeded").is_none());
+        assert_eq!(moderate_payload["results"].as_array().unwrap().len(), 10);
+        assert_eq!(moderate_payload["more_files"], more_files);
+        assert_eq!(moderate_payload["completeness"]["kind"], "truncated");
+        assert!(
+            !moderate_payload["completeness"]["recover"]["shortened"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Even when content is <= 256 bytes, source text is dropped ahead of more_files.
+        let short_source_args = json!({"project": "/p", "query": "q", "budget_tokens": 256})
+            .as_object()
+            .unwrap()
+            .clone();
+        let short_source = finish(
+            CallToolResult::structured(json!({
+                "results": (0..2).map(|i| json!({
+                    "handle": format!("chunk:src/f{i}.rs:1-5"),
+                    "file_path": format!("src/f{i}.rs"),
+                    "language": "rust",
+                    "start_line": 1,
+                    "end_line": 5,
+                    "score": 0.9 - i as f64 * 0.1,
+                    "content": format!("fn item_{i}() {{ {} }}", "x".repeat(200))
+                })).collect::<Vec<_>>(),
+                "more_files": (10..20).map(|i| format!("src/deep/module/path/file_{i}.rs")).collect::<Vec<_>>(),
+                "tool": "search"
+            })),
+            "search",
+            &short_source_args,
+            Duration::from_millis(5),
+            32_000,
+            true,
+        );
+        let short_payload = short_source.structured_content.unwrap();
+        assert!(short_payload.to_string().len() <= 1024, "{short_payload}");
+        assert_eq!(short_payload["results"].as_array().unwrap().len(), 2);
+        assert!(
+            short_payload["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row.get("content").is_none())
+        );
+        assert_eq!(short_payload["more_files"].as_array().unwrap().len(), 10);
+
+        // Tight budget (minimum 256 tokens = 1024 bytes): more_files drops to 0 (omitted) so budget holds.
+        let tight_args = json!({"project": "/p", "query": "q", "budget_tokens": 256})
+            .as_object()
+            .unwrap()
+            .clone();
+        let tight = finish(
+            CallToolResult::structured(json!({
+                "results": rows,
+                "more_files": more_files,
+                "confidence": "low",
+                "margin_pct": 1,
+                "cliff_at": 10,
+                "tool": "search"
+            })),
+            "search",
+            &tight_args,
+            Duration::from_millis(5),
+            32_000,
+            true,
+        );
+        let tight_payload = tight.structured_content.unwrap();
+        assert!(
+            tight_payload.to_string().len() <= 256 * 4,
+            "tight search response exceeded budget: {} > 1024: {tight_payload}",
+            tight_payload.to_string().len()
+        );
+        assert!(tight_payload["cost"].get("budget_exceeded").is_none());
+        assert!(
+            tight_payload.get("more_files").is_none(),
+            "more_files must be omitted completely when tight budget needs the room: {tight_payload}"
+        );
+        let trimmed = tight_payload["completeness"]["recover"]["trimmed"]
+            .as_array()
+            .unwrap();
+        let more_entry = trimmed
+            .iter()
+            .find(|entry| entry["field"] == "/more_files")
+            .expect("trimmed must disclose omitted more_files");
+        assert_eq!(more_entry["returned"], 0);
+        assert_eq!(more_entry["omitted"], 10);
     }
 
     #[test]
