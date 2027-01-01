@@ -163,6 +163,12 @@ thread_local! {
     static COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static VISITED_QUERIES: std::cell::RefCell<Vec<(Language, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn compile_query(lang: Language, src: &str) -> Result<Query, tree_sitter::QueryError> {
     #[cfg(test)]
     COMPILATIONS.with(|count| count.set(count.get() + 1));
@@ -176,6 +182,8 @@ fn validate_one(
     required_captures: &[&str],
     errors: &mut Vec<String>,
 ) -> Option<usize> {
+    #[cfg(test)]
+    VISITED_QUERIES.with(|visited| visited.borrow_mut().push((lang, kind.to_string())));
     match compile_query(lang, src) {
         Ok(query) => {
             for cap in required_captures {
@@ -370,6 +378,90 @@ mod tests {
             .is_err()
         );
         assert_eq!(COMPILATIONS.with(|count| count.get()), 3);
+    }
+
+    /// Records the queries the public entry point validates, independently of the
+    /// compilation counter.
+    #[test]
+    fn public_entry_point_visits_every_language_and_query_kind() {
+        let languages = [
+            Language::Php,
+            Language::Python,
+            Language::C,
+            Language::Cpp,
+            Language::Java,
+            Language::Rust,
+            Language::JavaScript,
+            Language::TypeScript,
+            Language::Go,
+            Language::Blood,
+        ];
+        let mut expected = Vec::new();
+        for kind in ["symbol", "reference"] {
+            for lang in languages {
+                expected.push((format!("{lang:?}"), kind.to_string()));
+            }
+        }
+        expected.sort();
+        assert_eq!(expected.len(), 20);
+
+        VISITED_QUERIES.with(|visited| visited.borrow_mut().clear());
+        validate_all_queries().unwrap();
+        let mut actual: Vec<_> = VISITED_QUERIES
+            .with(|visited| std::mem::take(&mut *visited.borrow_mut()))
+            .into_iter()
+            .map(|(lang, kind)| (format!("{lang:?}"), kind))
+            .collect();
+        actual.sort();
+        assert_eq!(
+            actual, expected,
+            "validate_all_queries must validate the symbol and reference queries of every language"
+        );
+    }
+
+    #[test]
+    fn production_queries_are_compiled_only_by_compile_query() {
+        let source = include_str!("validate.rs").replace("\r\n", "\n");
+        let (production, _) = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("validate.rs must contain #[cfg(test)] mod tests");
+
+        let start = production
+            .find("\nfn compile_query(")
+            .expect("validate.rs must define compile_query");
+        let open = start
+            + production[start..]
+                .find('{')
+                .expect("compile_query must have a body");
+        let mut depth = 0;
+        let mut end = None;
+        for (offset, ch) in production[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(open + offset + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end.expect("compile_query body must be closed");
+
+        let normalize = |text: &str| text.split_whitespace().collect::<String>();
+        let needle = concat!("Query", "::new");
+        assert!(
+            normalize(&production[open..end]).contains(needle),
+            "compile_query must compile queries"
+        );
+        let outside = normalize(&format!("{}{}", &production[..open], &production[end..]));
+        assert!(
+            !outside.contains(needle),
+            "production code in validate.rs calls Query::new outside compile_query; \
+             use compile_query so the compilation count remains accurate"
+        );
     }
 
     /// Compare with the original two-pass validator, which compiled every query twice.
