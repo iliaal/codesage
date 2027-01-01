@@ -822,20 +822,16 @@ fn parse_laravel_routes(ctx: &MapperContext) -> Result<Vec<LaravelRoute>> {
     }
     // Capture fluent calls before the verb so each registration inherits its prefixes.
     let route_re = Regex::new(
-        r#"(?ms)Route::((?:[A-Za-z_]\w*\s*\((?:[^;{}'"]|'[^']*'|"[^"]*")*?\)\s*->\s*)*)(get|post|put|patch|delete|options|any|match|resource|apiResource)\s*\(\s*(?:\[[^\]]*\]\s*,\s*)?['"]([^'"]+)['"](?:\s*,\s*(?:\[\s*)?(\\?[A-Za-z_][A-Za-z0-9_\\]*)::class(?:\s*,\s*['"]([^'"]+)['"])?)?"#,
+        r#"(?ms)Route::((?:[A-Za-z_]\w*\s*\((?:[^;{}'"]|'[^']*'|"[^"]*")*?\)\s*->\s*)*)(get|post|put|patch|delete|options|any|match|resource|apiResource)\s*\(\s*(?:\[[^\]]*\]\s*,\s*)?['"]([^'"]*)['"](?:\s*,\s*(?:['"]([^'"@]+)['"]|(?:\[\s*)?(\\?[A-Za-z_][A-Za-z0-9_\\]*)::class(?:\s*,\s*['"]([^'"]+)['"])?))?"#,
     )?;
     // Match only the group opener; php_block_end handles nested braces.
     let controller_group_re = Regex::new(
-        r#"(?ms)Route::((?:[A-Za-z_]\w*\s*\((?:[^;{}'"]|'[^']*'|"[^"]*")*?\)\s*->\s*)*)controller\s*\(\s*(\\?[A-Za-z_][A-Za-z0-9_\\]*)::class\s*\)\s*->\s*((?:[A-Za-z_]\w*\s*\((?:[^;{}'"]|'[^']*'|"[^"]*")*?\)\s*->\s*)*)group\s*\(\s*(?:(\[(?:[^\[\]]|\[[^\]]*\])*\])\s*,\s*)?(?:function\s*\([^)]*\)(?:\s*use\s*\([^)]*\))?|fn\s*\([^)]*\))\s*\{"#,
-    )?;
-    // Controller groups supply the class; inner routes name only the action.
-    let group_inner_re = Regex::new(
-        r#"(?ms)Route::((?:[A-Za-z_]\w*\s*\((?:[^;{}'"]|'[^']*'|"[^"]*")*?\)\s*->\s*)*)(get|post|put|patch|delete|options|any)\s*\(\s*['"]([^'"]+)['"](?:\s*,\s*['"]([^'"]+)['"])?"#,
+        r#"(?ms)Route::((?:[A-Za-z_]\w*\s*\((?:[^;{}'"]|'[^']*'|"[^"]*")*?\)\s*->\s*)*)controller\s*\(\s*(\\?[A-Za-z_][A-Za-z0-9_\\]*)::class\s*\)\s*->\s*((?:[A-Za-z_]\w*\s*\((?:[^;{}'"]|'[^']*'|"[^"]*")*?\)\s*->\s*)*)group\s*\(\s*(?:(\[(?:[^\[\]]|\[[^\]]*\])*\])\s*,\s*)?(?:static\s+)?(?:function\s*\([^)]*\)(?:\s*use\s*\([^)]*\))?|fn\s*\([^)]*\))(?:\s*:\s*\w+)?\s*\{"#,
     )?;
     // Plain groups allow one nested options array (e.g. middleware => ['auth']).
     // Chain matches cannot cross closure bodies; php_block_end finds their extent.
     let group_re = Regex::new(
-        r#"(?ms)Route::((?:[A-Za-z_]\w*\s*\((?:[^;{}'"]|'[^']*'|"[^"]*")*?\)\s*->\s*)*)group\s*\(\s*(?:(\[(?:[^\[\]]|\[[^\]]*\])*\])\s*,\s*)?(?:function\s*\([^)]*\)(?:\s*use\s*\([^)]*\))?|fn\s*\([^)]*\))\s*\{"#,
+        r#"(?ms)Route::((?:[A-Za-z_]\w*\s*\((?:[^;{}'"]|'[^']*'|"[^"]*")*?\)\s*->\s*)*)group\s*\(\s*(?:(\[(?:[^\[\]]|\[[^\]]*\])*\])\s*,\s*)?(?:static\s+)?(?:function\s*\([^)]*\)(?:\s*use\s*\([^)]*\))?|fn\s*\([^)]*\))(?:\s*:\s*\w+)?\s*\{"#,
     )?;
     for file in ["web.php", "api.php", "console.php", "channels.php"] {
         let rel = format!("routes/{file}");
@@ -870,7 +866,7 @@ fn parse_laravel_routes(ctx: &MapperContext) -> Result<Vec<LaravelRoute>> {
         };
         // Comments must not create routes; preserve literal paths and match offsets.
         let scanned = strip_php_comments_preserving_strings(&raw);
-        let imports = parse_php_use_imports(&raw);
+        let imports = parse_php_use_imports(&scanned);
         let file_prefixes = file_default_route_prefixes(file);
 
         let scan = RouteScan {
@@ -880,7 +876,6 @@ fn parse_laravel_routes(ctx: &MapperContext) -> Result<Vec<LaravelRoute>> {
             route_re: &route_re,
             group_re: &group_re,
             controller_group_re: &controller_group_re,
-            group_inner_re: &group_inner_re,
         };
         scan_route_region(&scan, &scanned, 0, &file_prefixes, None, 0, &mut out);
     }
@@ -899,7 +894,6 @@ struct RouteScan<'a> {
     route_re: &'a Regex,
     group_re: &'a Regex,
     controller_group_re: &'a Regex,
-    group_inner_re: &'a Regex,
 }
 
 /// One route group awaiting descent, with the prefix chain its inner
@@ -984,9 +978,7 @@ fn scan_route_region(
     for cap in scan.controller_group_re.captures_iter(region) {
         let Some(whole) = cap.get(0) else { continue };
         let raw_class = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-        let Some(class) = resolve_imported_class(scan.imports, raw_class) else {
-            continue;
-        };
+        let class = resolve_imported_class(scan.imports, raw_class);
         let Some(close) = php_block_end(region, whole.end() - 1) else {
             continue;
         };
@@ -1066,14 +1058,7 @@ fn scan_route_region(
     }
 
     // Routes belonging to this level: everything not inside a nested group.
-    // Within a controller group the trailing argument is a bare action
-    // string, a shape only `group_inner_re` captures.
-    let re = if controller.is_some() {
-        scan.group_inner_re
-    } else {
-        scan.route_re
-    };
-    for cap in re.captures_iter(region) {
+    for cap in scan.route_re.captures_iter(region) {
         let Some(whole) = cap.get(0) else { continue };
         if owned
             .iter()
@@ -1091,7 +1076,17 @@ fn scan_route_region(
             cap.get(2).map(|m| m.start() - whole.start()).unwrap_or(0),
         );
         let pattern = cap.get(3).map(|m| m.as_str()).unwrap_or("");
-        if verb.is_empty() || pattern.is_empty() {
+        if verb.is_empty() {
+            continue;
+        }
+        // An empty URI is the group's own route, but only as a whole argument:
+        // `'' . $path` says nothing about the URI.
+        if pattern.is_empty()
+            && !cap
+                .get(3)
+                .and_then(|m| region.get(m.end() + 1..))
+                .is_some_and(|rest| rest.trim_start().starts_with([',', ')']))
+        {
             continue;
         }
         let full: Vec<String> = prefixes
@@ -1101,22 +1096,18 @@ fn scan_route_region(
                 cap.get(1).map(|m| m.as_str()).unwrap_or(""),
             ))
             .collect();
-        let (controller_class, action) = match controller {
-            Some(class) => (
-                Some(class.to_string()),
-                cap.get(4).map(|m| m.as_str().to_string()),
+        let text = |group: usize| cap.get(group).map(|m| m.as_str());
+        // A route names its own class, or only an action of the class its
+        // controller group supplies. For a resource the string is a class.
+        let (controller_class, action) = match (text(5), text(4), controller) {
+            (Some(raw_class), _, _) => (
+                Some(resolve_imported_class(scan.imports, raw_class)),
+                text(6).map(str::to_string),
             ),
-            None => {
-                let raw_class = cap.get(4).map(|m| m.as_str()).unwrap_or("");
-                (
-                    if raw_class.is_empty() {
-                        None
-                    } else {
-                        resolve_imported_class(scan.imports, raw_class)
-                    },
-                    cap.get(5).map(|m| m.as_str().to_string()),
-                )
+            (None, Some(action), Some(class)) if !verb.ends_with("RESOURCE") => {
+                (Some(class.to_string()), Some(action.to_string()))
             }
+            _ => (None, None),
         };
         out.push(LaravelRoute {
             file: scan.rel.to_string(),
@@ -1130,49 +1121,46 @@ fn scan_route_region(
     }
 }
 
-/// Map PHP import short names and aliases to FQCNs for controller matching.
+/// Map PHP import names and aliases to the full names they stand for, for
+/// single, comma-separated and grouped (`use A\{B, C as D};`) class imports.
 fn parse_php_use_imports(source: &str) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
     for cap in php_use_import_re().captures_iter(source) {
-        let Some(fqcn) = cap
-            .get(1)
-            .map(|m| m.as_str().trim_start_matches('\\').to_string())
-        else {
-            continue;
-        };
-        let alias = cap
-            .get(2)
-            .map(|m| m.as_str().to_string())
-            .or_else(|| fqcn.rsplit('\\').next().map(|s| s.to_string()));
-        if let Some(a) = alias {
-            out.insert(a, fqcn);
+        let prefix = cap.get(1).map_or("", |m| m.as_str());
+        let clauses = cap.get(2).or_else(|| cap.get(3)).map_or("", |m| m.as_str());
+        for clause in clauses.split(',') {
+            let words: Vec<&str> = clause.split_whitespace().collect();
+            // Anything else is a `function` or `const` import.
+            let (name, alias) = match words[..] {
+                [name] => (name, name.rsplit('\\').next().unwrap_or(name)),
+                [name, _as, alias] => (name, alias),
+                _ => continue,
+            };
+            let fqcn = format!("{prefix}{name}");
+            out.insert(alias.to_string(), fqcn.trim_start_matches('\\').to_string());
         }
     }
     out
 }
 
-/// Resolve a class reference written at a route call site to its
-/// fully-qualified namespace, using the `use` map when the reference
-/// is a short name. Returns `None` when the input is empty.
+/// Resolve a class reference written at a route call site to its fully
+/// qualified name: one with a leading `\` is already complete, and in any
+/// other the first segment goes through the `use` map (`Api\User` after
+/// `use App\Http\Controllers\Api;`).
 fn resolve_imported_class(
     imports: &std::collections::HashMap<String, String>,
     raw: &str,
-) -> Option<String> {
-    let trimmed = raw.trim_start_matches('\\');
-    if trimmed.is_empty() {
-        return None;
+) -> String {
+    if let Some(absolute) = raw.strip_prefix('\\') {
+        return absolute.to_string();
     }
-    if trimmed.contains('\\') {
-        return Some(trimmed.to_string());
+    let first = raw.split('\\').next().unwrap_or(raw);
+    // A name with no import stays as written, so `laravel_controllers` can
+    // still match a short one by basename.
+    match imports.get(first) {
+        Some(full) => format!("{full}{}", &raw[first.len()..]),
+        None => raw.to_string(),
     }
-    // Short name → look up through use imports; fall back to the short
-    // name itself so `laravel_controllers` can still match by basename.
-    Some(
-        imports
-            .get(trimmed)
-            .cloned()
-            .unwrap_or_else(|| trimmed.to_string()),
-    )
 }
 
 // These run once per route file, route or group registration, or controller
@@ -1187,10 +1175,8 @@ fn fluent_prefix_re() -> &'static Regex {
 fn php_use_import_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
-            r"(?m)^\s*use\s+([A-Za-z_\\][A-Za-z0-9_\\]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*;",
-        )
-        .expect("use regex must compile")
+        Regex::new(r"(?m)^\s*use\s+(?:([\w\\]+\\)\s*\{([\w\\,\s]*)\}|([\w\\,\s]+?))\s*;")
+            .expect("use regex must compile")
     })
 }
 
@@ -3246,6 +3232,157 @@ Route::get('/users', [Users::class, 'index']);
             psr4,
             vec![" foo"],
             "PSR-4 path ` foo/` must stay distinct from excluded `foo/`: {psr4:?}"
+        );
+    }
+
+    /// The routes of `routes/web.php` as `VERB uri Class@action` lines.
+    fn web_routes(source: &str) -> Vec<String> {
+        let dir = tempdir().unwrap();
+        write(dir.path(), "routes/web.php", source);
+        parse_laravel_routes(&MapperContext::for_root(dir.path()))
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                let class = r.controller_class.unwrap_or_else(|| "-".into());
+                let action = r.action.unwrap_or_else(|| "-".into());
+                format!("{} {} {class}@{action}", r.verb, r.pattern)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn laravel_group_closures_may_be_static_or_declare_a_return_type() {
+        for closure in [
+            "function ()",
+            "static function ()",
+            "function (): void",
+            "function () : void",
+            "static function () use ($guard): void",
+        ] {
+            let source = format!(
+                r#"<?php
+Route::prefix('admin')->group({closure} {{
+    Route::group(['middleware' => ['auth'], 'prefix' => 'team'], {closure} {{
+        Route::get('/users', [App\UserController::class, 'index']);
+    }});
+    Route::controller(App\PostController::class)->prefix('posts')->group({closure} {{
+        Route::get('/{{post}}', 'show');
+    }});
+}});
+"#
+            );
+            assert_eq!(
+                web_routes(&source),
+                [
+                    "GET /admin/team/users App\\UserController@index",
+                    "GET /admin/posts/{post} App\\PostController@show",
+                ],
+                "{closure}"
+            );
+        }
+    }
+
+    #[test]
+    fn laravel_empty_uri_is_the_route_of_its_group() {
+        assert_eq!(
+            web_routes(
+                r#"<?php
+Route::get('', [App\HomeController::class, 'index']);
+Route::prefix('bills')->group(function () {
+    Route::get('', [App\BillController::class, 'index']);
+    Route::match(['post', 'put'], "" , [App\BillController::class, 'store']);
+    Route::delete('');
+    Route::get('' . $path, [App\BillController::class, 'unknown']);
+});
+Route::controller(App\TagController::class)->prefix('tags')->group(function () {
+    Route::get('', 'index');
+});
+"#
+            ),
+            [
+                "GET bills App\\BillController@index",
+                "MATCH bills App\\BillController@store",
+                "DELETE bills -@-",
+                "GET tags App\\TagController@index",
+                "GET / App\\HomeController@index",
+            ]
+        );
+    }
+
+    #[test]
+    fn laravel_controller_names_resolve_through_every_class_import_form() {
+        assert_eq!(
+            web_routes(
+                r#"<?php
+use App\Http\Controllers\{
+    AController,
+    BController as Renamed, // not CController
+    Sub\DController,
+};
+use App\Http\Controllers\Api, App\Admin\Controllers as Admin;
+use function App\Http\{Ghost};
+use function App\OneController;
+/*
+use App\Old\TwoController;
+*/
+Route::get('a', [AController::class, 'x']);
+Route::get('b', [Renamed::class, 'x']);
+Route::get('d', DController::class);
+Route::get('e', [Api\V1\EController::class, 'x']);
+Route::get('f', [Admin\FController::class, 'x']);
+Route::get('g', [\Api\GController::class, 'x']);
+Route::get('h', [Other\HController::class, 'x']);
+Route::get('i', [Ghost::class, 'x']);
+Route::get('j', [OneController::class, 'x']);
+Route::get('k', [TwoController::class, 'x']);
+Route::get('l', [BController::class, 'x']);
+"#
+            ),
+            [
+                "GET a App\\Http\\Controllers\\AController@x",
+                "GET b App\\Http\\Controllers\\BController@x",
+                "GET d App\\Http\\Controllers\\Sub\\DController@-",
+                "GET e App\\Http\\Controllers\\Api\\V1\\EController@x",
+                "GET f App\\Admin\\Controllers\\FController@x",
+                "GET g Api\\GController@x",
+                "GET h Other\\HController@x",
+                "GET i Ghost@x",
+                "GET j OneController@x",
+                "GET k TwoController@x",
+                "GET l BController@x",
+            ]
+        );
+    }
+
+    #[test]
+    fn laravel_controller_group_keeps_handlers_its_routes_name() {
+        assert_eq!(
+            web_routes(
+                r#"<?php
+Route::controller(App\PostController::class)->group(function (): void {
+    Route::get('own', 'index');
+    Route::get('other', [App\TagController::class, 'show']);
+    Route::get('invokable', App\PingController::class);
+    Route::resource('photos', App\PhotoController::class);
+    Route::resource('old', 'OldController');
+    Route::match(['get', 'post'], 'both', 'save');
+    Route::get('closure', function () { return 1; });
+    Route::get('legacy', 'App\LegacyController@show');
+});
+Route::get('alone', 'index');
+"#
+            ),
+            [
+                "GET own App\\PostController@index",
+                "GET other App\\TagController@show",
+                "GET invokable App\\PingController@-",
+                "RESOURCE photos App\\PhotoController@-",
+                "RESOURCE old -@-",
+                "MATCH both App\\PostController@save",
+                "GET closure -@-",
+                "GET legacy -@-",
+                "GET alone -@-",
+            ]
         );
     }
 }

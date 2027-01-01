@@ -20,6 +20,9 @@
 - Feature mapping reads a `pnpm-workspace.yaml` whose `packages` list isn't indented, instead of guessing `packages/`, `apps/`, `extensions/` and `plugins/`.
 - `codesage map` keeps Flask and FastAPI routes when a call passes the application object as a keyword on its own line, an unrelated multi-line decorator sits above the handler, or another argument contains `methods`; a Django view wrapped in a decorator is named after the view. Single-quoted `pyproject.toml` names and scripts are read.
 - `codesage map` finds Rust binary modules and MCP servers when the project path is relative or goes through a symlinked parent directory, and reads single-quoted `Cargo.toml` package names and workspace members.
+- `codesage map` keeps a Laravel group's prefix when its closure is `static` or declares a return type (`function (): void {`): `Route::prefix('v1')->group(...)` gave `users` instead of `v1/users`. In Monica, Firefly III and Solidtime 1,061 routes were affected.
+- `codesage map` lists Laravel routes with an empty URI (`Route::get('', ...)`), and routes of `Route::controller(...)` groups that name their own class or use `match` or `resource`.
+- Laravel routes lead to controllers imported in a group (`use App\Http\Controllers\{UserController};`) or through a namespace (`Api\UserController::class` after `use App\Http\Controllers\Api;`), 476 routes in BookStack and Snipe-IT.
 - `codesage map` no longer loses JavaScript and TypeScript code after a quote inside a regex literal such as `/'/g`, or after an apostrophe in JSX text.
 - Rust import resolution no longer reports an answer as capped because of time the request spent elsewhere, or ignores a `Cargo.toml` after looking through 256 directories without one.
 - `codesage index` waits once for a stopped daemon instead of 15 seconds before every later batch.
