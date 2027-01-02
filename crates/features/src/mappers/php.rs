@@ -822,7 +822,7 @@ fn parse_laravel_routes(ctx: &MapperContext) -> Result<Vec<LaravelRoute>> {
     }
     // Capture fluent calls before the verb so each registration inherits its prefixes.
     let route_re = Regex::new(
-        r#"(?ms)Route::((?:[A-Za-z_]\w*\s*\((?:[^;{}'"]|'[^']*'|"[^"]*")*?\)\s*->\s*)*)(get|post|put|patch|delete|options|any|match|resource|apiResource)\s*\(\s*(?:\[[^\]]*\]\s*,\s*)?['"]([^'"]*)['"](?:\s*,\s*(?:['"]([^'"@]+)['"]|(?:\[\s*)?(\\?[A-Za-z_][A-Za-z0-9_\\]*)::class(?:\s*,\s*['"]([^'"]+)['"])?))?"#,
+        r#"(?ms)Route::((?:[A-Za-z_]\w*\s*\((?:[^;{}'"]|'[^']*'|"[^"]*")*?\)\s*->\s*)*)(get|post|put|patch|delete|options|any|match|resource|apiResource)\s*\(\s*(?:\[[^\]]*\]\s*,\s*)?['"]([^'"]*)['"]"#,
     )?;
     // Match only the group opener; php_block_end handles nested braces.
     let controller_group_re = Regex::new(
@@ -833,6 +833,7 @@ fn parse_laravel_routes(ctx: &MapperContext) -> Result<Vec<LaravelRoute>> {
     let group_re = Regex::new(
         r#"(?ms)Route::((?:[A-Za-z_]\w*\s*\((?:[^;{}'"]|'[^']*'|"[^"]*")*?\)\s*->\s*)*)group\s*\(\s*(?:(\[(?:[^\[\]]|\[[^\]]*\])*\])\s*,\s*)?(?:static\s+)?(?:function\s*\([^)]*\)(?:\s*use\s*\([^)]*\))?|fn\s*\([^)]*\))(?:\s*:\s*\w+)?\s*\{"#,
     )?;
+    let providers = read_route_providers(ctx);
     for file in ["web.php", "api.php", "console.php", "channels.php"] {
         let rel = format!("routes/{file}");
         if !ctx.allowed(&rel) {
@@ -867,7 +868,11 @@ fn parse_laravel_routes(ctx: &MapperContext) -> Result<Vec<LaravelRoute>> {
         // Comments must not create routes; preserve literal paths and match offsets.
         let scanned = strip_php_comments_preserving_strings(&raw);
         let imports = parse_php_use_imports(&scanned);
-        let file_prefixes = file_default_route_prefixes(file);
+        let scope = RouteScope {
+            prefixes: file_default_route_prefixes(file),
+            namespace: route_file_namespace(&providers, file),
+            controller: None,
+        };
 
         let scan = RouteScan {
             scanned: &scanned,
@@ -877,7 +882,7 @@ fn parse_laravel_routes(ctx: &MapperContext) -> Result<Vec<LaravelRoute>> {
             group_re: &group_re,
             controller_group_re: &controller_group_re,
         };
-        scan_route_region(&scan, &scanned, 0, &file_prefixes, None, 0, &mut out);
+        scan_route_region(&scan, &scanned, 0, &scope, 0, &mut out);
     }
     Ok(out)
 }
@@ -896,18 +901,256 @@ struct RouteScan<'a> {
     controller_group_re: &'a Regex,
 }
 
-/// One route group awaiting descent, with the prefix chain its inner
-/// routes inherit.
+/// What the routes of a region inherit from the groups around it.
+struct RouteScope {
+    prefixes: Vec<String>,
+    /// Put before the controllers that routes name as strings; empty for none,
+    /// `None` when the source doesn't spell it out.
+    namespace: Option<String>,
+    controller: Option<String>,
+}
+
+/// One route group awaiting descent, with the scope its inner routes inherit.
 struct PendingGroup<'r> {
     start: usize,
     end: usize,
     body: &'r str,
     body_start: usize,
-    prefixes: Vec<String>,
-    controller: Option<String>,
+    scope: RouteScope,
     /// Controller groups sort ahead of the plain-group match covering the
     /// identical span, so the plain duplicate drops out as "nested".
     controller_first: u8,
+}
+
+impl RouteScope {
+    /// The scope inside a group, from its fluent calls and its options array.
+    fn enter(&self, chains: &[&str], options: &str, controller: Option<String>) -> RouteScope {
+        let mut prefixes = self.prefixes.clone();
+        let mut namespace = self.namespace.clone();
+        for chain in chains {
+            prefixes.extend(fluent_route_prefixes(chain));
+            if let Some(m) = fluent_namespace_re().find(chain) {
+                namespace = self.nested_namespace(&chain[m.end()..]);
+            }
+        }
+        prefixes.extend(array_route_prefixes(options));
+        if let Some(value) = php_array_value(options, "namespace") {
+            namespace = self.nested_namespace(value);
+        }
+        RouteScope {
+            prefixes,
+            namespace,
+            controller,
+        }
+    }
+
+    /// `RouteGroup::formatNamespace` of Laravel 5.8 and later, for the group
+    /// namespace `value` starts with: a leading `\` replaces the outer one.
+    fn nested_namespace(&self, value: &str) -> Option<String> {
+        if value.starts_with("null") {
+            return self.namespace.clone();
+        }
+        let inner = php_whole_string(value)?;
+        if inner.starts_with('\\') {
+            return Some(inner.trim_matches('\\').to_string());
+        }
+        self.namespace
+            .as_deref()
+            .map(|outer| join_namespace(outer, &inner))
+    }
+
+    /// `Router::prependGroupNamespace` of Laravel 10 and later. Before, a name
+    /// that already had the namespace got it twice.
+    fn named_class(&self, class: &str) -> Option<String> {
+        if let Some(absolute) = class.strip_prefix('\\') {
+            return Some(absolute.to_string());
+        }
+        let outer = self.namespace.as_deref()?;
+        Some(if class.starts_with(outer) {
+            class.to_string()
+        } else {
+            join_namespace(outer, class)
+        })
+    }
+}
+
+fn join_namespace(outer: &str, inner: &str) -> String {
+    let inner = inner.trim_matches('\\');
+    if outer.is_empty() || inner.is_empty() {
+        format!("{outer}{inner}")
+    } else {
+        format!("{outer}\\{inner}")
+    }
+}
+
+/// The controller class and method a route names in `arguments`, the text after
+/// its URI: `[X::class, 'm']`, `X::class`, `'X@m'`, one of these as the `uses`
+/// of an options array, or only a method of the class its controller group
+/// supplies. For a resource a bare string is a class.
+fn route_handler(
+    arguments: &str,
+    is_resource: bool,
+    imports: &std::collections::HashMap<String, String>,
+    scope: &RouteScope,
+) -> (Option<String>, Option<String>) {
+    let Some(arguments) = arguments.trim_start().strip_prefix(',') else {
+        return (None, None);
+    };
+    let arguments = arguments.trim_start();
+    let value = php_array_value(arguments, "uses").unwrap_or(arguments);
+    if let Some(cap) = class_handler_re().captures(value) {
+        let method = cap.get(2).or_else(|| cap.get(3));
+        return (
+            Some(resolve_imported_class(imports, &cap[1])),
+            method.map(|m| m.as_str().to_string()),
+        );
+    }
+    let Some(name) = php_whole_string(value) else {
+        return (None, None);
+    };
+    let (class, method) = match name.split_once('@') {
+        Some((class, method)) => (class, Some(method)),
+        None if is_resource => (name.as_str(), None),
+        None => match &scope.controller {
+            Some(class) => return (Some(class.clone()), Some(name)),
+            None => (name.as_str(), None),
+        },
+    };
+    if !php_class_name_re().is_match(class) {
+        return (None, None);
+    }
+    match scope.named_class(class) {
+        Some(class) => (Some(class), method.map(str::to_string)),
+        None => (None, None),
+    }
+}
+
+/// The string literal that is the whole PHP expression `text` starts with. One
+/// that is concatenated or interpolates a variable has no fixed value.
+fn php_whole_string(text: &str) -> Option<String> {
+    let (value, rest) = php_string_literal(text)?;
+    rest.trim_start()
+        .starts_with([',', ')', ']', ';'])
+        .then_some(value)
+}
+
+/// The string literal `text` starts with, and the text after it.
+fn php_string_literal(text: &str) -> Option<(String, &str)> {
+    let quote = text.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let mut value = String::new();
+    let mut chars = text.char_indices().skip(1).peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            _ if c == quote => return Some((value, &text[i + 1..])),
+            '$' if quote == '"' => return None,
+            '\\' => {
+                let escaped = chars.next_if(|&(_, next)| next == '\\' || next == quote);
+                value.push(escaped.map_or(c, |(_, next)| next));
+            }
+            _ => value.push(c),
+        }
+    }
+    None
+}
+
+/// The text after `'key' =>` in the PHP array that `text` starts with. Keys of
+/// nested arrays and calls don't count.
+fn php_array_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    if !text.starts_with('[') && !text.starts_with("array(") {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if matches!(c, '\'' | '"') {
+            let end = rest.len() - php_skip_string(rest).len();
+            let literal = rest.get(1..end - 1);
+            rest = &rest[end..];
+            if depth == 1
+                && literal == Some(key)
+                && let Some(value) = rest.trim_start().strip_prefix("=>")
+            {
+                return Some(value.trim_start());
+            }
+            continue;
+        }
+        match c {
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    None
+}
+
+/// The text after the quoted string `text` starts with.
+fn php_skip_string(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() && bytes[i] != bytes[0] {
+        i += if bytes[i] == b'\\' { 2 } else { 1 };
+    }
+    text.get(i + 1..).unwrap_or("")
+}
+
+/// The `app/Providers` classes, without their comments. In apps made before
+/// Laravel 11, `RouteServiceProvider` loads the route files there, often in a
+/// group that has a namespace.
+fn read_route_providers(ctx: &MapperContext) -> Vec<String> {
+    let dir = ctx.root.join("app/Providers");
+    ctx.list_dir_files(&dir, |rel| rel.ends_with(".php"))
+        .iter()
+        .filter_map(|rel| ctx.read_source_file(&ctx.root.join(rel)))
+        .map(|raw| strip_php_comments_preserving_strings(&raw))
+        .collect()
+}
+
+/// The namespace `providers` give the group that loads `routes/{file}`, in the
+/// form of `RouteScope::namespace`.
+fn route_file_namespace(providers: &[String], file: &str) -> Option<String> {
+    let property = |provider: &str| match provider_namespace_re().find(provider) {
+        Some(m) if !provider[m.end()..].starts_with("null") => {
+            php_whole_string(&provider[m.end()..]).map(|ns| ns.trim_matches('\\').to_string())
+        }
+        _ => Some(String::new()),
+    };
+    let needle = format!("routes/{file}");
+    let Some((provider, loaded)) = providers
+        .iter()
+        .find_map(|provider| Some((provider.as_str(), provider.find(&needle)?)))
+    else {
+        // Loaded somewhere else. A provider's own namespace may apply or not.
+        return providers
+            .iter()
+            .all(|provider| property(provider).is_some_and(|ns| ns.is_empty()))
+            .then(String::new);
+    };
+    // The group's own calls: after the previous route file and inside the
+    // method that loads this one.
+    let before = &provider[..loaded];
+    let method = php_method_re().find_iter(before).last().map(|m| m.end());
+    let group = &before[method.max(before.rfind("routes/")).unwrap_or(0)..];
+    let Some(m) = group_namespace_re().find_iter(group).last() else {
+        return Some(String::new());
+    };
+    let value = &provider[loaded - group.len() + m.end()..];
+    let Some(rest) = value.strip_prefix("$this->namespace") else {
+        return php_whole_string(value).map(|ns| ns.trim_matches('\\').to_string());
+    };
+    let outer = property(provider)?;
+    let rest = rest.trim_start();
+    match rest.strip_prefix('.') {
+        Some(suffix) => {
+            php_whole_string(suffix.trim_start()).map(|inner| join_namespace(&outer, &inner))
+        }
+        None => rest.starts_with([',', ')', ']']).then_some(outer),
+    }
 }
 
 fn span_contains(outer: (usize, usize), start: usize, end: usize) -> bool {
@@ -963,8 +1206,7 @@ fn scan_route_region(
     scan: &RouteScan<'_>,
     region: &str,
     base: usize,
-    prefixes: &[String],
-    controller: Option<&str>,
+    scope: &RouteScope,
     depth: usize,
     out: &mut Vec<LaravelRoute>,
 ) {
@@ -977,8 +1219,7 @@ fn scan_route_region(
 
     for cap in scan.controller_group_re.captures_iter(region) {
         let Some(whole) = cap.get(0) else { continue };
-        let raw_class = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-        let class = resolve_imported_class(scan.imports, raw_class);
+        let text = |group: usize| cap.get(group).map_or("", |m| m.as_str());
         let Some(close) = php_block_end(region, whole.end() - 1) else {
             continue;
         };
@@ -987,20 +1228,11 @@ fn scan_route_region(
             end: close + 1,
             body: &region[whole.end()..close],
             body_start: whole.end(),
-            prefixes: prefixes
-                .iter()
-                .cloned()
-                .chain(fluent_route_prefixes(
-                    cap.get(1).map(|m| m.as_str()).unwrap_or(""),
-                ))
-                .chain(fluent_route_prefixes(
-                    cap.get(3).map(|m| m.as_str()).unwrap_or(""),
-                ))
-                .chain(array_route_prefixes(
-                    cap.get(4).map(|m| m.as_str()).unwrap_or(""),
-                ))
-                .collect(),
-            controller: Some(class),
+            scope: scope.enter(
+                &[text(1), text(3)],
+                text(4),
+                Some(resolve_imported_class(scan.imports, text(2))),
+            ),
             controller_first: 0,
         });
     }
@@ -1021,15 +1253,11 @@ fn scan_route_region(
             end: close + 1,
             body: &region[whole.end()..close],
             body_start: whole.end(),
-            prefixes: prefixes
-                .iter()
-                .cloned()
-                .chain(fluent_route_prefixes(chain))
-                .chain(array_route_prefixes(
-                    cap.get(2).map(|m| m.as_str()).unwrap_or(""),
-                ))
-                .collect(),
-            controller: controller.map(str::to_string),
+            scope: scope.enter(
+                &[chain],
+                cap.get(2).map_or("", |m| m.as_str()),
+                scope.controller.clone(),
+            ),
             controller_first: 1,
         });
     }
@@ -1050,8 +1278,7 @@ fn scan_route_region(
             scan,
             group.body,
             base + group.body_start,
-            &group.prefixes,
-            group.controller.as_deref(),
+            &group.scope,
             depth + 1,
             out,
         );
@@ -1089,26 +1316,21 @@ fn scan_route_region(
         {
             continue;
         }
-        let full: Vec<String> = prefixes
+        let full: Vec<String> = scope
+            .prefixes
             .iter()
             .cloned()
             .chain(fluent_route_prefixes(
                 cap.get(1).map(|m| m.as_str()).unwrap_or(""),
             ))
             .collect();
-        let text = |group: usize| cap.get(group).map(|m| m.as_str());
-        // A route names its own class, or only an action of the class its
-        // controller group supplies. For a resource the string is a class.
-        let (controller_class, action) = match (text(5), text(4), controller) {
-            (Some(raw_class), _, _) => (
-                Some(resolve_imported_class(scan.imports, raw_class)),
-                text(6).map(str::to_string),
-            ),
-            (None, Some(action), Some(class)) if !verb.ends_with("RESOURCE") => {
-                (Some(class.to_string()), Some(action.to_string()))
-            }
-            _ => (None, None),
-        };
+        let arguments = cap.get(3).and_then(|m| region.get(m.end() + 1..));
+        let (controller_class, action) = route_handler(
+            arguments.unwrap_or(""),
+            verb.ends_with("RESOURCE"),
+            scan.imports,
+            scope,
+        );
         out.push(LaravelRoute {
             file: scan.rel.to_string(),
             verb,
@@ -1169,6 +1391,50 @@ fn fluent_prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r#"\bprefix\s*\(\s*['"]([^'"]*)['"]\s*\)"#).expect("prefix regex must compile")
+    })
+}
+
+fn fluent_namespace_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\bnamespace\s*\(\s*").expect("fluent namespace regex must compile")
+    })
+}
+
+fn group_namespace_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"\bnamespace(?:\s*\(|['"]\s*=>)\s*"#)
+            .expect("group namespace regex must compile")
+    })
+}
+
+fn provider_namespace_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\$namespace\s*=\s*").expect("provider namespace regex must compile")
+    })
+}
+
+fn php_method_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bfunction\s+[A-Za-z_]").expect("method regex must compile"))
+}
+
+fn class_handler_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"^(?:\[\s*)?(\\?[A-Za-z_][A-Za-z0-9_\\]*)::class(?:\s*,\s*['"]([^'"]+)['"]|\s*\.\s*['"]@([^'"]+)['"])?"#,
+        )
+        .expect("class handler regex must compile")
+    })
+}
+
+fn php_class_name_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^\\?[A-Za-z_]\w*(?:\\[A-Za-z_]\w*)*$").expect("class name regex must compile")
     })
 }
 
@@ -1927,6 +2193,12 @@ mod tests {
             php_use_import_re,
             php_namespace_re,
             php_class_re,
+            fluent_namespace_re,
+            group_namespace_re,
+            provider_namespace_re,
+            php_method_re,
+            class_handler_re,
+            php_class_name_re,
         ] {
             assert!(std::ptr::eq(re(), re()), "{} recompiled", re().as_str());
         }
@@ -3239,7 +3511,11 @@ Route::get('/users', [Users::class, 'index']);
     fn web_routes(source: &str) -> Vec<String> {
         let dir = tempdir().unwrap();
         write(dir.path(), "routes/web.php", source);
-        parse_laravel_routes(&MapperContext::for_root(dir.path()))
+        route_lines(&MapperContext::for_root(dir.path()))
+    }
+
+    fn route_lines(ctx: &MapperContext) -> Vec<String> {
+        parse_laravel_routes(ctx)
             .unwrap()
             .into_iter()
             .map(|r| {
@@ -3377,12 +3653,300 @@ Route::get('alone', 'index');
                 "GET other App\\TagController@show",
                 "GET invokable App\\PingController@-",
                 "RESOURCE photos App\\PhotoController@-",
-                "RESOURCE old -@-",
+                "RESOURCE old OldController@-",
                 "MATCH both App\\PostController@save",
                 "GET closure -@-",
-                "GET legacy -@-",
-                "GET alone -@-",
+                "GET legacy App\\LegacyController@show",
+                "GET alone index@-",
             ]
+        );
+    }
+
+    /// What `protected $namespace` and the two default groups look like in a
+    /// Laravel 5 to 7 app.
+    const ROUTE_PROVIDER: &str = r#"<?php
+namespace App\Providers;
+class RouteServiceProvider extends ServiceProvider
+{
+    protected $namespace = 'App\Http\Controllers';
+
+    protected function mapWebRoutes()
+    {
+        Route::middleware('web')
+             ->namespace($this->namespace)
+             ->group(base_path('routes/web.php'));
+    }
+
+    protected function mapApiRoutes()
+    {
+        Route::prefix('api')->namespace($this->namespace . '\Api')
+             ->group(base_path('routes/api.php'));
+    }
+}
+"#;
+
+    #[test]
+    fn laravel_string_actions_lead_to_their_controller() {
+        let dir = tempdir().unwrap();
+        laravel_marker(dir.path());
+        write(
+            dir.path(),
+            "app/Providers/RouteServiceProvider.php",
+            ROUTE_PROVIDER,
+        );
+        write(
+            dir.path(),
+            "app/Http/Controllers/BillController.php",
+            "<?php\nnamespace App\\Http\\Controllers;\nclass BillController {}\n",
+        );
+        write(
+            dir.path(),
+            "routes/web.php",
+            r#"<?php
+Route::get('a', 'BillController@index')->name('a');
+Route::get('b/{x?}', ['uses' => 'BillController@show', 'as' => 'b']);
+Route::get('c', array('as' => 'uses', 'uses' => "Admin\\BillController@list"));
+Route::get('d', ['middleware' => ['uses' => 'No@no', 'auth'], 'uses' => [BillController::class, 'edit']]);
+Route::get('e', BillController::class . '@export');
+Route::get('f', '\Vendor\Pkg\LogController@index');
+Route::get('g', 'App\Http\Controllers\BillController@full');
+Route::get('h', 'PingController');
+Route::resource('i', 'BillController', ['only' => ['index']]);
+Route::match(['get', 'post'], 'j', 'BillController@save');
+Route::get('k', ['as' => 'k', function () { return ['uses' => 'No@no']; }]);
+Route::get('l', $class . '@show');
+Route::get('m', "{$area}Controller@show");
+Route::get('n', 'Bill' . 'Controller@show');
+Route::get('o', 'not a class@show');
+Route::get('p', ['as' => 'é"#,
+        );
+        write(
+            dir.path(),
+            "routes/api.php",
+            "<?php\nRoute::get('q', 'BillController@index');\n",
+        );
+        let ctx = MapperContext::for_root(dir.path());
+        assert_eq!(
+            route_lines(&ctx),
+            [
+                "GET a App\\Http\\Controllers\\BillController@index",
+                "GET b/{x?} App\\Http\\Controllers\\BillController@show",
+                "GET c App\\Http\\Controllers\\Admin\\BillController@list",
+                "GET d BillController@edit",
+                "GET e BillController@export",
+                "GET f Vendor\\Pkg\\LogController@index",
+                "GET g App\\Http\\Controllers\\BillController@full",
+                "GET h App\\Http\\Controllers\\PingController@-",
+                "RESOURCE i App\\Http\\Controllers\\BillController@-",
+                "MATCH j App\\Http\\Controllers\\BillController@save",
+                "GET k -@-",
+                "GET l -@-",
+                "GET m -@-",
+                "GET n -@-",
+                "GET o -@-",
+                "GET p -@-",
+                "GET api/q App\\Http\\Controllers\\Api\\BillController@index",
+            ]
+        );
+        let handlers: Vec<String> = laravel_route_handler_refs(&ctx)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.to_name)
+            .collect();
+        assert_eq!(handlers[0], "App\\Http\\Controllers\\BillController\\index");
+        let seeds = PhpMapper.map(&ctx).unwrap();
+        let controller = seeds
+            .iter()
+            .find(|s| s.source == "laravel-controller")
+            .unwrap();
+        assert!(
+            controller.summary.contains("GET a#index"),
+            "{}",
+            controller.summary
+        );
+    }
+
+    #[test]
+    fn laravel_group_namespaces_compose_as_in_laravel() {
+        assert_eq!(
+            web_routes(
+                r#"<?php
+Route::get('a', 'AController@x');
+Route::group(['namespace' => 'App\Http', 'prefix' => 'p'], function () {
+    Route::get('b', 'BController@x');
+    Route::namespace('Admin')->prefix('q')->group(function () {
+        Route::get('c', 'CController@x');
+        Route::get('d', 'App\Http\DController@x');
+        Route::get('e', 'App\Http\Admin\EController@x');
+        Route::group(['namespace' => '\Other\\'], function () {
+            Route::get('f', 'FController@x');
+        });
+        Route::group(['namespace' => null, 'where' => ['namespace' => 'No']], function () {
+            Route::get('g', 'GController@x');
+        });
+        Route::namespace("Area\\$area")->group(function () {
+            Route::get('h', 'HController@x');
+            Route::get('i', '\IController@x');
+            Route::get('j', [App\JController::class, 'x']);
+            Route::namespace('Inner')->group(function () {
+                Route::get('k', 'KController@x');
+            });
+            Route::namespace('\Known')->group(function () {
+                Route::get('l', 'LController@x');
+            });
+        });
+    });
+    Route::controller(App\MController::class)->namespace('N')->group(function () {
+        Route::get('m', 'x');
+        Route::get('n', 'NController@x');
+    });
+    Route::namespace('')->group(function () {
+        Route::get('o', 'OController@x');
+    });
+});
+"#
+            ),
+            [
+                // A level's groups come before its own routes.
+                "GET p/q/f Other\\FController@x",
+                "GET p/q/g App\\Http\\Admin\\GController@x",
+                "GET p/q/k -@-",
+                "GET p/q/l Known\\LController@x",
+                "GET p/q/h -@-",
+                "GET p/q/i IController@x",
+                "GET p/q/j App\\JController@x",
+                "GET p/q/c App\\Http\\Admin\\CController@x",
+                "GET p/q/d App\\Http\\Admin\\App\\Http\\DController@x",
+                "GET p/q/e App\\Http\\Admin\\EController@x",
+                "GET p/m App\\MController@x",
+                "GET p/n App\\Http\\N\\NController@x",
+                "GET p/o App\\Http\\OController@x",
+                "GET p/b App\\Http\\BController@x",
+                "GET a AController@x",
+            ]
+        );
+    }
+
+    #[test]
+    fn laravel_8_provider_with_its_namespace_commented_out_adds_none() {
+        let dir = tempdir().unwrap();
+        write(
+            dir.path(),
+            "app/Providers/RouteServiceProvider.php",
+            &ROUTE_PROVIDER.replace("protected $namespace", "// protected $namespace"),
+        );
+        write(
+            dir.path(),
+            "routes/web.php",
+            "<?php\nRoute::get('a', 'App\\Admin\\AController@x');\n",
+        );
+        assert_eq!(
+            route_lines(&MapperContext::for_root(dir.path())),
+            ["GET a App\\Admin\\AController@x"]
+        );
+    }
+
+    #[test]
+    fn laravel_route_provider_sets_each_files_namespace() {
+        let web = |source: &str| route_file_namespace(&[source.to_string()], "web.php");
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(route_file_namespace(&[], "web.php"), some(""));
+        assert_eq!(web(ROUTE_PROVIDER), some("App\\Http\\Controllers"));
+        assert_eq!(
+            route_file_namespace(&[ROUTE_PROVIDER.to_string()], "api.php"),
+            some("App\\Http\\Controllers\\Api")
+        );
+        // Any provider may load a file.
+        let broadcast = "function boot() { require base_path('routes/channels.php'); }";
+        assert_eq!(
+            route_file_namespace(
+                &[broadcast.to_string(), ROUTE_PROVIDER.to_string()],
+                "web.php"
+            ),
+            some("App\\Http\\Controllers")
+        );
+        assert_eq!(
+            route_file_namespace(
+                &[broadcast.to_string(), ROUTE_PROVIDER.to_string()],
+                "channels.php"
+            ),
+            some("")
+        );
+        assert_eq!(
+            route_file_namespace(&[broadcast.to_string()], "x.php"),
+            some("")
+        );
+        // The property alone says nothing about a file loaded elsewhere.
+        assert_eq!(
+            route_file_namespace(&[ROUTE_PROVIDER.to_string()], "x.php"),
+            None
+        );
+
+        let load = "->group(base_path('routes/web.php'));";
+        for (property, call, want) in [
+            (
+                "$namespace = 'App\\\\C';",
+                "->namespace($this->namespace)",
+                some("App\\C"),
+            ),
+            (
+                "$namespace = '';",
+                "->namespace($this->namespace)",
+                some(""),
+            ),
+            (
+                "$namespace = null;",
+                "->namespace($this->namespace)",
+                some(""),
+            ),
+            ("$namespace;", "->namespace($this->namespace)", some("")),
+            ("$other;", "->namespace($this->namespace)", some("")),
+            (
+                "$namespace = self::NS;",
+                "->namespace($this->namespace)",
+                None,
+            ),
+            ("$namespace = self::NS;", "", some("")),
+            ("$namespace = 'App\\C';", "", some("")),
+            ("", "->namespace('\\App\\C')", some("App\\C")),
+            ("", "->namespace($other)", None),
+            (
+                "$namespace = 'App';",
+                "->namespace($this->namespace . $x)",
+                None,
+            ),
+            (
+                "$namespace = 'App';",
+                "->namespace($this->namespaces())",
+                None,
+            ),
+        ] {
+            let source =
+                format!("protected {property} function map() {{ Route::a(){call}{load} }}");
+            assert_eq!(web(&source), want, "{source}");
+        }
+        // Laravel 5.3 passes options and a closure.
+        assert_eq!(
+            web("protected $namespace = 'App\\C';
+                function boot() { Route::namespace('No'); }
+                function mapWebRoutes() {
+                    Route::group(['middleware' => 'web', 'namespace' => $this->namespace],
+                        function ($router) { require base_path('routes/web.php'); });
+                }"),
+            some("App\\C")
+        );
+        // Neither another file's group nor another method's counts.
+        assert_eq!(
+            web(
+                "function boot() { Route::namespace('A')->group(base_path('routes/api.php'));
+                    Route::middleware('web')->group(base_path('routes/web.php')); }"
+            ),
+            some("")
+        );
+        assert_eq!(
+            web("function boot() { Route::namespace('A'); }
+                function map() { Route::middleware('web')->group(base_path('routes/web.php')); }"),
+            some("")
         );
     }
 }

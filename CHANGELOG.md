@@ -27,6 +27,7 @@
 - `codesage map` keeps a Laravel group's prefix when its closure is `static` or declares a return type (`function (): void {`): `Route::prefix('v1')->group(...)` gave `users` instead of `v1/users`. In Monica, Firefly III and Solidtime 1,061 routes were affected.
 - `codesage map` lists Laravel routes with an empty URI (`Route::get('', ...)`), and routes of `Route::controller(...)` groups that name their own class or use `match` or `resource`.
 - Laravel routes lead to controllers imported in a group (`use App\Http\Controllers\{UserController};`) or through a namespace (`Api\UserController::class` after `use App\Http\Controllers\Api;`), 476 routes in BookStack and Snipe-IT.
+- Laravel routes that name their controller in a string (`'UserController@show'`, or as `uses` in an options array) lead to it, and `impact` on a controller method lists its route file. Names follow the namespaces of route groups and of `RouteServiceProvider`. Firefly III had 645 such routes without a controller, FreeScout 68 and Akaunting 41.
 - `codesage map` no longer loses JavaScript and TypeScript code after a quote inside a regex literal such as `/'/g`, or after an apostrophe in JSX text.
 - Rust import resolution no longer reports an answer as capped because of time the request spent elsewhere, or ignores a `Cargo.toml` after looking through 256 directories without one.
 - `codesage index` waits once for a stopped daemon instead of 15 seconds before every later batch.
