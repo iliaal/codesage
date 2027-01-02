@@ -3,7 +3,7 @@ use ort::session::Session;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokenizers::Tokenizer;
 
-use crate::config::{wants_coreml, wants_cuda};
+use crate::config::wants_cpu;
 use crate::model::{load_onnx_session, max_seq_length};
 
 const RERANK_BATCH: usize = 32;
@@ -108,10 +108,10 @@ impl Reranker {
 }
 
 fn rerank_batch_size(device: &str) -> usize {
-    if wants_cuda(device) || wants_coreml(device) {
-        RERANK_BATCH
-    } else {
+    if wants_cpu(device) {
         CPU_RERANK_BATCH
+    } else {
+        RERANK_BATCH
     }
 }
 

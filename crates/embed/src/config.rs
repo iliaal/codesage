@@ -22,6 +22,10 @@ pub fn wants_coreml(device: &str) -> bool {
     matches!(device.trim().to_ascii_lowercase().as_str(), "coreml")
 }
 
+pub fn wants_cpu(device: &str) -> bool {
+    !wants_cuda(device) && !wants_coreml(device)
+}
+
 /// Reject unknown devices before provider selection can silently choose CPU.
 pub fn validate_device(device: &str) -> Result<()> {
     match device.trim().to_ascii_lowercase().as_str() {

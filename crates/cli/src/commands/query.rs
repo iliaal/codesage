@@ -3,9 +3,9 @@
 
 use anyhow::Result;
 use codesage_graph::{
-    FindSymbolOptions, RerankDefaults, TargetError, export_context_for_target,
-    export_context_with_rerank_defaults, find_references, find_similar, find_symbol_with_options,
-    impact_analysis_report, list_dependencies, search_page_with_rerank_defaults,
+    FindSymbolOptions, TargetError, export_context_for_target, export_context_with_rerank_defaults,
+    find_references, find_similar, find_symbol_with_options, impact_analysis_report,
+    list_dependencies, search_page_with_rerank_defaults,
 };
 use codesage_protocol::{
     ContextBundle, ExportRequest, FileCategory, FindReferencesRequest, FindSymbolRequest,
@@ -161,11 +161,8 @@ pub(crate) fn cmd_search(req: SearchRequest, json: bool) -> Result<()> {
     let query = &req.query;
     let page = with_query_stack(&root, |db, embedder, reranker| {
         let query_embedding = embedder.embed_one(&req.query)?;
-        let rerank_defaults = RerankDefaults::for_model(
-            reranker
-                .as_deref()
-                .map(crate::query_reranker::QueryReranker::model),
-        );
+        let rerank_defaults =
+            crate::query_reranker::QueryReranker::rerank_defaults(reranker.as_deref());
         let rerank_fn: Option<codesage_graph::RerankFn<'_>> = reranker.map(|r| {
             Box::new(move |q: &str, docs: &[&str]| r.score_pairs(q, docs))
                 as Box<dyn FnMut(&str, &[&str]) -> Result<Vec<f32>>>
@@ -669,11 +666,8 @@ fn export_bundle_at(
     } else {
         with_query_stack(root, |db, embedder, reranker| {
             let query_embedding = embedder.embed_one(req.query.as_deref().unwrap_or_default())?;
-            let rerank_defaults = RerankDefaults::for_model(
-                reranker
-                    .as_deref()
-                    .map(crate::query_reranker::QueryReranker::model),
-            );
+            let rerank_defaults =
+                crate::query_reranker::QueryReranker::rerank_defaults(reranker.as_deref());
             let rerank_fn: Option<codesage_graph::RerankFn<'_>> = reranker.map(|r| {
                 Box::new(move |q: &str, docs: &[&str]| r.score_pairs(q, docs))
                     as Box<dyn FnMut(&str, &[&str]) -> Result<Vec<f32>>>
