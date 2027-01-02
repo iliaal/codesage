@@ -531,6 +531,8 @@ pub(crate) struct CodeSageServerState {
     /// Per-project drift and semantic coverage behind the response envelope's
     /// `index` block, recomputed at most once per generation or TTL.
     pub(super) index_facts: super::envelope::IndexFactsCache,
+    /// Working-tree content hashes behind `_meta.stale_files`.
+    pub(super) file_digests: super::file_digests::FileDigests,
     /// `CODESAGE_ENVELOPE=legacy` in the daemon's environment suppresses every
     /// envelope key for the daemon's whole lifetime, like `RUST_LOG`.
     pub(super) envelope_enabled: bool,
@@ -952,6 +954,7 @@ impl CodeSageServerState {
             overlay_cache: super::overlay::OverlayCache::default(),
             overview_cache_enabled: std::env::var("CODESAGE_OVERVIEW_CACHE").as_deref() != Ok("0"),
             index_facts: super::envelope::IndexFactsCache::default(),
+            file_digests: super::file_digests::FileDigests::default(),
             envelope_enabled: super::envelope::enabled_from(
                 std::env::var("CODESAGE_ENVELOPE").ok().as_deref(),
             ),

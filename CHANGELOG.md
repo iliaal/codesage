@@ -3,6 +3,8 @@
 ### Changed
 
 - MCP `search` and `codesage search` with offset 0 and limit 10 to 19 rank to 20 rows and list deduplicated file paths from places after the page up to 20 in `more_files` (`Also ranked (files only): ...` in CLI human output). Coverage on 160 questions rose from 134 to 146, and median search time rose from about 250 to 440 ms.
+- The daemon keeps the content hash of files that did not change on disk instead of hashing every file an MCP answer names each time. Median time of a warm `search` without a reranker fell from 27.8 to 19.7 ms on a 2-core CPU without SHA instructions, with unchanged answers.
+- On CPU the reranker scores candidates one at a time instead of padding them in batches of 32, with the same scores. Median time of a warm `search` fell from 13.3 to 10.5 s on a 2-core CPU, and peak daemon memory from 2.2 GB to 370 MB.
 - `codesage index`: chunking a 10 MiB file that is one long line fell from 1.94 s to 41 ms, with unchanged chunks. The time grew with the square of the file size.
 - `codesage index` and the watcher keep embedding vectors in one cache per user and reuse them after a branch switch, in a new worktree or clone, and for a moved Rust or C file. Switching ripgrep back over 16 commits fell from 79.8 to 1.9 s on CPU (median of 10). `CODESAGE_EMBEDDING_CACHE_MB` sets its size (default 1024, 0 is off); `--full` does not read it.
 - Older CodeSage versions reject `index`, `find-symbol`, `dependencies` and other commands on indexes written by this release with an “upgrade codesage or rebuild the index” error. `describe` still runs.
@@ -11,6 +13,7 @@
 
 ### Fixed
 
+- MCP answers with a small `budget_tokens` keep to it where only notes were too much: follow-up calls, retry arguments and candidate lists are cut before hits, and `completeness` says so. A `search` with 256 tokens could answer with 1,341 bytes instead of at most 1,024. A single row or card larger than the budget is still returned whole with `cost.budget_exceeded`.
 - A model or ONNX Runtime file replaced while CodeSage hashes it is no longer recorded as verified under the new file's size and time.
 - Two runs that open a new embedding cache at the same moment no longer leave one of them without it (`database is locked`).
 - `scripts/leak-check.sh` reads `.git/info/leak-patterns.txt` in a linked worktree too, and scans a staged text file that replaces a binary one or is marked `-diff` or `binary`; `--all` no longer aborts when a new file is staged or when run from a subdirectory; a file with many matches or a `|` in its name no longer stops the report before the remaining files.

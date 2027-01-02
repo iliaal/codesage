@@ -273,13 +273,13 @@ impl CodeSageServer {
                 stale.push(rel.clone());
                 continue;
             };
-            match std::fs::read(path) {
-                Ok(bytes) => {
-                    if codesage_parser::discover::content_hash(&bytes) != expected {
-                        stale.push(rel.clone());
-                    }
-                }
-                Err(_) => stale.push(rel.clone()),
+            if self
+                .state
+                .file_digests
+                .hash(&path)
+                .map_or(true, |hash| hash != expected)
+            {
+                stale.push(rel.clone());
             }
         }
         Ok(stale)

@@ -81,7 +81,7 @@ fn reranker_run_stops_when_its_work_control_is_cancelled() {
         "an uncancelled control must not change scores"
     );
 
-    // One 32-row batch truncated to 512 tokens: a single long native run.
+    // 32 pairs truncated to 512 tokens: seconds of native work.
     let long_doc = "fn handle(request: &Request) -> Response { route(request) } ".repeat(120);
     let docs = vec![long_doc.as_str(); 32];
     let started = Instant::now();
