@@ -11,8 +11,8 @@ use codesage_protocol::{Language, ReferenceKind, Symbol, Visibility};
 use codesage_storage::Database;
 
 use super::{
-    is_header_static, is_js_private_name, is_php_class_like, language_admits,
-    reference_definition_admits,
+    is_header_static, is_js_private_name, is_macro_for_c_caller, is_php_class_like,
+    language_admits, reference_definition_admits,
 };
 
 /// The import rows of one caller file, sorted.
@@ -196,6 +196,7 @@ impl NamedDefinitions {
         };
         for (position, symbol) in (0u32..).zip(&self.symbols) {
             if !language_admits(caller_file, language, symbol)
+                || is_macro_for_c_caller(language, symbol)
                 || !reference_definition_admits(db, caller_file, spelling, kind, symbol)?
             {
                 continue;

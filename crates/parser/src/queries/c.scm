@@ -28,8 +28,11 @@
 (type_definition
   declarator: (type_identifier) @name) @def
 
-; Pattern 6: Macro (#define) → Macro
-(preproc_def name: (identifier) @name) @def
+; Pattern 6: Macro (#define), object-like or function-like → Macro
+[
+  (preproc_def name: (identifier) @name)
+  (preproc_function_def name: (identifier) @name)
+] @def
 
 ; Pattern 7: Function (double-pointer return, e.g. char **f()) → Function
 (function_definition

@@ -7,6 +7,7 @@
 mod blood_namespace_test;
 mod brief_test;
 mod bus_factor_test;
+mod c_function_macro_test;
 mod c_statement_macro_binding_test;
 mod cache_invalidation_test;
 mod callee_language_test;

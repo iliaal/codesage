@@ -7,7 +7,7 @@ use anyhow::Result;
 use codesage_protocol::{
     EntrypointSummary, FeatureKind, FeatureKindCount, FeatureRecord, FreshnessInfo, Handle,
     Language, LanguageStat, OverviewHotSymbol, OverviewModule, OverviewRecovery, ProjectOverview,
-    Symbol, TrustBoundaryCount,
+    Symbol, SymbolKind, TrustBoundaryCount,
 };
 use codesage_storage::Database;
 
@@ -166,11 +166,19 @@ pub fn build_project_overview_with_top_risk(
     })
 }
 
+/// Whether a count of the rows that spell a symbol's name says something about
+/// that symbol. Common C macros (`assert`) are defined again in many files,
+/// and each definition would claim every use in the project.
+fn ranks_by_name(symbol: &Symbol) -> bool {
+    symbol.kind != SymbolKind::Macro || symbol.file_path.ends_with(".rs")
+}
+
 /// The [`HOT_SYMBOL_CAP`] non-test symbols outside test files with the
 /// highest reference count, ordered by count (descending), then file path,
-/// line and qualified name. Symbols tied on all four keys share a file and
-/// keep their row order there, as a stable sort would. Each count is looked
-/// up once, and only the selected symbols are sorted.
+/// line and qualified name, without C macros (see [`ranks_by_name`]). Symbols
+/// tied on all four keys share a file and keep their row order there, as a
+/// stable sort would. Each count is looked up once, and only the selected
+/// symbols are sorted.
 fn top_hot_symbols<'a>(
     symbols: &'a HashMap<String, Vec<Symbol>>,
     flags: &HashMap<String, bool>,
@@ -180,7 +188,7 @@ fn top_hot_symbols<'a>(
         .iter()
         .filter(|(path, _)| !flags.get(*path).copied().unwrap_or(false))
         .flat_map(|(_, rows)| rows.iter())
-        .filter(|s| !s.is_test)
+        .filter(|s| !s.is_test && ranks_by_name(s))
         .enumerate()
         .map(|(order, s)| (counts.get(&s.name).copied(), order, s))
         .collect();
@@ -238,7 +246,7 @@ fn ranked_entrypoints(
                 .get(&f.entry_path)
                 .into_iter()
                 .flatten()
-                .filter(|s| !s.is_test)
+                .filter(|s| !s.is_test && ranks_by_name(s))
                 .map(|s| u64::from(counts.get(&s.name).copied().unwrap_or(0)))
                 .sum();
             let churn = db

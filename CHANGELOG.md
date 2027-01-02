@@ -33,6 +33,10 @@
 - `codesage mcp` keeps waiting for a daemon that another session is starting after a crash, and two sessions can no longer both take over a dead start lock. `codesage daemon stop` no longer cuts off a reply that is still being sent.
 - `codesage index` and `git-index` no longer panic on a very large `--lock-wait`.
 - `codesage doctor` recognizes the plugin's MCP registration, reports a model as cached only when its files are there, and lists a non-UTF-8 hook as foreign instead of missing.
+- `codesage index` records C and C++ macros with parameters (`#define Z_TYPE_P(zv) ...`), and `find-symbol`, `impact`, `trace` and `find-references` lead to them and their callers. They had no definition: 208,899 of the 363,091 calls in php-src name one. The next `codesage index` reparses existing files.
+- A C or C++ function keeps its callers when a macro has the same name. In Redis, `impact` on `sdsfree` in `src/sds.c` found no callers because of a compatibility `#define`, and now lists 53 files.
+- A C or C++ macro with definitions in several files, or in a `.c` or `.cpp` file, gets only the callers whose includes lead to it.
+- `overview` no longer ranks C and C++ macros among the hot symbols by how often their name occurs.
 
 ## [0.68.1] - 2026-12-29
 

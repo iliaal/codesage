@@ -69,7 +69,12 @@ void tail(void) { log_debug(\"x\"); }
 ";
     assert_eq!(
         definitions(source, Language::C, "x.c"),
-        owned(&[("helper", 2, 2), ("log_debug", 3, 3), ("tail", 4, 4)])
+        owned(&[
+            ("printflike", 1, 2),
+            ("helper", 2, 2),
+            ("log_debug", 3, 3),
+            ("tail", 4, 4)
+        ])
     );
     assert_eq!(
         calls(source, Language::C, "x.c"),
@@ -171,6 +176,7 @@ static inline long GENERATE_SEED(void) {
     assert_eq!(
         definitions(cpp, Language::Cpp, "n.cc"),
         owned(&[
+            ("FNAME", 1, 2),
             ("helper", 2, 2),
             ("wrapped", 3, 3),
             ("TEST_F", 4, 6),
