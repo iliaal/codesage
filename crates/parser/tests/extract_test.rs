@@ -130,6 +130,67 @@ fn c_extracts_all_symbol_types() {
 }
 
 #[test]
+fn c_and_cpp_extract_function_like_macros() {
+    let source = b"\
+/* NOTE: evaluates twice */
+#define MAXOF(a, b) ((a) > (b) ? (a) : (b))
+#define SWAP(a, b) \\
+    do { int t = (a); (a) = (b); (b) = t; } while (0)
+#define EMPTY()
+#define OBJECT (1)
+#define LOGF(fmt, ...) printf(fmt, __VA_ARGS__) // TODO: drop
+#ifdef WIDE
+#define ARM(x) (x)
+#else
+#define ARM(x) ((long)(x))
+#endif
+#if 0
+#define DEAD(x) (x)
+#endif
+int run(int v) {
+#define LOCAL(x) ((x) + 1)
+    return LOCAL(v);
+}
+";
+    for (language, path) in [(Language::C, "m.h"), (Language::Cpp, "m.hpp")] {
+        let tree = parse_file(source, language).unwrap();
+        let syms = extract_symbols(&tree, source, language, path).unwrap();
+        let found: Vec<_> = syms
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind, s.line_start))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("MAXOF", SymbolKind::Macro, 2),
+                ("SWAP", SymbolKind::Macro, 3),
+                ("EMPTY", SymbolKind::Macro, 5),
+                ("OBJECT", SymbolKind::Macro, 6),
+                ("LOGF", SymbolKind::Macro, 7),
+                ("ARM", SymbolKind::Macro, 9),
+                ("ARM", SymbolKind::Macro, 11),
+                ("run", SymbolKind::Function, 16),
+                ("LOCAL", SymbolKind::Macro, 17),
+            ],
+            "{language:?}"
+        );
+        let notes: Vec<_> = syms
+            .iter()
+            .flat_map(|s| {
+                s.rationale
+                    .iter()
+                    .map(|r| (s.name.as_str(), r.text.as_str()))
+            })
+            .collect();
+        assert_eq!(
+            notes,
+            [("MAXOF", "evaluates twice"), ("LOGF", "drop")],
+            "{language:?}"
+        );
+    }
+}
+
+#[test]
 fn c_pointer_return_function() {
     let syms = symbols_for("sample.c", Language::C);
     assert!(has_symbol(&syms, "get_name", SymbolKind::Function));

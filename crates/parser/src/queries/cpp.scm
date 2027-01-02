@@ -25,8 +25,11 @@
 ; Pattern 7: C++20 concept -> Constant (no Concept kind in protocol).
 (concept_definition name: (identifier) @name) @def
 
-; Pattern 8: #define MACRO -> Macro.
-(preproc_def name: (identifier) @name) @def
+; Pattern 8: #define MACRO and #define MACRO(args) -> Macro.
+[
+  (preproc_def name: (identifier) @name)
+  (preproc_function_def name: (identifier) @name)
+] @def
 
 ; Pattern 9: In-class callable declarations -> Method, initialized const fields
 ; -> Constant. Static is not required; constructor-only initialization stays out.

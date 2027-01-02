@@ -46,7 +46,7 @@ int IDENTITY(wrapped)(void) { return 3; }
         })
         .collect();
     actual.sort_by_key(|row| (row.2, row.0));
-    use SymbolKind::{Constant, Function, Method, Struct};
+    use SymbolKind::{Constant, Function, Macro, Method, Struct};
     assert_eq!(
         actual,
         [
@@ -71,6 +71,7 @@ int IDENTITY(wrapped)(void) { return 3; }
             ("demo::Widget::declared", Method, 23, 23),
             ("demo::global", Constant, 24, 24),
             ("demo::outer", Function, 25, 25),
+            ("IDENTITY", Macro, 27, 28),
             ("wrapped", Function, 28, 28),
         ]
     );

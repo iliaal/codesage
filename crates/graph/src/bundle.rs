@@ -1245,7 +1245,133 @@ pub(crate) struct CalleeContext<'a> {
 /// lookup supplied by the caller, so a request can read each name's rows once
 /// however many caller files spell it. `find_named` must return what
 /// `db.find_symbols(name, None)` returns.
+///
+/// A C or C++ macro never competes with a function or type of its name: a
+/// header often wraps a function in a macro of the same name, and callers of
+/// the macro reach both. Each group binds as if the other did not exist.
 pub(crate) fn resolve_callee_definitions_with_lookup(
+    db: &Database,
+    caller_file: &str,
+    to_name: &str,
+    load_imports: &mut dyn FnMut() -> Result<Arc<CallerImports>>,
+    find_named: &mut dyn FnMut(&str) -> Result<Arc<NamedDefinitions>>,
+    context: CalleeContext<'_>,
+) -> Result<Vec<Symbol>> {
+    if importer_dialect(caller_file) != ImporterDialect::CFamily {
+        return resolve_definitions_apart_from_macros(
+            db,
+            caller_file,
+            to_name,
+            load_imports,
+            find_named,
+            context,
+        );
+    }
+    let CalleeContext {
+        modules,
+        kind,
+        header_includes,
+    } = context;
+    let named = find_named(to_name)?;
+    let mut resolved = resolve_definitions_apart_from_macros(
+        db,
+        caller_file,
+        to_name,
+        load_imports,
+        &mut |name| {
+            if name == to_name {
+                Ok(Arc::clone(&named))
+            } else {
+                find_named(name)
+            }
+        },
+        CalleeContext {
+            modules,
+            kind,
+            header_includes: &mut *header_includes,
+        },
+    )?;
+    let macros = resolve_c_macros(
+        db,
+        caller_file,
+        to_name,
+        load_imports,
+        &named,
+        CalleeContext {
+            modules,
+            kind,
+            header_includes,
+        },
+    )?;
+    resolved.extend(macros);
+    Ok(resolved)
+}
+
+/// The macros named `to_name` that a C or C++ `caller_file` can expand: those
+/// of the file itself and of files it includes. A name defined in a single
+/// header and nowhere else needs no include evidence, as a lone function
+/// definition needs none; the arms of an `#if` are several definitions.
+fn resolve_c_macros(
+    db: &Database,
+    caller_file: &str,
+    to_name: &str,
+    load_imports: &mut dyn FnMut() -> Result<Arc<CallerImports>>,
+    named: &NamedDefinitions,
+    context: CalleeContext<'_>,
+) -> Result<Vec<Symbol>> {
+    if named.symbols.iter().all(|s| s.kind != SymbolKind::Macro) {
+        return Ok(Vec::new());
+    }
+    let caller_language =
+        codesage_parser::detect::detect_language(std::path::Path::new(caller_file));
+    let mut admitted = Vec::new();
+    for symbol in &named.symbols {
+        if language_admits(caller_file, caller_language, symbol)
+            && reference_definition_admits(db, caller_file, to_name, context.kind, symbol)?
+        {
+            admitted.push(symbol);
+        }
+    }
+    let lone_header = admitted.first().is_some_and(|first| {
+        is_c_header(&first.file_path) && admitted.iter().all(|s| s.file_path == first.file_path)
+    });
+    let mut import_refs = None;
+    let importer = Importer::new(caller_file);
+    let mut expanded = Vec::new();
+    for symbol in admitted {
+        if symbol.kind != SymbolKind::Macro {
+            continue;
+        }
+        let path = symbol.file_path.as_str();
+        let reached = path == caller_file || lone_header || {
+            let import_refs = match &mut import_refs {
+                Some(loaded) => loaded,
+                unset => unset.insert(load_imports()?),
+            };
+            import_refs.iter().any(|imp| {
+                prepared_import_targets_symbol(
+                    &ImportRef::new(imp, importer),
+                    importer,
+                    to_name,
+                    symbol,
+                    context.modules,
+                )
+            }) || context.header_includes.contains(db, caller_file, path)? == Some(true)
+        };
+        if reached {
+            expanded.push(symbol.clone());
+        }
+    }
+    Ok(expanded)
+}
+
+/// Whether binding for this caller keeps `symbol` apart; see
+/// [`resolve_c_macros`].
+fn is_macro_for_c_caller(caller: Option<Language>, symbol: &Symbol) -> bool {
+    symbol.kind == SymbolKind::Macro && matches!(caller, Some(Language::C | Language::Cpp))
+}
+
+fn resolve_definitions_apart_from_macros(
     db: &Database,
     caller_file: &str,
     to_name: &str,
@@ -1308,6 +1434,7 @@ pub(crate) fn resolve_callee_definitions_with_lookup(
         codesage_parser::detect::detect_language(std::path::Path::new(caller_file));
     let admits = |symbol: &Symbol| -> Result<bool> {
         Ok(language_admits(caller_file, caller_language, symbol)
+            && !is_macro_for_c_caller(caller_language, symbol)
             && reference_definition_admits(db, caller_file, to_name, kind, symbol)?)
     };
     let named = find_named(to_name)?;
@@ -1870,11 +1997,12 @@ fn language_admits(caller_file: &str, caller: Option<Language>, symbol: &Symbol)
 }
 
 pub(crate) fn is_header_static(symbol: &Symbol) -> bool {
-    symbol.visibility == Some(Visibility::File)
-        && symbol
-            .file_path
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| codesage_parser::detect::is_c_header_extension(ext))
+    symbol.visibility == Some(Visibility::File) && is_c_header(&symbol.file_path)
+}
+
+fn is_c_header(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| codesage_parser::detect::is_c_header_extension(ext))
 }
 
 /// Whether a reference in `caller_file` may name `sym` under its recorded

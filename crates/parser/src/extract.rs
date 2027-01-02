@@ -420,7 +420,9 @@ pub fn extract_symbols(
                 crate::rationale::extract_clike_symbol_rationale(&def_node, &name_node, source)
             }
         };
-        if matches!(language, Language::C | Language::Cpp) && def_node.kind() == "preproc_def" {
+        if matches!(language, Language::C | Language::Cpp)
+            && matches!(def_node.kind(), "preproc_def" | "preproc_function_def")
+        {
             rationale.extend(crate::rationale::extract_macro_trailing_rationale(
                 &def_node, source, language,
             ));
