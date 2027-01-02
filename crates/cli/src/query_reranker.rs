@@ -75,7 +75,6 @@ pub(crate) struct QueryReranker {
     #[cfg(unix)]
     root: PathBuf,
     model: String,
-    #[cfg(unix)]
     device: String,
     backend: Backend,
 }
@@ -112,7 +111,6 @@ impl QueryReranker {
                 #[cfg(unix)]
                 root: root.into(),
                 model: model.into(),
-                #[cfg(unix)]
                 device: device.into(),
                 backend: Backend::Private(PrivateReranker::Model(Box::new(Reranker::new(
                     model, device,
@@ -123,6 +121,13 @@ impl QueryReranker {
 
     pub(crate) fn model(&self) -> &str {
         &self.model
+    }
+
+    pub(crate) fn rerank_defaults(reranker: Option<&Self>) -> codesage_graph::RerankDefaults {
+        codesage_graph::RerankDefaults::for_model(
+            reranker.map(Self::model),
+            reranker.map_or("cpu", |r| &r.device),
+        )
     }
 
     #[cfg(unix)]

@@ -654,15 +654,19 @@ pub type RerankFn<'a> = Box<dyn FnMut(&str, &[&str]) -> Result<Vec<f32>> + 'a>;
 pub struct RerankDefaults {
     pub headers: bool,
     pub fused: bool,
+    /// The reranker runs on CPU, where each candidate costs about 0.1 s, so
+    /// `name_more_files` does not widen the candidate pool.
+    pub on_cpu: bool,
 }
 
 impl RerankDefaults {
-    pub fn for_model(model: Option<&str>) -> Self {
+    pub fn for_model(model: Option<&str>, device: &str) -> Self {
         let code_defaults =
             model.is_some_and(codesage_embed::model::reranker_prefers_code_defaults);
         Self {
             headers: code_defaults,
             fused: code_defaults,
+            on_cpu: model.is_some() && codesage_embed::config::wants_cpu(device),
         }
     }
 }
@@ -801,6 +805,7 @@ pub fn search_page_with_rerank_defaults(
     let limit = req.limit.unwrap_or(10);
     let offset = req.offset.unwrap_or(0);
     let name_more = req.name_more_files
+        && !(rerank.is_some() && rerank_defaults.on_cpu)
         && offset == 0
         && (MORE_FILES_MIN_LIMIT..MORE_FILES_TARGET_LIMIT).contains(&limit);
     let rank_limit = if name_more {
@@ -3479,6 +3484,27 @@ mod hybrid_tests {
         assert_eq!(seen_off.load(std::sync::atomic::Ordering::SeqCst), 50);
         assert!(page_off.more_files.is_empty());
         assert!(page_off.results.iter().all(|r| r.file_path != "d55/f55.rs"));
+
+        // A CPU reranker keeps the smaller pool; without a reranker the names cost nothing.
+        let on_cpu = RerankDefaults {
+            on_cpu: true,
+            ..RerankDefaults::default()
+        };
+        let seen_cpu = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let page_cpu = search_page_with_rerank_defaults(
+            &db,
+            &emb,
+            Some(mk_rerank(seen_cpu.clone())),
+            on_cpu,
+            &req_more,
+        )
+        .unwrap();
+        assert_eq!(seen_cpu.load(std::sync::atomic::Ordering::SeqCst), 50);
+        assert!(page_cpu.more_files.is_empty());
+        assert_eq!(row_keys(&page_cpu.results), row_keys(&page_off.results));
+        let page_plain =
+            search_page_with_rerank_defaults(&db, &emb, None, on_cpu, &req_more).unwrap();
+        assert!(!page_plain.more_files.is_empty());
     }
 
     #[test]
@@ -3826,19 +3852,24 @@ mod hybrid_tests {
             seen_docs.extend(docs.iter().map(|d| (*d).to_string()));
             Ok(vec![0.0; docs.len()])
         });
-        let defaults = RerankDefaults::for_model(Some("IA0x00/codesage-reranker-minilm-l6-header"));
+        let defaults =
+            RerankDefaults::for_model(Some("IA0x00/codesage-reranker-minilm-l6-header"), "cpu");
         assert_eq!(
             defaults,
             RerankDefaults {
                 headers: true,
                 fused: true,
+                on_cpu: true,
             }
         );
         assert_eq!(
-            RerankDefaults::for_model(Some("cross-encoder/ms-marco-MiniLM-L6-v2")),
+            RerankDefaults::for_model(Some("cross-encoder/ms-marco-MiniLM-L6-v2"), "gpu"),
             RerankDefaults::default()
         );
-        assert_eq!(RerankDefaults::for_model(None), RerankDefaults::default());
+        assert_eq!(
+            RerankDefaults::for_model(None, "cpu"),
+            RerankDefaults::default()
+        );
 
         search_with_rerank_defaults(
             &db,

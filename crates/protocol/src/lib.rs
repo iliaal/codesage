@@ -1014,7 +1014,7 @@ pub struct SearchRequest {
     pub explain: bool,
     /// When true, and `offset` is 0 with `limit` in 10..20, rank as for limit 20
     /// and return deduplicated files from rows after `limit` up to place 20 in
-    /// `SearchResults::more_files`.
+    /// `SearchResults::more_files`. Ignored when the reranker runs on CPU.
     #[serde(default)]
     pub name_more_files: bool,
 }

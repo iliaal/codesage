@@ -1812,8 +1812,10 @@ impl CodeSageServer {
             }
             let db = self.open_db_for(&state)?;
             let (embedder_arc, artifact_digest) = self.get_or_load_embedder_with_digest(config)?;
-            let rerank_defaults =
-                codesage_graph::RerankDefaults::for_model(config.reranker.as_deref());
+            let rerank_defaults = codesage_graph::RerankDefaults::for_model(
+                config.reranker.as_deref(),
+                &config.device,
+            );
             let reranker_arc = config
                 .reranker
                 .as_deref()
