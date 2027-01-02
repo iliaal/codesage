@@ -627,7 +627,7 @@ impl CodeSageServer {
 
     #[tool(
         name = "search",
-        description = "Locate code by behavior or intent using embeddings and optional reranking. Use find_symbol for known definitions or find_references for known uses. Path filtering has approximate recall. Ranking confidence describes score separation, not correctness or proof of absence. First pages of 10 to 19 rows list further ranked paths in more_files.",
+        description = "Locate code by behavior or intent using embeddings and optional reranking. Use find_symbol for known definitions or find_references for known uses. Path filtering has approximate recall. Ranking confidence describes score separation, not correctness or proof of absence. First pages of 10 to 19 rows list further ranked paths in more_files, except with a reranker on CPU.",
         output_schema = schema_for_type::<SearchResults>()
     )]
     async fn search_tool(&self, Parameters(params): Parameters<SearchParams>) -> CallToolResult {
