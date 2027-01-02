@@ -811,6 +811,7 @@ const MIGRATIONS: &[(&str, MigrationUp)] = &[
         "breaking_0038_js_import_targets",
         migrate_0038_js_import_targets,
     ),
+    ("0039_js_path_probes", migrate_0039_js_path_probes),
 ];
 
 /// Cached prepared statements per connection. Writing one file's rows with
@@ -958,6 +959,22 @@ fn migrate_0038_js_import_targets(conn: &Connection) -> rusqlite::Result<()> {
          INSERT INTO js_import_mappings_0038 SELECT importer, spec, mapped, 0 FROM js_import_mappings;
          DROP TABLE js_import_mappings;
          ALTER TABLE js_import_mappings_0038 RENAME TO js_import_mappings;
+         INSERT INTO js_alias_state (id, stale) VALUES (1, 1)
+             ON CONFLICT(id) DO UPDATE SET stale = excluded.stale;",
+    )
+}
+
+/// What the last pass found at the paths of package targets that no indexed
+/// file settles: whether each is a directory, and its `package.json` as a
+/// record when that was asked for (`NULL` when not, empty when it has none).
+/// The stale flag has the next pass fill it.
+fn migrate_0039_js_path_probes(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS js_path_probes (
+             path TEXT PRIMARY KEY,
+             directory INTEGER NOT NULL,
+             manifest TEXT
+         ) WITHOUT ROWID;
          INSERT INTO js_alias_state (id, stale) VALUES (1, 1)
              ON CONFLICT(id) DO UPDATE SET stale = excluded.stale;",
     )

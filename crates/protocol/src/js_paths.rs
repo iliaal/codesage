@@ -201,7 +201,8 @@ enum Walk {
     On,
     /// Node loads nothing here, but an array goes on to its next target.
     Refused,
-    /// Node stops here for good, at another package or at a directory.
+    /// Node stops here for good, at another package, at a directory, or at a
+    /// path it can't read.
     Ended,
 }
 
@@ -209,7 +210,8 @@ impl PackageTarget {
     /// Appends the files Node may load under the conditions `active` accepts:
     /// its own choice first, then the ones after it, for when the choice isn't
     /// indexed. A `null`, a package or a directory that Node reaches first ends
-    /// the walk. `place` gives a target's file, `None` for a directory.
+    /// the walk. `place` gives a target's file, `None` for a directory or a
+    /// path Node can't read.
     fn walk(
         &self,
         active: &dyn Fn(&str) -> bool,
@@ -271,7 +273,14 @@ impl PackageTarget {
         }
     }
 
-    fn resolve(&self, load: JsLoad, place: &dyn Fn(&str) -> Option<String>) -> PackagePaths {
+    /// `place` gives the file Node reads for a target, and `written` the one
+    /// TypeScript does, which takes a target as it stands.
+    fn resolve(
+        &self,
+        load: JsLoad,
+        place: &dyn Fn(&str) -> Option<String>,
+        written: &dyn Fn(&str) -> Option<String>,
+    ) -> PackagePaths {
         let (own, other) = match load {
             JsLoad::Import => ("import", "require"),
             JsLoad::Require => ("require", "import"),
@@ -282,7 +291,7 @@ impl PackageTarget {
         let mut paths = PackagePaths::default();
         self.walk(
             &|condition| condition == "types" || runtime(condition),
-            place,
+            written,
             &mut paths.types,
         );
         if self.walk(&runtime, place, &mut paths.runtime) == Walk::On || !paths.runtime.is_empty() {
@@ -311,6 +320,10 @@ pub struct PackagePaths {
     /// without `exports`. Node loads no directory through `exports` or
     /// `imports`.
     pub directories: bool,
+    /// A path in a package without `exports` that names a directory with a
+    /// `package.json`, whose entries the lists hold. A file of that name, with
+    /// or without an extension, goes before them.
+    pub file: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -696,8 +709,15 @@ impl JsPathConfigs {
     /// The paths `specifier` names when `importer` loads it as `load`: through
     /// the `imports` of its package for a `#` specifier, or else through the
     /// `exports` of the workspace package it names. They take the same probing
-    /// as [`Self::module_paths`], which come first.
-    pub fn package_paths(&self, specifier: &str, importer: &str, load: JsLoad) -> PackagePaths {
+    /// as [`Self::module_paths`], which come first. `manifest` reads the
+    /// `package.json` of a directory that has none recorded.
+    pub fn package_paths(
+        &self,
+        specifier: &str,
+        importer: &str,
+        load: JsLoad,
+        manifest: &dyn Fn(&str) -> Option<JsPathConfig>,
+    ) -> PackagePaths {
         let load = load.emitted(importer);
         if self.maps_nothing || !is_bare_specifier(specifier) {
             PackagePaths::default()
@@ -707,7 +727,7 @@ impl JsPathConfigs {
             }
             self.import_paths(specifier, importer, load)
         } else {
-            self.workspace_paths(specifier, importer, load)
+            self.workspace_paths(specifier, importer, load, manifest)
         }
     }
 
@@ -715,7 +735,13 @@ impl JsPathConfigs {
     /// workspace package: a member of the nearest workspace around the
     /// importer that has one of that name. Node's own modules come before any
     /// package.
-    fn workspace_paths(&self, specifier: &str, importer: &str, load: JsLoad) -> PackagePaths {
+    fn workspace_paths(
+        &self,
+        specifier: &str,
+        importer: &str,
+        load: JsLoad,
+        manifest: &dyn Fn(&str) -> Option<JsPathConfig>,
+    ) -> PackagePaths {
         if self.workspaces.is_empty() || crate::js_builtins::is_node_builtin(specifier) {
             return PackagePaths::default();
         }
@@ -743,7 +769,13 @@ impl JsPathConfigs {
         let package = &self.configs[index];
         match self.exports.get(&index) {
             Some(exports) => package_targets(exports, &format!(".{subpath}"), package.dir(), load),
-            None => open_package_paths(package, subpath),
+            None => open_package_paths(package, subpath, load, &|dir| match self
+                .by_path
+                .get(&join_pattern(dir, PACKAGE_MANIFEST))
+            {
+                Some(&index) => Some(self.configs[index].clone()),
+                None => manifest(dir),
+            }),
         }
     }
 
@@ -808,14 +840,17 @@ fn package_targets(
 ) -> PackagePaths {
     match set.matching(key, 1) {
         Some((_, Some(star))) if refused_path(star) => PackagePaths::default(),
-        // A directory, which Node loads through neither field.
-        Some((target, star)) => target.resolve(load, &|path| {
-            let path = match star {
+        Some((target, star)) => {
+            let named = |path: &str| match star {
                 Some(star) => path.replace('*', star),
                 None => path.to_string(),
             };
-            (!path.ends_with('/')).then(|| lexical_join(dir, &path))?
-        }),
+            // A directory, which Node loads through neither field.
+            let file = |path: String| (!path.ends_with('/')).then(|| lexical_join(dir, &path))?;
+            target.resolve(load, &|path| file(url_path(&named(path))?), &|path| {
+                file(named(path))
+            })
+        }
         None => PackagePaths::default(),
     }
 }
@@ -823,43 +858,122 @@ fn package_targets(
 /// Whether Node refuses `path`, after the `./` of a target or as the text `*`
 /// stands for, because it could leave the package or enter another.
 pub fn refused_path(path: &str) -> bool {
-    path.split(['/', '\\'])
-        .any(|part| matches!(part, "." | "..") || part.eq_ignore_ascii_case("node_modules"))
+    path.split(['/', '\\']).any(|part| {
+        let part = percent_decoded(part);
+        part == b"." || part == b".." || part.eq_ignore_ascii_case(b"node_modules")
+    })
+}
+
+/// `text` with its `%` escapes read; a `%` that starts none stays.
+fn percent_decoded(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let escape = (bytes[at] == b'%')
+            .then(|| text.get(at + 1..at + 3))
+            .flatten()
+            .filter(|digits| digits.bytes().all(|digit| digit.is_ascii_hexdigit()))
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        out.push(escape.unwrap_or(bytes[at]));
+        at += if escape.is_some() { 3 } else { 1 };
+    }
+    out
+}
+
+/// The path in `path`, which Node reads as a URL: without a query or a
+/// fragment, with `\` as `/` and `%20` as a space. `None` where Node refuses it
+/// for an escaped separator or an escape that isn't text.
+fn url_path(path: &str) -> Option<String> {
+    let path = path.trim_matches(|c: char| c <= ' ');
+    let path = path.split(['?', '#']).next()?;
+    let path = path.replace(['\t', '\n', '\r'], "").replace('\\', "/");
+    if !path.contains('%') {
+        return Some(path);
+    }
+    let decoded = percent_decoded(&path);
+    let count = |bytes: &[u8], byte| bytes.iter().filter(|&&b| b == byte).count();
+    // Every `%` must start an escape, and none may stand for a separator.
+    let escapes = path.len().checked_sub(decoded.len())? / 2;
+    let refused = escapes != count(path.as_bytes(), b'%')
+        || count(&decoded, b'/') != count(path.as_bytes(), b'/')
+        || decoded.contains(&b'\\')
+        || decoded.contains(&0);
+    (!refused).then(|| String::from_utf8(decoded).ok())?
 }
 
 /// The paths of a package without `exports`: its entry files and its directory
-/// index, for the package itself, and any other file by its path.
-fn open_package_paths(package: &JsPathConfig, subpath: &str) -> PackagePaths {
-    let dir = package.dir();
+/// index, for the package itself, and any other file by its path. A directory
+/// in it with a `package.json` is entered like a package, whatever `exports`
+/// that one has.
+fn open_package_paths(
+    package: &JsPathConfig,
+    subpath: &str,
+    load: JsLoad,
+    manifest: &dyn Fn(&str) -> Option<JsPathConfig>,
+) -> PackagePaths {
+    if matches!(subpath, "" | "/") {
+        return entry_paths(package, package.dir(), load);
+    }
+    // `import` reads a specifier as a URL, `require` as a path.
+    let read = match load {
+        JsLoad::Import => url_path(subpath),
+        JsLoad::Require => Some(subpath.to_string()),
+    };
+    let Some(path) = read
+        .filter(|path| lexical_join("", path).is_some())
+        .and_then(|path| joined(package.dir(), &path))
+    else {
+        return PackagePaths::default();
+    };
+    let dir = path.trim_end_matches('/');
+    if let Some(inner) = manifest(dir) {
+        return PackagePaths {
+            file: (!path.ends_with('/')).then(|| dir.to_string()),
+            ..entry_paths(&inner, dir, load)
+        };
+    }
+    PackagePaths {
+        types: joined(package.dir(), subpath).into_iter().collect(),
+        runtime: vec![path.clone()],
+        probed: vec![path],
+        directories: true,
+        ..PackagePaths::default()
+    }
+}
+
+/// `path` in `dir`, with a trailing `/` when it can only name a directory, so
+/// that it never names the file beside it.
+fn joined(dir: &str, path: &str) -> Option<String> {
+    let mut joined = lexical_join(dir, path)?;
+    if !joined.is_empty() && matches!(path.rsplit('/').next(), Some("" | "." | "..")) {
+        joined.push('/');
+    }
+    Some(joined)
+}
+
+/// The entry files and the index of the directory `dir`, by its `package.json`.
+fn entry_paths(package: &JsPathConfig, dir: &str, load: JsLoad) -> PackagePaths {
     let mut paths = PackagePaths {
         directories: true,
         ..PackagePaths::default()
     };
-    if matches!(subpath, "" | "/") {
-        paths.probed = package.entries.clone();
-        paths.probed.push(String::new());
-        paths.types = package.type_entries.clone();
-        paths.types.extend(paths.probed.iter().cloned());
-        paths.runtime = package.entries.clone();
-        paths.runtime.extend(package.module_entry.clone());
-        paths.runtime.push(String::new());
-    } else if lexical_join("", subpath).is_some() {
-        for list in [&mut paths.types, &mut paths.runtime, &mut paths.probed] {
-            list.push(subpath.to_string());
-        }
-    }
+    paths.probed = package.entries.clone();
+    paths.probed.push(String::new());
+    paths.types = package.type_entries.clone();
+    paths.types.extend(paths.probed.iter().cloned());
+    paths.runtime = package.entries.clone();
+    paths.runtime.extend(package.module_entry.clone());
+    paths.runtime.push(String::new());
     for list in [&mut paths.types, &mut paths.runtime, &mut paths.probed] {
-        *list = list
-            .iter()
-            .filter_map(|path| {
-                let mut joined = lexical_join(dir, path)?;
-                // A trailing `/` keeps a directory from naming the file beside it.
-                if !joined.is_empty() && matches!(path.rsplit('/').next(), Some("" | "." | "..")) {
-                    joined.push('/');
-                }
-                Some(joined)
-            })
-            .collect();
+        *list = list.iter().filter_map(|path| joined(dir, path)).collect();
+    }
+    if load == JsLoad::Require {
+        // `require` drops the `/` that ends a `main`, so `./lib/` is `lib.js` first.
+        let index = paths.probed.len() - 1;
+        for entry in &mut paths.probed[..index] {
+            entry.truncate(entry.trim_end_matches('/').len());
+        }
     }
     paths
 }
@@ -1103,6 +1217,27 @@ impl WildcardUnit for char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_paths_are_decoded_or_refused() {
+        for (path, read) in [
+            ("./x%20y%C3%BC.js?a#b", Some("./x yü.js")),
+            (" ./a\t\n.js\u{1}", Some("./a.js")),
+            ("./sub\\x.js", Some("./sub/x.js")),
+            ("./%2520.js", Some("./%20.js")),
+            ("./a.js#?", Some("./a.js")),
+            ("./100%.js", None),
+            ("./%zz.js", None),
+            ("./%4", None),
+            ("./%é.js", None),
+            ("./%ff.js", None),
+            ("./sub%2fx.js", None),
+            ("./sub%5Cx.js", None),
+            ("./a%00.js", None),
+        ] {
+            assert_eq!(url_path(path).as_deref(), read, "{path}");
+        }
+    }
 
     fn config(path: &str) -> JsPathConfig {
         JsPathConfig {

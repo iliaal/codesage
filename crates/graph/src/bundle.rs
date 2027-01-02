@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use codesage_protocol::js_paths::{
-    JsImportLoads, JsImportMapping, JsImportMappings, JsLoad, lexical_join,
+    JsImportLoads, JsImportMapping, JsImportMappings, JsLoad, JsPathConfig, lexical_join,
 };
 use codesage_protocol::php::PhpNameKind;
 use codesage_protocol::{
@@ -2837,19 +2837,44 @@ pub(crate) fn js_mapped_specifiers(
         }
     }
     for load in loads.iter() {
-        let paths = configs.package_paths(spec, importer_file, load);
+        let failed = std::cell::Cell::new(None);
+        let paths = configs.package_paths(spec, importer_file, load, &|dir| {
+            indexed.manifest(dir).unwrap_or_else(|error| {
+                failed.set(Some(error));
+                None
+            })
+        });
+        if let Some(error) = failed.take() {
+            return Err(error);
+        }
         // Node runs the file a target names, and TypeScript reads the source it
         // stands for first. The order for JavaScript has both right, since only
         // TypeScript files are types. A target without an extension takes the one
         // a relative specifier would. The flag tells that a directory ended the
-        // search, which Node loads through neither `imports` nor `exports`.
-        let first = |targets: &[String], accepts: fn(&str) -> bool| {
+        // search, which Node loads through neither `imports` nor `exports`. In a
+        // package without them it takes the index, not a source of that name.
+        let runs = |file: &str| !is_declaration_file(file);
+        let first = |targets: &[String], read: Read| {
+            let accepts = match read {
+                Read::Types => is_typescript_file,
+                Read::Code => runs,
+            };
+            let mut ended = false;
             for path in targets {
-                if !paths.directories && indexed.directory(path)? {
-                    return Ok((None, true));
+                let complete = complete_extension_dot(path).is_some();
+                let mut path = Cow::Borrowed(path);
+                if (complete || !paths.directories) && indexed.directory(&path)? {
+                    ended = true;
+                    if !paths.directories {
+                        break;
+                    }
+                    if read == Read::Code {
+                        path.to_mut().push('/');
+                    }
                 }
+                let path = path.as_str();
                 let mut takes = |file: &str| Ok(accepts(file) && indexed.file(file)?);
-                let order = if complete_extension_dot(path).is_some() {
+                let order = if complete {
                     ImporterDialect::JavaScript
                 } else {
                     dialect
@@ -2864,19 +2889,46 @@ pub(crate) fn js_mapped_specifiers(
                     return Ok((Some(declarations), false));
                 }
             }
-            anyhow::Ok((None, false))
+            anyhow::Ok((None, ended))
+        };
+        // `name`, `name.js` or another extension, beside a directory `name`.
+        let beside = |accepts: fn(&str) -> bool| match &paths.file {
+            Some(name) => first_relative_candidate(name, dialect, &mut |file| {
+                let inside = file
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|f| f.starts_with('/'));
+                Ok(!inside && accepts(file) && indexed.file(file)?)
+            }),
+            None => Ok(None),
         };
         // TypeScript passes over JavaScript while a later target has types.
-        let (mut types, _) = first(&paths.types, is_typescript_file)?;
-        let runs = |file: &str| !is_declaration_file(file);
-        let (mut runtime, ended) = match completed_by_node(&paths.probed, indexed)? {
-            Some(file) => (Some(file), false),
-            None => first(&paths.runtime, runs)?,
+        let mut types = match beside(is_typescript_file)? {
+            Some(file) => Some(file),
+            None => first(&paths.types, Read::Types)?.0,
         };
+        // Node's own choices come before the extensions only bundlers complete.
+        let named = paths
+            .file
+            .iter()
+            .flat_map(|name| [name.clone(), format!("{name}.js")]);
+        let mut by_node = first_that_runs(named, indexed)?;
+        if by_node.is_none() {
+            by_node = completed_by_node(&paths.probed, indexed)?;
+        }
+        if by_node.is_none() {
+            by_node = beside(runs)?;
+        }
+        let (mut runtime, ended) = match by_node {
+            Some(file) => (Some(file), false),
+            None => first(&paths.runtime, Read::Code)?,
+        };
+        if ended && runtime.is_none() && paths.directories {
+            types = None;
+        }
         if !ended && runtime.is_none() && types.as_deref().is_none_or(is_declaration_file) {
-            (runtime, _) = first(&paths.fallback, runs)?;
+            (runtime, _) = first(&paths.fallback, Read::Code)?;
             if types.is_none() {
-                (types, _) = first(&paths.fallback, is_typescript_file)?;
+                (types, _) = first(&paths.fallback, Read::Types)?;
             }
         }
         if runtime.is_none() && !ended && !paths.runtime.is_empty() {
@@ -2919,10 +2971,21 @@ fn completed_by_node(paths: &[String], indexed: &dyn IndexedPaths) -> Result<Opt
                 format!("{path}/index.js"),
             ]
         };
-        for file in files {
-            if !is_declaration_file(&file) && indexed.file(&file)? {
-                return Ok(Some(file));
-            }
+        let found = first_that_runs(files, indexed)?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+fn first_that_runs(
+    files: impl IntoIterator<Item = String>,
+    indexed: &dyn IndexedPaths,
+) -> Result<Option<String>> {
+    for file in files {
+        if !is_declaration_file(&file) && indexed.file(&file)? {
+            return Ok(Some(file));
         }
     }
     Ok(None)
@@ -2936,10 +2999,12 @@ fn declarations_beside(target: &str) -> Option<String> {
         .find_map(|(code, types)| Some(format!("{}{types}", target.strip_suffix(code)?)))
 }
 
-/// The indexed files and the directories they lie in.
+/// The indexed files and the directories of the project.
 pub(crate) trait IndexedPaths {
     fn file(&self, path: &str) -> Result<bool>;
     fn directory(&self, path: &str) -> Result<bool>;
+    /// The `package.json` in `dir`, when there is one.
+    fn manifest(&self, dir: &str) -> Result<Option<JsPathConfig>>;
 }
 
 impl IndexedPaths for Database {
@@ -2948,8 +3013,24 @@ impl IndexedPaths for Database {
     }
 
     fn directory(&self, path: &str) -> Result<bool> {
-        self.has_files_below(path)
+        Ok(self.has_files_below(path)?
+            || self
+                .js_path_probe(path)?
+                .is_some_and(|probe| probe.directory))
     }
+
+    fn manifest(&self, dir: &str) -> Result<Option<JsPathConfig>> {
+        Ok(self
+            .js_path_probe(dir)?
+            .and_then(|probe| probe.manifest.flatten()))
+    }
+}
+
+/// What a file is read for.
+#[derive(Clone, Copy, PartialEq)]
+enum Read {
+    Types,
+    Code,
 }
 
 fn is_typescript_file(path: &str) -> bool {

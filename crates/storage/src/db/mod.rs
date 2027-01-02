@@ -37,6 +37,7 @@ pub use git_hist::{
     GitHistoryProgress, ONE_OFF_RANK_MULTIPLIER, RECURRING_SPAN_SECS, STAGED_ENVIRONMENT_TTL_SECS,
     STAGED_ENVIRONMENTS_KEPT,
 };
+pub use js_paths::JsPathProbe;
 pub use overlay::StructuralOverlayFile;
 pub use python_memo::PythonMemoScope;
 pub use semantic::{

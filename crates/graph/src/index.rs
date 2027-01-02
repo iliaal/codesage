@@ -1,14 +1,16 @@
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use codesage_features::trust_boundary::{
     JavaTypeContext, derive_for_files_with_source, derive_from_tree_with_context,
 };
+use codesage_protocol::js_paths::JsPathConfig;
 use codesage_protocol::python::PythonBindings;
 use codesage_protocol::{FileInfo, IndexStats, Language, Reference, Symbol, TrustBoundary};
 use codesage_storage::db::FingerprintInput;
-use codesage_storage::{Database, is_unique_violation};
+use codesage_storage::{Database, JsPathProbe, is_unique_violation};
 use rayon::prelude::*;
 
 use codesage_parser::discover::{DiscoveryReport, discover_files_report_with_context};
@@ -396,17 +398,19 @@ fn index(
             .filter(|file| is_js_language(file.language))
             .map(|file| file.path.as_str()),
     ))?;
-    // Mappings depend only on the configs, the import rows, and the file
-    // set; a pass that changed none of them keeps the stored ones unless an
-    // earlier pass stopped between its writes and its remap.
+    // Mappings depend only on the configs, the import rows, the file set, and
+    // what the disk has where a package target names no indexed file; a pass
+    // that changed none of them keeps the stored ones unless an earlier pass
+    // stopped between its writes and its remap.
     if strategy == IndexStrategy::Full
         || configs_changed
         || stats.files_indexed > 0
         || stats.files_removed > 0
         || stats.files_failed > 0
         || db.js_aliases_stale()?
+        || js_probes_changed(root, db)?
     {
-        refresh_js_import_mappings(db)?;
+        refresh_js_import_mappings(Some(root), db)?;
     }
     Ok(stats)
 }
@@ -418,13 +422,15 @@ fn is_js_language(language: Language) -> bool {
 /// Map every bare JS/TS import specifier through its importer's governing
 /// config and package files against the indexed file set and store the
 /// results, so queries resolve an alias with one lookup. Runs after every pass
-/// that can change the configs, the import rows, or the file set.
-fn refresh_js_import_mappings(db: &Database) -> Result<()> {
+/// that can change the configs, the import rows, or the file set. Without a
+/// `root`, paths on disk are as the last pass found them.
+fn refresh_js_import_mappings(root: Option<&Path>, db: &Database) -> Result<()> {
     forget_emptied_js_packages(db)?;
     let configs = db.js_path_configs()?;
     let mut rows = Vec::new();
+    let mut probes = Vec::new();
     if !configs.maps_nothing() {
-        let indexed = IndexedSet::new(db.all_file_paths()?);
+        let indexed = IndexedSet::new(root, db)?;
         for (importer, spec, loads) in db.js_import_loads()? {
             codesage_protocol::work::checkpoint()?;
             let mapped =
@@ -436,8 +442,20 @@ fn refresh_js_import_mappings(db: &Database) -> Result<()> {
             );
         }
         rows.sort();
+        probes = indexed.probes.into_inner().into_iter().collect();
     }
+    db.replace_js_path_probes(&probes)?;
     db.replace_js_import_mappings(&rows)
+}
+
+/// Whether a path the last remap looked up on disk has changed since: a
+/// directory without indexed files, or a `package.json` in one.
+fn js_probes_changed(root: &Path, db: &Database) -> Result<bool> {
+    let disk = crate::js_config::Disk::new(root);
+    Ok(db.js_path_probes()?.iter().any(|(path, known)| {
+        let manifest = known.manifest.is_some();
+        disk.probe(path, manifest) != *known
+    }))
 }
 
 /// Drop the package files of directories that no longer hold a JS/TS file, at
@@ -473,10 +491,14 @@ fn forget_emptied_js_packages(db: &Database) -> Result<()> {
 struct IndexedSet {
     files: HashSet<String>,
     directories: HashSet<String>,
+    disk: Option<crate::js_config::Disk>,
+    /// What was asked of the disk, or of the last pass without one.
+    probes: RefCell<BTreeMap<String, JsPathProbe>>,
 }
 
 impl IndexedSet {
-    fn new(files: Vec<String>) -> Self {
+    fn new(root: Option<&Path>, db: &Database) -> Result<Self> {
+        let files = db.all_file_paths()?;
         let mut directories = HashSet::new();
         for file in &files {
             let mut path = file.as_str();
@@ -486,9 +508,29 @@ impl IndexedSet {
                 path = dir;
             }
         }
-        Self {
+        let probes = match root {
+            Some(_) => BTreeMap::new(),
+            None => db.js_path_probes()?.into_iter().collect(),
+        };
+        Ok(Self {
             files: files.into_iter().collect(),
             directories,
+            disk: root.map(crate::js_config::Disk::new),
+            probes: RefCell::new(probes),
+        })
+    }
+
+    fn probe(&self, path: &str, manifest: bool) -> JsPathProbe {
+        let mut probes = self.probes.borrow_mut();
+        let known = probes.get(path);
+        match (&self.disk, known) {
+            (_, Some(known)) if known.manifest.is_some() || !manifest => known.clone(),
+            (Some(disk), _) => {
+                let probe = disk.probe(path, manifest);
+                probes.insert(path.to_string(), probe.clone());
+                probe
+            }
+            (None, known) => known.cloned().unwrap_or_default(),
         }
     }
 }
@@ -499,7 +541,15 @@ impl crate::bundle::IndexedPaths for IndexedSet {
     }
 
     fn directory(&self, path: &str) -> Result<bool> {
-        Ok(self.directories.contains(path))
+        Ok(self.directories.contains(path)
+            || !self.files.contains(path) && self.probe(path, false).directory)
+    }
+
+    fn manifest(&self, dir: &str) -> Result<Option<JsPathConfig>> {
+        if self.files.contains(dir) {
+            return Ok(None);
+        }
+        Ok(self.probe(dir, true).manifest.flatten())
     }
 }
 
@@ -908,7 +958,7 @@ pub fn index_files(
         || js_touched
         || db.js_aliases_stale()?
     {
-        refresh_js_import_mappings(db)?;
+        refresh_js_import_mappings(Some(root), db)?;
     }
     if let Some(error) = context_error {
         return Err(error)
@@ -968,7 +1018,7 @@ pub fn remove_files_with_source(root: &Path, db: &Database, paths: &[String]) ->
             .all_files_with_id_and_language()?
             .iter()
             .any(|(_, path, language)| *language == Language::Java && paths.contains(path));
-    let removed = remove_files(db, paths)?;
+    let removed = remove_indexed_files(Some(root), db, paths)?;
     if java_changed {
         refresh_java_boundaries(root, db)?;
     }
@@ -976,6 +1026,10 @@ pub fn remove_files_with_source(root: &Path, db: &Database, paths: &[String]) ->
 }
 
 pub fn remove_files(db: &Database, paths: &[String]) -> Result<usize> {
+    remove_indexed_files(None, db, paths)
+}
+
+fn remove_indexed_files(root: Option<&Path>, db: &Database, paths: &[String]) -> Result<usize> {
     if paths.iter().any(|path| is_header_context_path(path)) {
         mark_header_context_stale(db)?;
     }
@@ -998,7 +1052,7 @@ pub fn remove_files(db: &Database, paths: &[String]) -> Result<usize> {
         Ok(())
     })?;
     if js_removed || db.js_aliases_stale()? {
-        refresh_js_import_mappings(db)?;
+        refresh_js_import_mappings(root, db)?;
     }
     Ok(removed)
 }
